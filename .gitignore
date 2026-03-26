@@ -1,0 +1,43 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+*.egg
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Model checkpoints & data
+checkpoints/
+output/
+models/
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.gguf
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+logs/
+wandb/
+*.log
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Grok
+.grok/
