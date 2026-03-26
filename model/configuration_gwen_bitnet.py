@@ -26,7 +26,7 @@ class GwenBitNetConfig(_BASE_CLASS):
         num_hidden_layers: int = 28,
         num_attention_heads: int = 16,
         num_key_value_heads: int = 8,
-        head_dim: int = 128,
+        head_dim: int = 64,
         hidden_act: str = "silu",
         max_position_embeddings: int = 4096,
         rms_norm_eps: float = 1e-6,

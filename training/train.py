@@ -58,7 +58,6 @@ class StreamingTextDataset(IterableDataset):
             self.dataset_config,
             split=self.split,
             streaming=True,
-            trust_remote_code=True,
         )
 
         buffer = []
