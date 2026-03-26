@@ -21,5 +21,6 @@
     "weight_bits": 1.58,
     "input_bits": 8,
     "initializer_range": 0.02,
-    "_comment": "GwenBitNet-0.6B: Qwen3 layout + BitNet b1.58 ternary weights"
+    "torch_dtype": "bfloat16",
+    "_comment": "GwenBitNet-0.6B: Qwen3 layout + BitNet b1.58 ternary weights (head_dim=64=1024/16)"
 }
