@@ -300,7 +300,14 @@ class GwenBitNetModel(nn.Module):
 
         # Position IDs
         if position_ids is None:
-            past_len = past_key_values[0][0].shape[2] if past_key_values else 0
+            # Compute past sequence length from KV cache.
+            # TurboQuant mode returns None per-layer (it manages its own state),
+            # so we must guard against past_key_values = [None, None, ...].
+            past_len = 0
+            if past_key_values is not None:
+                first_kv = past_key_values[0]
+                if first_kv is not None:
+                    past_len = first_kv[0].shape[2]
             position_ids = torch.arange(past_len, past_len + seq_len, device=input_ids.device)
             position_ids = position_ids.unsqueeze(0).expand(bsz, -1)
 
@@ -459,18 +466,40 @@ class GwenBitNetForCausalLM(nn.Module):
         top_p: float = 0.9,
         eos_token_id: int = 151645,
     ) -> Tensor:
-        """Simple autoregressive generation (greedy / sampling)."""
+        """Simple autoregressive generation (greedy / sampling).
+
+        Handles both standard KV cache and TurboQuant cache modes.
+        In TurboQuant mode, past_key_values entries are None (each layer
+        manages its own compressed cache), so position_ids are tracked
+        explicitly via generated sequence length.
+        """
         past_key_values = None
         generated = input_ids
+        bsz = input_ids.shape[0]
 
         for _ in range(max_new_tokens):
             if past_key_values is not None:
-                # Only feed the last token
+                # Only feed the last token for cached generation
                 curr_input = generated[:, -1:]
             else:
                 curr_input = generated
 
-            output = self.forward(curr_input, past_key_values=past_key_values, use_cache=True)
+            # Compute position_ids explicitly from generated length.
+            # This is essential for TurboQuant mode where past_key_values
+            # entries are None (cache is managed internally per-layer).
+            seq_so_far = generated.shape[1]
+            curr_seq = curr_input.shape[1]
+            pos_start = seq_so_far - curr_seq
+            position_ids = torch.arange(
+                pos_start, seq_so_far, device=input_ids.device
+            ).unsqueeze(0).expand(bsz, -1)
+
+            output = self.forward(
+                curr_input,
+                position_ids=position_ids,
+                past_key_values=past_key_values,
+                use_cache=True,
+            )
             logits = output["logits"][:, -1, :]
             past_key_values = output["past_key_values"]
 
