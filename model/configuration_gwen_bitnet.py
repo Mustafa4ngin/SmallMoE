@@ -41,6 +41,10 @@ class GwenBitNetConfig(_BASE_CLASS):
         weight_quant_method: str = "absmean",
         weight_bits: float = 1.58,
         input_bits: int = 8,
+        # TurboQuant KV cache compression (inference-time)
+        kv_cache_bits: int = 4,
+        kv_cache_use_qjl: bool = False,
+        kv_cache_keep_recent: int = 64,
         **kwargs,
     ):
         self.vocab_size = vocab_size
@@ -62,6 +66,10 @@ class GwenBitNetConfig(_BASE_CLASS):
         self.weight_quant_method = weight_quant_method
         self.weight_bits = weight_bits
         self.input_bits = input_bits
+        # TurboQuant KV cache
+        self.kv_cache_bits = kv_cache_bits
+        self.kv_cache_use_qjl = kv_cache_use_qjl
+        self.kv_cache_keep_recent = kv_cache_keep_recent
 
         self.tie_word_embeddings = tie_word_embeddings
         self.use_cache = use_cache
