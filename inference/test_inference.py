@@ -109,6 +109,52 @@ def test_model():
         print(f"   Peak: {torch.cuda.max_memory_allocated() / 1e6:.1f} MB")
         print()
 
+    # TurboQuant KV cache test
+    print("7. Testing TurboQuant KV cache compression...")
+    from model.turboquant import TurboQuantMSE, TurboQuantProd, TurboQuantKVCache
+
+    # Test standalone quantizer
+    dim = config.head_dim
+    tq_mse = TurboQuantMSE(dim, bits=3)
+    test_vectors = torch.randn(4, 8, dim, device=device)
+    recon, norms, indices = tq_mse.quantize(test_vectors)
+    mse = ((test_vectors - recon) ** 2).mean().item()
+    cos_sim = torch.nn.functional.cosine_similarity(
+        test_vectors.reshape(-1, dim), recon.reshape(-1, dim)
+    ).mean().item()
+    print(f"   TurboQuantMSE (3-bit, dim={dim}): MSE={mse:.6f}, CosSim={cos_sim:.4f}")
+
+    # Test full TurboQuantProd
+    tq_prod = TurboQuantProd(dim, bits=4)
+    compressed = tq_prod.quantize(test_vectors)
+    recon_prod = tq_prod.dequantize(compressed)
+    cos_sim_prod = torch.nn.functional.cosine_similarity(
+        test_vectors.reshape(-1, dim), recon_prod.reshape(-1, dim)
+    ).mean().item()
+    print(f"   TurboQuantProd (4-bit, dim={dim}): CosSim={cos_sim_prod:.4f}")
+
+    # Test KV cache integration
+    model.eval()
+    model.enable_turboquant_cache()
+    input_ids = torch.randint(0, config.vocab_size, (1, 32), device=device)
+    with torch.no_grad():
+        out_tq = model(input_ids=input_ids)
+    print(f"   TurboQuant forward pass: logits shape={out_tq['logits'].shape}")
+
+    # Test generation with TurboQuant
+    model.reset_turboquant_cache()
+    gen_input = torch.randint(0, config.vocab_size, (1, 8), device=device)
+    with torch.no_grad():
+        generated = model.generate(gen_input, max_new_tokens=16, temperature=0.8)
+    print(f"   TurboQuant generation: {gen_input.shape[1]} -> {generated.shape[1]} tokens")
+
+    # Memory info
+    mem_info = model.turboquant_memory_info()
+    print(f"   Cache info: {mem_info}")
+
+    model.disable_turboquant_cache()
+    print()
+
     print("=" * 60)
     print("All checks passed! ✓")
     print("=" * 60)
