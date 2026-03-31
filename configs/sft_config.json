@@ -32,5 +32,5 @@
     "wandb_project": "gwen-bitnet",
     "run_name": "4B-sft-toolcalling",
 
-    "_dataset_note": "Uses SFT_SOURCES from training/data.py — Toucan, xLAM, Hermes, Aya (65 langs), FunReason-MT"
+    "_dataset_note": "Layer 3: Nemotron (25M), OpenHermes-2.5 (1M), SmolTalk, Orca-AgentInstruct (1M) + Toucan, xLAM, Aya, FunReason. See training/data.py SFT_SOURCES."
 }

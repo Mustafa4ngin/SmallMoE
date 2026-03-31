@@ -1,13 +1,24 @@
 """
 GwenBitNet Multi-Dataset Training Pipeline.
 
-Supports two training stages:
-  Stage 1 — Pretraining:  Multilingual text + code, next-token prediction
-  Stage 2 — SFT:          Tool-calling, instruction following, Qwen3 ChatML format
+4-Layer Data Strategy for Knowledge Distillation:
+  Layer 1 — Core Knowledge:    FineWeb-Edu + DCLM (high-quality filtered EN)
+  Layer 2 — Diversity:         RedPajama-v2 + CulturaX + FineWeb-2 (20+ languages)
+  Layer 3 — Synthetic/Reason:  Nemotron, OpenHermes, SmolTalk, Orca-AgentInstruct
+  Layer 4 — ProX Cleaning:     (planned) Automated data quality filtering
+
+Training stages:
+  Stage 1 — Pretraining:  Layers 1+2, multilingual text + code, next-token prediction
+  Stage 2 — SFT:          Layer 3, tool-calling, instruction following, Qwen3 ChatML
+
+Key insight: During KD, the QUALITY and DIVERSITY of data shown to the
+student determines how rich the teacher's logit distributions are.
+Richer logits = deeper knowledge transfer = smarter student.
 
 Key components:
   MultiDatasetMixer:    Weighted interleaving of multiple HF streaming datasets
-  SFTFormatter:         Converts various chat formats to Qwen3 ChatML
+  SFTFormatter:         Converts 6 formats to Qwen3 ChatML (messages, sharegpt,
+                        xlam, orca_agent, nemotron, aya)
   PretrainDataset:      Streaming text packing for pretraining
   SFTDataset:           Chat-formatted examples for supervised fine-tuning
 """
@@ -46,10 +57,15 @@ class DatasetSource:
 # ===================================================================
 
 PRETRAIN_SOURCES = [
-    # --- English (pivot language, ~40%) ---
+    # =================================================================
+    # LAYER 1: Core Knowledge (~35%)
+    # High-quality, heavily filtered English web text.
+    # FineWeb-Edu: educational quality classifier score >= 3
+    # DCLM: DataComp-LM baseline, quality-filtered Common Crawl
+    # =================================================================
     DatasetSource(
         name="HuggingFaceFW/fineweb-edu",
-        weight=30.0,
+        weight=25.0,
         config="sample-10BT",
         text_field="text",
     ),
@@ -59,65 +75,105 @@ PRETRAIN_SOURCES = [
         text_field="text",
     ),
 
-    # --- Multilingual high-resource (~25%) ---
+    # =================================================================
+    # LAYER 2: Diversity & Breadth (~15%)
+    # RedPajama-Data-v2: 30T tokens, 5 languages (EN/DE/FR/ES/IT),
+    # 50+ quality signals per document (perplexity, language score,
+    # content classifiers). We stream the default partition and rely
+    # on the built-in quality signals + our min-length filter.
+    # This adds massive domain diversity beyond FineWeb's scope:
+    # forums, technical docs, niche websites, long-form content.
+    # =================================================================
+    DatasetSource(
+        name="togethercomputer/RedPajama-Data-V2",
+        weight=8.0,
+        config="default",
+        split="train",
+        text_field="raw_content",
+        trust_remote_code=True,
+    ),
+    # CulturaX: cleaned mC4 + OSCAR, 167 languages, deduplicated.
+    # Fills gaps RedPajama doesn't cover (Asian, Middle Eastern, African langs).
+    DatasetSource(
+        name="uonlp/CulturaX",
+        weight=4.0,
+        config="tr",
+        text_field="text",
+        language="tr",
+        trust_remote_code=True,
+    ),
+    DatasetSource(
+        name="uonlp/CulturaX",
+        weight=3.0,
+        config="ar",
+        text_field="text",
+        language="ar",
+        trust_remote_code=True,
+    ),
+
+    # =================================================================
+    # LAYER 1+2 continued: Multilingual high-resource (~20%)
+    # FineWeb-2: high-quality multilingual web text, 20+ languages.
+    # Complements RedPajama (which only covers EN/DE/FR/ES/IT).
+    # =================================================================
     DatasetSource(
         name="HuggingFaceFW/fineweb-2",
-        weight=5.0,
+        weight=4.0,
         config="rus_Cyrl",
         text_field="text",
         language="ru",
     ),
     DatasetSource(
         name="HuggingFaceFW/fineweb-2",
-        weight=5.0,
+        weight=4.0,
         config="cmn_Hani",
         text_field="text",
         language="zh",
     ),
     DatasetSource(
         name="HuggingFaceFW/fineweb-2",
-        weight=3.0,
+        weight=2.5,
         config="jpn_Jpan",
         text_field="text",
         language="ja",
     ),
     DatasetSource(
         name="HuggingFaceFW/fineweb-2",
-        weight=3.0,
+        weight=2.5,
         config="deu_Latn",
         text_field="text",
         language="de",
     ),
     DatasetSource(
         name="HuggingFaceFW/fineweb-2",
-        weight=3.0,
+        weight=2.5,
         config="spa_Latn",
         text_field="text",
         language="es",
     ),
     DatasetSource(
         name="HuggingFaceFW/fineweb-2",
-        weight=3.0,
+        weight=2.5,
         config="fra_Latn",
         text_field="text",
         language="fr",
     ),
     DatasetSource(
         name="HuggingFaceFW/fineweb-2",
-        weight=2.0,
+        weight=1.5,
         config="por_Latn",
         text_field="text",
         language="pt",
     ),
     DatasetSource(
         name="HuggingFaceFW/fineweb-2",
-        weight=2.0,
+        weight=1.5,
         config="ita_Latn",
         text_field="text",
         language="it",
     ),
 
-    # --- Multilingual mid-resource (~10%) ---
+    # --- Multilingual mid-resource (~8%) ---
     DatasetSource(
         name="HuggingFaceFW/fineweb-2",
         weight=2.0,
@@ -182,10 +238,12 @@ PRETRAIN_SOURCES = [
         language="id",
     ),
 
-    # --- Code (~15%) ---
+    # =================================================================
+    # Code (~10%)
+    # =================================================================
     DatasetSource(
         name="bigcode/the-stack-v2-train-smol-ids",
-        weight=15.0,
+        weight=12.0,
         text_field="content",
         trust_remote_code=True,
     ),
@@ -208,60 +266,125 @@ class SFTSource:
 
 
 SFT_SOURCES = [
-    # --- Tool-calling (primary) ---
+    # =================================================================
+    # LAYER 3a: Synthetic Reasoning & High-Quality Instruction (~40%)
+    # These datasets produce RICH teacher logit distributions during KD,
+    # forcing the student to learn deep reasoning patterns, not just
+    # surface-level token prediction.
+    # =================================================================
+
+    # Nemotron-Post-Training: NVIDIA's 25M+ curated SFT mix.
+    # Splits: chat (747K), code (1.9M), math (2M), stem (20.6M), tool_calling (310K).
+    # Uses standard messages format with optional tool_calls field.
+    # Teacher will produce extremely informative logits on these.
+    SFTSource(
+        name="nvidia/Nemotron-Post-Training-Dataset-v1",
+        weight=5.0,
+        split="chat",
+        format="nemotron",
+        trust_remote_code=True,
+    ),
+    SFTSource(
+        name="nvidia/Nemotron-Post-Training-Dataset-v1",
+        weight=4.0,
+        split="code",
+        format="nemotron",
+        trust_remote_code=True,
+    ),
+    SFTSource(
+        name="nvidia/Nemotron-Post-Training-Dataset-v1",
+        weight=4.0,
+        split="math",
+        format="nemotron",
+        trust_remote_code=True,
+    ),
+    SFTSource(
+        name="nvidia/Nemotron-Post-Training-Dataset-v1",
+        weight=2.0,
+        split="tool_calling",
+        format="nemotron",
+        trust_remote_code=True,
+    ),
+
+    # OpenHermes 2.5: 1M+ GPT-4 generated examples. Covers code, math,
+    # roleplay, function calling, chain-of-thought. One of the most
+    # diverse synthetic instruction datasets available.
+    SFTSource(
+        name="teknium/OpenHermes-2.5",
+        weight=12.0,
+        format="sharegpt",
+    ),
+
+    # SmolTalk v2: HuggingFace's curated SFT mix for SmolLM2.
+    # Combines multiple high-quality sources: Magpie-Pro, OpenHermes,
+    # self-oss-instruct, everyday-conversations, smol-summarize, etc.
+    SFTSource(
+        name="HuggingFaceTB/smoltalk",
+        weight=10.0,
+        config="all",
+        format="messages",
+    ),
+
+    # Orca-AgentInstruct: Microsoft's multi-skill instruction dataset.
+    # ~1M examples across text editing, creative writing, coding,
+    # reading comprehension, tool use. Massive domain coverage.
+    # NOTE: messages field is a JSON *string*, needs json.loads().
+    SFTSource(
+        name="microsoft/orca-agentinstruct-1M-v1",
+        weight=8.0,
+        format="orca_agent",
+        trust_remote_code=True,
+    ),
+
+    # =================================================================
+    # LAYER 3b: Tool-Calling Specialization (~20%)
+    # Critical for function-calling capability.
+    # =================================================================
     SFTSource(
         name="Agent-Ark/Toucan-1.5M",
-        weight=25.0,
+        weight=8.0,
         config="single-turn-original",
         format="messages",
     ),
     SFTSource(
         name="Salesforce/xlam-function-calling-60k",
-        weight=10.0,
+        weight=4.0,
         format="xlam",
     ),
     SFTSource(
         name="Mustafaege/qwen3.5-toolcalling-v2",
-        weight=10.0,
-        format="messages",
-    ),
-    SFTSource(
-        name="Bingguang/FunReason-MT",
-        weight=5.0,
+        weight=4.0,
         format="messages",
     ),
     SFTSource(
         name="NousResearch/hermes-function-calling-v1",
-        weight=5.0,
+        weight=3.0,
         config="func_calling",
         format="sharegpt",
     ),
-
-    # --- Multilingual instruction following ---
-    SFTSource(
-        name="CohereLabs/aya_dataset",
-        weight=20.0,
-        format="aya",
-    ),
-
-    # --- Multilingual tool-calling ---
     SFTSource(
         name="atasoglu/turkish-tool-calling-10k",
-        weight=3.0,
+        weight=2.0,
         format="messages",
     ),
 
-    # --- General instruction (no-tool, prevents hallucination) ---
+    # =================================================================
+    # LAYER 3c: Multilingual & General Instruction (~20%)
+    # Prevents hallucination by exposing the model to diverse
+    # languages and non-tool instruction patterns.
+    # =================================================================
     SFTSource(
         name="CohereLabs/aya_dataset",
-        weight=12.0,
+        weight=15.0,
         format="aya",
     ),
 
-    # --- Reasoning ---
+    # =================================================================
+    # LAYER 3d: Reasoning & Math (~10%)
+    # =================================================================
     SFTSource(
         name="Bingguang/FunReason-MT",
-        weight=5.0,
+        weight=7.0,
         format="messages",
     ),
 ]
@@ -385,6 +508,84 @@ class SFTFormatter:
         ]
 
     @staticmethod
+    def format_orca_agent(example: dict) -> list[dict] | None:
+        """Orca-AgentInstruct format (Microsoft).
+
+        The 'messages' field is a JSON *string* (not a list), so we must
+        parse it with json.loads() first, then normalize roles.
+        """
+        raw = example.get("messages", "")
+        if not raw:
+            return None
+
+        # Parse JSON string → list of dicts
+        if isinstance(raw, str):
+            try:
+                messages = json.loads(raw)
+            except (json.JSONDecodeError, TypeError):
+                return None
+        elif isinstance(raw, list):
+            messages = raw
+        else:
+            return None
+
+        if not isinstance(messages, list) or len(messages) < 2:
+            return None
+
+        normalized = []
+        for msg in messages:
+            role = msg.get("role", "")
+            content = msg.get("content", "")
+
+            if role not in ("system", "user", "assistant"):
+                continue
+            # Skip empty system messages (Orca often has system="")
+            if role == "system" and not content.strip():
+                continue
+            if content:
+                normalized.append({"role": role, "content": str(content)})
+
+        if len(normalized) < 2:
+            return None
+        return normalized
+
+    @staticmethod
+    def format_nemotron(example: dict) -> list[dict] | None:
+        """Nemotron-Post-Training format (NVIDIA).
+
+        Schema: messages=[{role, content, tool_calls}], category, reasoning.
+        Some examples have empty user content (sourced from LMSYS-Chat-1M).
+        """
+        messages = example.get("messages")
+        if not messages or not isinstance(messages, list):
+            return None
+
+        normalized = []
+        for msg in messages:
+            role = msg.get("role", "")
+            content = msg.get("content", "")
+
+            # Skip empty-content messages (some sourced examples have these)
+            if not content or not content.strip():
+                continue
+
+            if role not in ("system", "user", "assistant"):
+                continue
+
+            # Handle tool_calls in assistant messages
+            tool_calls = msg.get("tool_calls", [])
+            if tool_calls and isinstance(tool_calls, list):
+                # Append tool calls to content
+                tc_str = json.dumps(tool_calls, ensure_ascii=False)
+                content = f"{content}\n<tool_call>{tc_str}</tool_call>"
+
+            normalized.append({"role": role, "content": str(content)})
+
+        if len(normalized) < 2:
+            return None
+        return normalized
+
+    @staticmethod
     def format_aya(example: dict) -> list[dict] | None:
         """Aya dataset format (CohereLabs)."""
         inputs = example.get("inputs", "")
@@ -406,6 +607,8 @@ class SFTFormatter:
             "messages": cls.format_messages,
             "sharegpt": cls.format_sharegpt,
             "xlam": cls.format_xlam,
+            "orca_agent": cls.format_orca_agent,
+            "nemotron": cls.format_nemotron,
             "aya": cls.format_aya,
         }
         converter = converters.get(fmt)
