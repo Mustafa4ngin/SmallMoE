@@ -35,6 +35,22 @@ import torch
 from torch.utils.data import IterableDataset
 
 
+def _load_dataset_compat(name: str, **kwargs) -> Any:
+    """Load a HuggingFace dataset with compatibility for datasets 4.x+.
+
+    datasets>=4.0 removed trust_remote_code support. We try with it first
+    (for datasets<4), then fall back without it.
+    """
+    from datasets import load_dataset
+
+    try:
+        return load_dataset(name, **kwargs)
+    except TypeError:
+        # datasets 4.x: trust_remote_code not supported
+        kwargs.pop("trust_remote_code", None)
+        return load_dataset(name, **kwargs)
+
+
 # ---------------------------------------------------------------------------
 # Dataset source definitions
 # ---------------------------------------------------------------------------
@@ -703,8 +719,6 @@ class MultiDatasetMixer:
 
     def __iter__(self) -> Iterator[tuple[str, DatasetSource]]:
         """Yield (text, source) tuples from weighted mix of datasets."""
-        from datasets import load_dataset
-
         rng = random.Random(self.seed)
 
         # Open all streaming iterators
@@ -722,7 +736,7 @@ class MultiDatasetMixer:
                 kwargs["name"] = src.config
 
             try:
-                ds = load_dataset(src.name, **kwargs)
+                ds = _load_dataset_compat(src.name, **kwargs)
                 iterators.append(iter(ds))
                 print(f"  [Mixer] Loaded: {src.name}"
                       f"{f' ({src.config})' if src.config else ''}"
@@ -771,8 +785,6 @@ class SFTMixer:
 
     def __iter__(self) -> Iterator[tuple[list[dict], SFTSource]]:
         """Yield (messages, source) tuples."""
-        from datasets import load_dataset
-
         rng = random.Random(self.seed)
 
         iterators = []
@@ -788,7 +800,7 @@ class SFTMixer:
                 kwargs["name"] = src.config
 
             try:
-                ds = load_dataset(src.name, **kwargs)
+                ds = _load_dataset_compat(src.name, **kwargs)
                 iterators.append(iter(ds))
                 print(f"  [SFT Mixer] Loaded: {src.name}"
                       f"{f' ({src.config})' if src.config else ''}"
@@ -916,11 +928,9 @@ class StreamingTextDataset(IterableDataset):
         self.split = split
 
     def __iter__(self):
-        from datasets import load_dataset
-
-        dataset = load_dataset(
+        dataset = _load_dataset_compat(
             self.dataset_name,
-            self.dataset_config,
+            name=self.dataset_config,
             split=self.split,
             streaming=True,
         )
