@@ -29,11 +29,14 @@ class WeightQuantSTE(torch.autograd.Function):
         scale = weight.abs().mean().clamp(min=1e-5)
         # quantize to ternary
         w_q = (weight / scale).round().clamp(-1, 1)
+        # Save scale for potential use in backward or advanced quant methods
+        ctx.save_for_backward(scale.unsqueeze(0))
         return w_q, scale
 
     @staticmethod
     def backward(ctx, grad_wq, grad_scale):
         # STE: pass gradient straight through
+        # scale is available via ctx.saved_tensors[0] if needed
         return grad_wq
 
 
