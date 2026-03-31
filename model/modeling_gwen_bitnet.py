@@ -21,6 +21,7 @@ from torch import Tensor
 
 from .bitlinear import BitLinear, RMSNorm
 from .configuration_gwen_bitnet import GwenBitNetConfig
+from .turboquant import TurboQuantKVCache
 
 
 # ---------------------------------------------------------------------------
@@ -108,6 +109,26 @@ class GwenBitNetAttention(nn.Module):
             theta=config.rope_theta,
         )
 
+        # TurboQuant KV cache (inference-only, created lazily)
+        self._turboquant_cache: Optional[TurboQuantKVCache] = None
+        self._kv_cache_bits = config.kv_cache_bits
+        self._kv_cache_use_qjl = config.kv_cache_use_qjl
+        self._kv_cache_keep_recent = config.kv_cache_keep_recent
+
+    def enable_turboquant_cache(self):
+        """Enable TurboQuant KV cache compression for inference."""
+        self._turboquant_cache = TurboQuantKVCache(
+            head_dim=self.head_dim,
+            bits=self._kv_cache_bits,
+            use_qjl=self._kv_cache_use_qjl,
+            keep_recent=self._kv_cache_keep_recent,
+            seed=42 + self.layer_idx,  # Different seed per layer
+        )
+
+    def disable_turboquant_cache(self):
+        """Disable TurboQuant and revert to standard KV cache."""
+        self._turboquant_cache = None
+
     def forward(
         self,
         hidden_states: Tensor,
@@ -132,11 +153,17 @@ class GwenBitNetAttention(nn.Module):
         cos, sin = self.rotary_emb(q, position_ids)
         q, k = apply_rotary_pos_emb(q, k, cos, sin)
 
-        # KV cache
-        if past_key_value is not None:
-            k = torch.cat([past_key_value[0], k], dim=2)
-            v = torch.cat([past_key_value[1], v], dim=2)
-        new_kv = (k, v) if use_cache else None
+        # KV cache — TurboQuant compressed or standard
+        if self._turboquant_cache is not None and not self.training and use_cache:
+            # TurboQuant: compress KV on-the-fly during inference
+            k, v = self._turboquant_cache.update(k, v)
+            new_kv = None  # TurboQuant manages its own state
+        else:
+            # Standard KV cache (training or when TurboQuant is disabled)
+            if past_key_value is not None:
+                k = torch.cat([past_key_value[0], k], dim=2)
+                v = torch.cat([past_key_value[1], v], dim=2)
+            new_kv = (k, v) if use_cache else None
 
         # Expand KV for GQA
         if self.num_kv_groups > 1:
@@ -173,7 +200,7 @@ class GwenBitNetMLP(nn.Module):
     """SwiGLU feed-forward network with BitLinear and sub-layer norm.
 
     Architecture:
-        x → gate_proj(x) * silu(up_proj(x))  →  ffn_sub_norm  →  down_proj
+        x → silu(gate_proj(x)) * up_proj(x)  →  ffn_sub_norm  →  down_proj
     """
 
     def __init__(self, config: GwenBitNetConfig):
@@ -328,6 +355,44 @@ class GwenBitNetForCausalLM(nn.Module):
 
     def get_output_embeddings(self):
         return self.lm_head if self.lm_head is not None else self.model.embed_tokens
+
+    def enable_turboquant_cache(self):
+        """Enable TurboQuant KV cache compression on all attention layers."""
+        for layer in self.model.layers:
+            layer.self_attn.enable_turboquant_cache()
+
+    def disable_turboquant_cache(self):
+        """Disable TurboQuant and revert to standard KV cache."""
+        for layer in self.model.layers:
+            layer.self_attn.disable_turboquant_cache()
+
+    def reset_turboquant_cache(self):
+        """Reset TurboQuant cache state (call between generations)."""
+        for layer in self.model.layers:
+            if layer.self_attn._turboquant_cache is not None:
+                layer.self_attn._turboquant_cache.reset()
+
+    def turboquant_memory_info(self) -> dict:
+        """Get memory usage info from TurboQuant caches across all layers."""
+        infos = []
+        for i, layer in enumerate(self.model.layers):
+            cache = layer.self_attn._turboquant_cache
+            if cache is not None:
+                info = cache.memory_info()
+                info["layer"] = i
+                infos.append(info)
+        if not infos:
+            return {"enabled": False}
+        total_full = sum(i["full_size_bits"] for i in infos)
+        total_compressed = sum(i["compressed_size_bits"] for i in infos)
+        return {
+            "enabled": True,
+            "num_layers": len(infos),
+            "total_tokens": infos[0]["total_tokens"] if infos else 0,
+            "full_size_mb": total_full / 8 / 1024 / 1024,
+            "compressed_size_mb": total_compressed / 8 / 1024 / 1024,
+            "compression_ratio": total_full / max(total_compressed, 1),
+        }
 
     def forward(
         self,
