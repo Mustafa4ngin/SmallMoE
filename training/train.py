@@ -168,21 +168,23 @@ def train(args):
     # ---- Gradient checkpointing ----
     if use_grad_ckpt:
         model.gradient_checkpointing = True
+
+        def make_ckpt_forward(module, orig_fn):
+            """Create a gradient-checkpointed forward for a decoder layer.
+
+            Each closure captures its own `module` and `orig_fn` to avoid
+            Python late-binding issues with loop variables.
+            """
+            def ckpt_forward(*fwd_args, **fwd_kwargs):
+                if module.training:
+                    return torch.utils.checkpoint.checkpoint(
+                        orig_fn, *fwd_args, use_reentrant=False, **fwd_kwargs
+                    )
+                return orig_fn(*fwd_args, **fwd_kwargs)
+            return ckpt_forward
+
         for layer in model.model.layers:
-            layer._gradient_checkpointing = True
-            original_forward = layer.forward
-
-            def make_ckpt_forward(orig_fn):
-                def ckpt_forward(*fwd_args, **fwd_kwargs):
-                    if layer.training:
-                        return torch.utils.checkpoint.checkpoint(
-                            orig_fn, *fwd_args, use_reentrant=False, **fwd_kwargs
-                        )
-                    return orig_fn(*fwd_args, **fwd_kwargs)
-
-                return ckpt_forward
-
-            layer.forward = make_ckpt_forward(original_forward)
+            layer.forward = make_ckpt_forward(layer, layer.forward)
 
     # ---- Distillation setup (if stage == "distill") ----
     distill_trainer = None
