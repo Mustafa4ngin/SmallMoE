@@ -35,9 +35,9 @@ class WeightQuantSTE(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_wq, grad_scale):
-        # STE: pass gradient straight through
-        # scale is available via ctx.saved_tensors[0] if needed
-        return grad_wq
+        # STE: pass gradient straight through to the single input (weight).
+        # grad_scale is intentionally ignored — scale is not differentiable.
+        return grad_wq  # single return for single input
 
 
 def activation_quant(x: torch.Tensor, bits: int = 8) -> torch.Tensor:
