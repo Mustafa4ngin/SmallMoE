@@ -331,8 +331,10 @@ class TurboQuantKVCache(nn.Module):
             self.quantizer = TurboQuantMSE(head_dim, bits, seed)
 
         # State: compressed past + full-precision recent
-        self._compressed_k: list[dict[str, Tensor] | tuple[Tensor, Tensor, Tensor]] = []
-        self._compressed_v: list[dict[str, Tensor] | tuple[Tensor, Tensor, Tensor]] = []
+        # QJL mode: list of dicts (TurboQuantProd output)
+        # MSE mode: list of (norms, indices) tuples
+        self._compressed_k: list[dict[str, Tensor] | tuple[Tensor, Tensor]] = []
+        self._compressed_v: list[dict[str, Tensor] | tuple[Tensor, Tensor]] = []
         self._recent_k: Optional[Tensor] = None
         self._recent_v: Optional[Tensor] = None
         self._seq_len: int = 0
@@ -375,16 +377,18 @@ class TurboQuantKVCache(nn.Module):
             to_compress_k = all_recent_k[:, :, :n_to_compress, :]
             to_compress_v = all_recent_v[:, :, :n_to_compress, :]
 
-            # Quantize per-head
+            # Quantize per-head and store only what's needed for dequantize
             if self.use_qjl:
-                comp_k = self.quantizer.quantize(to_compress_k)
-                comp_v = self.quantizer.quantize(to_compress_v)
+                # TurboQuantProd.quantize() returns dict — store as-is
+                self._compressed_k.append(self.quantizer.quantize(to_compress_k))
+                self._compressed_v.append(self.quantizer.quantize(to_compress_v))
             else:
-                comp_k = self.quantizer.quantize(to_compress_k)
-                comp_v = self.quantizer.quantize(to_compress_v)
-
-            self._compressed_k.append(comp_k)
-            self._compressed_v.append(comp_v)
+                # TurboQuantMSE.quantize() returns (reconstructed, norms, indices)
+                # Discard `reconstructed` — only store (norms, indices) for dequantize
+                _, norms_k, indices_k = self.quantizer.quantize(to_compress_k)
+                _, norms_v, indices_v = self.quantizer.quantize(to_compress_v)
+                self._compressed_k.append((norms_k, indices_k))
+                self._compressed_v.append((norms_v, indices_v))
 
             # Keep only recent tokens in full precision
             all_recent_k = all_recent_k[:, :, n_to_compress:, :]
@@ -400,11 +404,13 @@ class TurboQuantKVCache(nn.Module):
 
         for comp_k, comp_v in zip(self._compressed_k, self._compressed_v):
             if self.use_qjl:
+                # TurboQuantProd: comp is a dict, dequantize(dict) -> Tensor
                 parts_k.append(self.quantizer.dequantize(comp_k))
                 parts_v.append(self.quantizer.dequantize(comp_v))
             else:
-                recon_k, norms_k, indices_k = comp_k
-                recon_v, norms_v, indices_v = comp_v
+                # TurboQuantMSE: comp is (norms, indices) tuple
+                norms_k, indices_k = comp_k
+                norms_v, indices_v = comp_v
                 parts_k.append(self.quantizer.dequantize(indices_k, norms_k))
                 parts_v.append(self.quantizer.dequantize(indices_v, norms_v))
 
@@ -425,9 +431,12 @@ class TurboQuantKVCache(nn.Module):
         total_compressed_tokens = 0
         for comp in self._compressed_k:
             if isinstance(comp, dict):
+                # TurboQuantProd: dict with "mse_indices" key
                 total_compressed_tokens += comp["mse_indices"].shape[2]
             else:
-                total_compressed_tokens += comp[0].shape[2]
+                # TurboQuantMSE: (norms, indices) tuple
+                # norms shape: (batch, heads, seq), indices shape: (batch, heads, seq, dim)
+                total_compressed_tokens += comp[1].shape[2]
 
         recent_tokens = self._recent_k.shape[2] if self._recent_k is not None else 0
 
