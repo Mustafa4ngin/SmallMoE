@@ -115,10 +115,8 @@ class GwenBitNetAttention(nn.Module):
             new_kv = (k, v) if use_cache else None
 
         if self.num_kv_groups > 1:
-            k = k.unsqueeze(2).expand(-1, -1, self.num_kv_groups, -1, -1)
-            k = k.reshape(bsz, self.num_heads, -1, self.head_dim)
-            v = v.unsqueeze(2).expand(-1, -1, self.num_kv_groups, -1, -1)
-            v = v.reshape(bsz, self.num_heads, -1, self.head_dim)
+            k = k.repeat_interleave(self.num_kv_groups, dim=1)
+            v = v.repeat_interleave(self.num_kv_groups, dim=1)
 
         attn_output = F.scaled_dot_product_attention(
             q, k, v,
@@ -304,11 +302,9 @@ class GwenBitNetForCausalLM(nn.Module):
         else:
             logits = F.linear(hidden_states, self.model.embed_tokens.weight)
 
-        logits = logits.float()
-
         loss = None
         if labels is not None:
-            shift_logits = logits[..., :-1, :].contiguous()
+            shift_logits = logits[..., :-1, :].contiguous().float()
             shift_labels = labels[..., 1:].contiguous()
             loss = F.cross_entropy(
                 shift_logits.view(-1, shift_logits.size(-1)),
@@ -352,20 +348,25 @@ class GwenBitNetForCausalLM(nn.Module):
         self.reset_turboquant_cache()
 
         past_key_values = None
-        generated = input_ids
-        bsz = input_ids.shape[0]
+        bsz, prefix_len = input_ids.shape
+
+        output_ids = torch.empty(
+            bsz, prefix_len + max_new_tokens,
+            dtype=input_ids.dtype, device=input_ids.device,
+        )
+        output_ids[:, :prefix_len] = input_ids
+        generated_len = prefix_len
 
         for _ in range(max_new_tokens):
             if past_key_values is not None:
-                curr_input = generated[:, -1:]
+                curr_input = output_ids[:, generated_len - 1 : generated_len]
             else:
-                curr_input = generated
+                curr_input = output_ids[:, :generated_len]
 
-            seq_so_far = generated.shape[1]
             curr_seq = curr_input.shape[1]
-            pos_start = seq_so_far - curr_seq
+            pos_start = generated_len - curr_seq
             position_ids = torch.arange(
-                pos_start, seq_so_far, device=input_ids.device
+                pos_start, generated_len, device=input_ids.device,
             ).unsqueeze(0).expand(bsz, -1)
 
             output = self.forward(
@@ -389,9 +390,10 @@ class GwenBitNetForCausalLM(nn.Module):
             else:
                 next_token = logits.argmax(dim=-1, keepdim=True)
 
-            generated = torch.cat([generated, next_token], dim=-1)
+            output_ids[:, generated_len] = next_token.squeeze(-1)
+            generated_len += 1
 
             if (next_token == eos_token_id).all():
                 break
 
-        return generated
+        return output_ids[:, :generated_len]
