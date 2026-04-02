@@ -142,7 +142,7 @@ def train(args):
     if stage == "distill":
         from training.distill import DistillationTrainer
 
-        teacher_model_name = train_cfg.get("teacher_model", "Qwen/Qwen3-4B")
+        teacher_model_name = train_cfg.get("teacher_model", "Qwen/Qwen3.5-27B")
         temperature = train_cfg.get("temperature", 5.0)
         lambda_ld = train_cfg.get("lambda_ld", 1.0)
         gamma_ad = train_cfg.get("gamma_ad", 0.0)

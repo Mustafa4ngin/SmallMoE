@@ -80,7 +80,7 @@ class DistillationLoss(nn.Module):
 
 
 class DistillationTrainer:
-    def __init__(self, student: nn.Module, teacher_name: str = "Qwen/Qwen3-4B",
+    def __init__(self, student: nn.Module, teacher_name: str = "Qwen/Qwen3.5-27B",
                  temperature: float = 5.0, lambda_ld: float = 1.0,
                  gamma_ad: float = 1e-3, distill_attention: bool = False,
                  device: str = "cuda"):
