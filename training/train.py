@@ -225,6 +225,7 @@ def train(args):
             print(f"Resumed from step {start_step}")
             model = model.to(device)
 
+    wandb = None
     if args.wandb:
         import wandb
 
@@ -250,7 +251,7 @@ def train(args):
     print(f"Learning rate: {lr}")
     print()
 
-    optimizer.zero_grad()
+    optimizer.zero_grad(set_to_none=True)
 
     for batch_idx, batch in enumerate(dataloader):
         if batch_idx < start_step * grad_accum:
@@ -291,7 +292,7 @@ def train(args):
 
             optimizer.step()
             scheduler.step()
-            optimizer.zero_grad()
+            optimizer.zero_grad(set_to_none=True)
             global_step += 1
 
             if global_step % log_interval == 0:
@@ -343,9 +344,7 @@ def train(args):
                     except Exception:
                         pass
 
-                if args.wandb:
-                    import wandb
-
+                if wandb is not None:
                     wandb.log(wandb_metrics)
 
                 log_interval_loss = 0.0
@@ -398,9 +397,7 @@ def train(args):
         print(f"\nNext step: Run SFT")
         print(f"  python training/train.py --training-config configs/sft_config.json")
 
-    if args.wandb:
-        import wandb
-
+    if wandb is not None:
         wandb.finish()
 
 
