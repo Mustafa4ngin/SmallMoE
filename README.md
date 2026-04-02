@@ -72,7 +72,7 @@ python training/train.py --training-config configs/distill_pretrain_config.json
 | Parametre | Deger |
 |-----------|-------|
 | Veri | PRETRAIN_SOURCES (20+ dil + kod) |
-| Token | ~10B |
+| Token | ~33B |
 | LR | 1e-3 (cosine decay) |
 | Batch | 4 x 16 accum = 64 effective |
 
@@ -90,7 +90,7 @@ python training/train.py --training-config configs/distill_config.json --wandb
 | Loss | CE + lambda * KL_div(student/T, teacher/T) * T^2 |
 | Temperature | 5.0 |
 | Lambda (LD) | 1.0 |
-| Token | ~6.5B |
+| Token | ~52B |
 | LR | 5e-4 (cosine decay) |
 | VRAM | ~40 GB (A100 40GB veya 2x A10) |
 
