@@ -102,8 +102,8 @@ zenginligini dogrudan etkiler. Zengin logit = derin bilgi transferi = daha zeki 
 | Katman | Kaynak | Amac |
 |--------|--------|------|
 | **Layer 1: Core Knowledge** | FineWeb-Edu, DCLM | Yuksek kaliteli, filtrelenmis EN web text |
-| **Layer 2: Diversity** | RedPajama-v2, CulturaX, FineWeb-2 | 20+ dil, domain cesitliligi |
-| **Layer 3: Synthetic/Reasoning** | Nemotron (25M), OpenHermes (1M), SmolTalk, Orca-AgentInstruct (1M) | Derin reasoning, math, code, tool-calling |
+| **Layer 2: Diversity** | CulturaX, FineWeb-2 | 20+ dil, domain cesitliligi |
+| **Layer 3: Synthetic/Reasoning** | Nemotron (25M), OpenHermes (1M), Orca-AgentInstruct (1M) | Derin reasoning, math, code, tool-calling |
 | **Layer 4: ProX Cleaning** | *(planned)* | Otomatik veri kalite filtreleme |
 
 ### Stage 3: SFT (Tool-Calling + Instruction Following + Reasoning)
@@ -112,7 +112,6 @@ zenginligini dogrudan etkiler. Zengin logit = derin bilgi transferi = daha zeki 
 |---------|-------|----------|
 | nvidia/Nemotron-Post-Training | 25M | Math, code, STEM, chat, tool-calling (CC BY 4.0) |
 | teknium/OpenHermes-2.5 | 1M+ | GPT-4 generated: code, math, CoT, roleplay |
-| HuggingFaceTB/smoltalk | 1M+ | Curated SFT mix: Magpie-Pro, conversations |
 | microsoft/orca-agentinstruct-1M | 1M | Multi-skill: editing, writing, coding, reading |
 | Agent-Ark/Toucan-1.5M | 200K subset | 495 MCP server, gercek tool execution |
 | Salesforce/xlam-function-calling-60k | 60K | 3673 API, verified |
@@ -197,7 +196,6 @@ model.reset_turboquant_cache()
 - [BitDistill: Knowledge Distillation for 1-bit LLMs](https://arxiv.org/abs/2510.13998)
 - [Llama-Nemotron: Efficient Reasoning Models](https://arxiv.org/abs/2505.00949)
 - [AgentInstruct: Toward Generative Teaching](https://arxiv.org/abs/2407.03502)
-- [RedPajama-Data-v2: 30T Token Dataset](https://together.ai/blog/redpajama-data-v2)
 
 ## 📄 Lisans
 
