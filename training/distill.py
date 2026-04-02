@@ -123,9 +123,9 @@ class DistillationTrainer:
             input_ids=input_ids,
             output_attentions=self.criterion.distill_attention,
         )
-        result = {"logits": outputs.logits}
+        result = {"logits": outputs.logits.detach()}
         if self.criterion.distill_attention and hasattr(outputs, "attentions"):
-            result["attentions"] = list(outputs.attentions)
+            result["attentions"] = [a.detach() for a in outputs.attentions]
         return result
 
     def compute_loss(self, input_ids: torch.Tensor, labels: torch.Tensor,
