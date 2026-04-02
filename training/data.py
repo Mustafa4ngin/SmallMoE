@@ -12,13 +12,14 @@ import torch
 from torch.utils.data import IterableDataset
 
 
-def _load_dataset_compat(name: str, **kwargs) -> Any:
+def _load_dataset_compat(path: str, config: str | None = None, **kwargs) -> Any:
     from datasets import load_dataset
+    kwargs.pop("name", None)
     try:
-        return load_dataset(name, **kwargs)
+        return load_dataset(path, config, **kwargs)
     except TypeError:
         kwargs.pop("trust_remote_code", None)
-        return load_dataset(name, **kwargs)
+        return load_dataset(path, config, **kwargs)
 
 
 @dataclass
@@ -64,7 +65,7 @@ PRETRAIN_SOURCES = [
     DatasetSource(name="HuggingFaceFW/fineweb-2", weight=1.0, config="ind_Latn", language="id"),
 
     # Code (~13%)
-    DatasetSource(name="bigcode/the-stack-v2-train-smol-ids", weight=12.0, text_field="content", trust_remote_code=True),
+    DatasetSource(name="codeparrot/github-code-clean", weight=12.0, text_field="code"),
 ]
 
 
@@ -289,10 +290,8 @@ class MultiDatasetMixer:
         for src in self.sources:
             kwargs = {"split": src.split, "streaming": src.streaming,
                       "trust_remote_code": src.trust_remote_code}
-            if src.config:
-                kwargs["name"] = src.config
             try:
-                ds = _load_dataset_compat(src.name, **kwargs)
+                ds = _load_dataset_compat(src.name, config=src.config, **kwargs)
                 iterators.append(iter(ds))
                 print(f"  [Mixer] Loaded: {src.name}"
                       f"{f' ({src.config})' if src.config else ''}"
@@ -340,10 +339,8 @@ class SFTMixer:
         for src in self.sources:
             kwargs = {"split": src.split, "streaming": True,
                       "trust_remote_code": src.trust_remote_code}
-            if src.config:
-                kwargs["name"] = src.config
             try:
-                ds = _load_dataset_compat(src.name, **kwargs)
+                ds = _load_dataset_compat(src.name, config=src.config, **kwargs)
                 iterators.append(iter(ds))
                 print(f"  [SFT Mixer] Loaded: {src.name}"
                       f"{f' ({src.config})' if src.config else ''}"
@@ -439,7 +436,7 @@ class StreamingTextDataset(IterableDataset):
 
     def __iter__(self):
         dataset = _load_dataset_compat(
-            self.dataset_name, name=self.dataset_config,
+            self.dataset_name, config=self.dataset_config,
             split=self.split, streaming=True,
         )
         buffer = []
