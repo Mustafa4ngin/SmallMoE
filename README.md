@@ -2,7 +2,7 @@
 
 **Qwen3'ün düşünme (thinking/reasoning) yetenekli mimarisini BitNet b1.58 (1.58-bit ternary) ağırlıklarla sıfırdan eğitme projesi.**
 
-> Hedef: Qwen3-4B'nin bilgisini Knowledge Distillation ile GwenBitNet-4B'ye aktararak, Opus seviyesinde performansı ternary ağırlıklarla (1.58-bit) ultra-hızlı inference'a taşımak.
+> Hedef: Qwen3.5-27B'nin bilgisini Knowledge Distillation ile GwenBitNet-4B'ye aktararak, yuksek performansi ternary agirliklarla (1.58-bit) ultra-hizli inference'a tasimak.
 
 ## 🏗️ Mimari
 
@@ -54,9 +54,9 @@ gwentobitnet/
 
 ## 📊 Eğitim Stratejisi: BitDistill Knowledge Distillation
 
-**Qwen3-4B (fp16 teacher) --> GwenBitNet-4B (ternary student)** bilgi aktarimi.
+**Qwen3.5-27B (bf16 teacher) --> GwenBitNet-4B (ternary student)** bilgi aktarimi.
 
-Sifirdan egitim yerine Knowledge Distillation kullanarak Qwen3-4B'nin bilgisini
+Sifirdan egitim yerine Knowledge Distillation kullanarak Qwen3.5-27B'nin bilgisini
 ternary modele aktariyoruz. Bu yaklasim ~10-15x daha az veri ile benzer performans saglar.
 
 Referans: [BitDistill (arXiv:2510.13998)](https://arxiv.org/abs/2510.13998)
@@ -78,7 +78,7 @@ python training/train.py --training-config configs/distill_pretrain_config.json
 
 ### Stage 2: Knowledge Distillation (BitDistill)
 
-Qwen3-4B teacher'dan logit KD ile bilgi aktarimi.
+Qwen3.5-27B teacher'dan logit KD ile bilgi aktarimi.
 
 ```bash
 python training/train.py --training-config configs/distill_config.json --wandb
@@ -86,13 +86,13 @@ python training/train.py --training-config configs/distill_config.json --wandb
 
 | Parametre | Deger |
 |-----------|-------|
-| Teacher | Qwen3-4B (bf16, frozen) |
+| Teacher | Qwen3.5-27B (bf16, frozen) |
 | Loss | CE + lambda * KL_div(student/T, teacher/T) * T^2 |
 | Temperature | 5.0 |
 | Lambda (LD) | 1.0 |
 | Token | ~52B |
 | LR | 5e-4 (cosine decay) |
-| VRAM | ~40 GB (A100 40GB veya 2x A10) |
+| VRAM | ~80 GB (A100 80GB veya 2x A100 40GB) |
 
 ### 4-Layer Dataset Strategy
 
@@ -142,7 +142,7 @@ pip install -r requirements.txt
 # 2. Stage 1: Continual pre-training (ternary warm-up, ~10B tokens)
 python training/train.py --training-config configs/distill_pretrain_config.json
 
-# 3. Stage 2: Knowledge distillation (Qwen3-4B teacher -> GwenBitNet student)
+# 3. Stage 2: Knowledge distillation (Qwen3.5-27B teacher -> GwenBitNet student)
 python training/train.py --training-config configs/distill_config.json --wandb
 
 # 4. Stage 3: SFT (tool-calling + instruction following)
