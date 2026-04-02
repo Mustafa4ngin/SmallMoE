@@ -31,5 +31,5 @@
     "wandb_project": "gwen-bitnet",
     "run_name": "4B-pretrain-multilingual",
 
-    "_dataset_note": "Layer 1+2: FineWeb-Edu + DCLM + RedPajama-v2 + CulturaX + FineWeb-2 (20+ langs) + code. See training/data.py PRETRAIN_SOURCES."
+    "_dataset_note": "Layer 1+2: FineWeb-Edu + DCLM + CulturaX + FineWeb-2 (20+ langs) + code. See training/data.py PRETRAIN_SOURCES."
 }
