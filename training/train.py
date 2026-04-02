@@ -1,29 +1,4 @@
-"""
-GwenBitNet multi-stage training script.
-
-Stage 1 -- Pretraining:
-    Multilingual text + code, next-token prediction, high LR.
-    python training/train.py --training-config configs/pretrain_config.json
-
-Stage 2 -- Distillation (BitDistill):
-    Knowledge distillation from Qwen3-4B (fp16 teacher) to GwenBitNet-4B (ternary student).
-    python training/train.py --training-config configs/distill_pretrain_config.json  # warm-up
-    python training/train.py --training-config configs/distill_config.json           # KD
-
-Stage 3 -- SFT (Supervised Fine-Tuning):
-    Tool-calling + instruction following, Qwen3 ChatML format, low LR.
-    python training/train.py --training-config configs/sft_config.json
-
-Features:
-    - Multi-dataset weighted mixing (20+ languages, 10+ SFT sources)
-    - Knowledge distillation with logit KD + optional attention KD
-    - Mixed precision (bf16 activations, fp32 master weights)
-    - Gradient checkpointing for memory efficiency
-    - Cosine LR schedule with warmup
-    - WandB logging
-    - Streaming datasets (no full download needed)
-    - Resume from checkpoint
-"""
+"""GwenBitNet multi-stage training script (pretrain + distill + SFT)."""
 
 import argparse
 import json
@@ -37,7 +12,6 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 
-# Add project root to path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from model.configuration_gwen_bitnet import GwenBitNetConfig
@@ -45,15 +19,9 @@ from model.modeling_gwen_bitnet import GwenBitNetForCausalLM
 from training.data import PretrainDataset, SFTDataset, StreamingTextDataset
 
 
-# ---------------------------------------------------------------------------
-# Learning rate schedule
-# ---------------------------------------------------------------------------
-
 def get_cosine_schedule_with_warmup(
     optimizer, warmup_steps: int, total_steps: int, min_lr_ratio: float = 0.1
 ):
-    """Cosine decay LR schedule with linear warmup."""
-
     def lr_lambda(step):
         if step < warmup_steps:
             return step / max(1, warmup_steps)
@@ -65,10 +33,6 @@ def get_cosine_schedule_with_warmup(
     return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
 
 
-# ---------------------------------------------------------------------------
-# Training loop (unified for both stages)
-# ---------------------------------------------------------------------------
-
 def train(args):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Device: {device}")
@@ -76,13 +40,11 @@ def train(args):
         print(f"GPU: {torch.cuda.get_device_name()}")
         print(f"Memory: {torch.cuda.get_device_properties(0).total_memory / 1e9:.1f} GB")
 
-    # ---- Load training config ----
     with open(args.training_config) as f:
         train_cfg = json.load(f)
 
     stage = train_cfg.get("stage", "pretrain")
 
-    # ---- Load model config ----
     model_config_path = train_cfg.get("model_config", args.config)
     with open(model_config_path) as f:
         config_dict = json.load(f)
@@ -128,16 +90,13 @@ def train(args):
         print(f"Resume from:  {resume_from}")
     print(f"{'='*60}\n")
 
-    # ---- Tokenizer ----
     from transformers import AutoTokenizer
-
     tokenizer = AutoTokenizer.from_pretrained(
         tokenizer_name, trust_remote_code=True
     )
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    # ---- Model ----
     model = GwenBitNetForCausalLM(config)
     params = model.count_parameters()
     print(f"Total parameters:       {params['total']:,}")
@@ -146,7 +105,6 @@ def train(args):
     print(f"Effective model size:   {params['effective_size_mb']:.1f} MB")
     print()
 
-    # Load pretrained weights for SFT stage
     if resume_from:
         resume_path = Path(resume_from)
         model_pt = resume_path / "model.pt"
@@ -165,16 +123,10 @@ def train(args):
 
     model = model.to(device)
 
-    # ---- Gradient checkpointing ----
     if use_grad_ckpt:
         model.gradient_checkpointing = True
 
         def make_ckpt_forward(module, orig_fn):
-            """Create a gradient-checkpointed forward for a decoder layer.
-
-            Each closure captures its own `module` and `orig_fn` to avoid
-            Python late-binding issues with loop variables.
-            """
             def ckpt_forward(*fwd_args, **fwd_kwargs):
                 if module.training:
                     return torch.utils.checkpoint.checkpoint(
@@ -186,7 +138,6 @@ def train(args):
         for layer in model.model.layers:
             layer.forward = make_ckpt_forward(layer, layer.forward)
 
-    # ---- Distillation setup (if stage == "distill") ----
     distill_trainer = None
     if stage == "distill":
         from training.distill import DistillationTrainer
@@ -215,11 +166,9 @@ def train(args):
         print(f"  Optimizer: {mem['optimizer_gb']:.1f} GB (AdamW states)")
         print(f"  Total:     {mem['total_estimate_gb']:.1f} GB")
 
-    # ---- Dataset ----
     print(f"\nLoading {stage} datasets...")
 
     if stage in ("pretrain", "distill"):
-        # Both pretrain and distill use the same pretraining data pipeline
         dataset = PretrainDataset(
             tokenizer=tokenizer,
             seq_len=seq_len,
@@ -232,7 +181,6 @@ def train(args):
             seed=42,
         )
     else:
-        # Fallback: single dataset (backward compat)
         dataset = StreamingTextDataset(
             tokenizer=tokenizer,
             seq_len=seq_len,
@@ -247,7 +195,6 @@ def train(args):
         pin_memory=True,
     )
 
-    # ---- Optimizer ----
     optimizer = torch.optim.AdamW(
         model.parameters(),
         lr=lr,
@@ -256,7 +203,6 @@ def train(args):
         eps=1e-8,
     )
 
-    # ---- LR schedule ----
     scheduler = get_cosine_schedule_with_warmup(
         optimizer,
         warmup_steps=warmup_steps,
@@ -264,7 +210,6 @@ def train(args):
         min_lr_ratio=min_lr_ratio,
     )
 
-    # ---- Resume optimizer state (if continuing same stage) ----
     start_step = 0
     tokens_processed = 0
 
@@ -280,7 +225,6 @@ def train(args):
             print(f"Resumed from step {start_step}")
             model = model.to(device)
 
-    # ---- WandB ----
     if args.wandb:
         import wandb
 
@@ -290,7 +234,6 @@ def train(args):
             config={**config_dict, **train_cfg},
         )
 
-    # ---- Training loop ----
     model.train()
     global_step = start_step
     log_interval_loss = 0.0
@@ -310,21 +253,18 @@ def train(args):
     optimizer.zero_grad()
 
     for batch_idx, batch in enumerate(dataloader):
-        # Skip batches if resuming
         if batch_idx < start_step * grad_accum:
             continue
 
         input_ids = batch["input_ids"].to(device)
         labels = batch["labels"].to(device)
 
-        # Forward pass with bf16
         with torch.autocast(
-            device_type="cuda", dtype=torch.bfloat16, enabled=use_bf16
+            device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16 and device.type == "cuda"
         ):
             output = model(input_ids=input_ids, labels=labels)
 
             if distill_trainer is not None:
-                # Distillation mode: compute KD loss from teacher
                 loss_dict = distill_trainer.compute_loss(
                     input_ids=input_ids,
                     labels=labels,
@@ -332,13 +272,10 @@ def train(args):
                 )
                 loss = loss_dict["loss"] / grad_accum
             else:
-                # Standard mode: CE loss only
                 loss = output["loss"] / grad_accum
 
-        # Backward
         loss.backward()
 
-        # Track unscaled loss
         if distill_trainer is not None:
             unscaled_loss = loss_dict["loss"].item()
         else:
@@ -346,7 +283,6 @@ def train(args):
         log_interval_loss += unscaled_loss
         tokens_processed += input_ids.numel()
 
-        # Gradient accumulation step
         if (batch_idx + 1) % grad_accum == 0:
             if max_grad_norm > 0:
                 torch.nn.utils.clip_grad_norm_(
@@ -358,7 +294,6 @@ def train(args):
             optimizer.zero_grad()
             global_step += 1
 
-            # Logging
             if global_step % log_interval == 0:
                 elapsed = time.time() - start_time
                 tokens_per_sec = tokens_processed / elapsed
@@ -381,7 +316,6 @@ def train(args):
                     f"GPU: {gpu_mem:.1f}GB | "
                     f"Tokens: {tokens_processed/1e9:.2f}B"
                 )
-                # Add distillation sub-losses if available
                 if distill_trainer is not None:
                     try:
                         log_line += (
@@ -416,7 +350,6 @@ def train(args):
 
                 log_interval_loss = 0.0
 
-            # Save checkpoint
             if global_step % save_interval == 0:
                 save_dir = Path(output_dir) / f"checkpoint-{global_step}"
                 save_dir.mkdir(parents=True, exist_ok=True)
@@ -441,7 +374,6 @@ def train(args):
             if global_step >= max_steps:
                 break
 
-    # ---- Final save ----
     save_dir = Path(output_dir) / "final"
     save_dir.mkdir(parents=True, exist_ok=True)
     torch.save(model.state_dict(), save_dir / "model.pt")
@@ -472,71 +404,16 @@ def train(args):
         wandb.finish()
 
 
-# ---------------------------------------------------------------------------
-# CLI
-# ---------------------------------------------------------------------------
-
 def main():
-    parser = argparse.ArgumentParser(
-        description="Train GwenBitNet (3-stage: pretrain + distill + SFT)",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-Examples:
-  # Stage 1: Pretraining (multilingual text + code)
-  python training/train.py --training-config configs/pretrain_config.json
-
-  # Stage 2a: Distillation pre-training (warm up ternary weights)
-  python training/train.py --training-config configs/distill_pretrain_config.json
-
-  # Stage 2b: Knowledge distillation (Qwen3-4B teacher -> GwenBitNet student)
-  python training/train.py --training-config configs/distill_config.json --wandb
-
-  # Stage 3: SFT (tool-calling + instruction following)
-  python training/train.py --training-config configs/sft_config.json
-
-  # Resume from checkpoint
-  python training/train.py --training-config configs/distill_config.json \\
-      --resume-checkpoint checkpoints/distill/checkpoint-10000
-        """,
-    )
-
-    # New: training config (replaces individual args)
-    parser.add_argument(
-        "--training-config",
-        type=str,
-        default=None,
-        help="Path to training config JSON (pretrain_config.json or sft_config.json)",
-    )
-
-    # Legacy: direct model config (backward compat)
-    parser.add_argument(
-        "--config",
-        type=str,
-        default="configs/gwen_bitnet_4b_config.json",
-        help="Path to model config JSON (legacy mode)",
-    )
-
-    # Resume
-    parser.add_argument(
-        "--resume-checkpoint",
-        type=str,
-        default=None,
-        help="Path to checkpoint directory to resume training from",
-    )
-
-    # WandB
-    parser.add_argument(
-        "--wandb",
-        action="store_true",
-        default=False,
-        help="Enable WandB logging",
-    )
+    parser = argparse.ArgumentParser(description="Train GwenBitNet")
+    parser.add_argument("--training-config", type=str, default=None)
+    parser.add_argument("--config", type=str, default="configs/gwen_bitnet_4b_config.json")
+    parser.add_argument("--resume-checkpoint", type=str, default=None)
+    parser.add_argument("--wandb", action="store_true", default=False)
 
     args = parser.parse_args()
 
-    # If no training config, create a default one from legacy args
     if args.training_config is None:
-        # Legacy mode: create a minimal training config
         args.training_config = _create_legacy_config(args.config)
 
     train(args)
