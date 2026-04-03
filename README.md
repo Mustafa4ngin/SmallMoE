@@ -48,7 +48,6 @@ gwentobitnet/
 │   └── convert_to_gguf.py            # GGUF dönüştürme
 ├── inference/
 │   └── test_inference.py             # Test & benchmark
-├── scripts/
 └── requirements.txt
 ```
 
@@ -94,17 +93,17 @@ python training/train.py --training-config configs/distill_config.json --wandb
 | LR | 5e-4 (cosine decay) |
 | VRAM | ~80 GB (A100 80GB veya 2x A100 40GB) |
 
-### 4-Layer Dataset Strategy
+### Dataset Strategy
 
 KD'de student'a gosterilen verinin kalitesi ve cesitliligi, teacher'in urettigi logit
 zenginligini dogrudan etkiler. Zengin logit = derin bilgi transferi = daha zeki student.
 
 | Katman | Kaynak | Amac |
 |--------|--------|------|
-| **Layer 1: Core Knowledge** | FineWeb-Edu, DCLM | Yuksek kaliteli, filtrelenmis EN web text |
-| **Layer 2: Diversity** | CulturaX, FineWeb-2 | 20+ dil, domain cesitliligi |
-| **Layer 3: Synthetic/Reasoning** | Nemotron (25M), OpenHermes (1M), Orca-AgentInstruct (1M) | Derin reasoning, math, code, tool-calling |
-| **Layer 4: ProX Cleaning** | *(planned)* | Otomatik veri kalite filtreleme |
+| **Core Knowledge** | FineWeb-Edu, DCLM | Yuksek kaliteli, filtrelenmis EN web text |
+| **Multilingual** | CulturaX, FineWeb-2 | 20+ dil, domain cesitliligi |
+| **Code** | GitHub-Code-Clean | Cok dilli kaynak kodu (86 dil, Apache-2.0) |
+| **Reasoning** | Nemotron (25M), OpenHermes (1M), Orca-AgentInstruct (1M) | Derin reasoning, math, code, tool-calling |
 
 ### Stage 3: SFT (Tool-Calling + Instruction Following + Reasoning)
 
