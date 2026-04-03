@@ -36,7 +36,7 @@
     "num_workers": 4,
 
     "wandb_project": "gwen-bitnet",
-    "run_name": "4B-distill-from-qwen3",
+    "run_name": "4B-distill-from-qwen3.5-27B",
 
     "_note": "Teacher (Qwen3.5-27B bf16) frozen. Student learns from teacher logits + ground truth labels. ~52B tokens. Requires ~80GB VRAM (teacher bf16 ~54GB + student fp32 + optimizer)."
 }
