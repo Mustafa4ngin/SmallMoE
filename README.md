@@ -198,4 +198,8 @@ model.reset_turboquant_cache()
 
 ## 📄 Lisans
 
-Apache 2.0
+[AGPL-3.0](https://www.gnu.org/licenses/agpl-3.0.html) — Dual Licensing
+
+Acik kaynak kullanim serbesttir (AGPL-3.0 kosullariyla). Ticari/proprietary kullanim icin ayri lisans gereklidir.
+
+Iletisim: engineermustafa63@gmail.com
