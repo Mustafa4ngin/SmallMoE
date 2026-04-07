@@ -17,7 +17,7 @@
 
     "batch_size": 2,
     "gradient_accumulation_steps": 32,
-    "max_steps": 400000,
+    "max_steps": 800000,
 
     "learning_rate": 5e-4,
     "min_lr_ratio": 0.01,
@@ -25,7 +25,7 @@
     "beta2": 0.95,
     "weight_decay": 0.01,
     "max_grad_norm": 1.0,
-    "warmup_steps": 4000,
+    "warmup_steps": 8000,
 
     "bf16": true,
     "gradient_checkpointing": true,
@@ -38,5 +38,5 @@
     "wandb_project": "gwen-bitnet",
     "run_name": "4B-distill-from-qwen3.5-27B",
 
-    "_note": "Teacher (Qwen3.5-27B bf16) frozen. Student learns from teacher logits + ground truth labels. ~52B tokens. Requires ~80GB VRAM (teacher bf16 ~54GB + student fp32 + optimizer)."
+    "_note": "Teacher (Qwen3.5-27B bf16) frozen. Student learns from teacher logits + ground truth labels. ~105B tokens. Requires ~80GB VRAM (teacher bf16 ~54GB + student fp32 + optimizer)."
 }
