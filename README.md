@@ -70,8 +70,8 @@ python training/train.py --training-config configs/distill_pretrain_config.json
 
 | Parametre | Deger |
 |-----------|-------|
-| Veri | PRETRAIN_SOURCES (20+ dil + kod) |
-| Token | ~33B |
+| Veri | PRETRAIN_SOURCES (20+ dil + kod + Turkce 100B+) |
+| Token | ~65B |
 | LR | 1e-3 (cosine decay) |
 | Batch | 4 x 16 accum = 64 effective |
 
@@ -89,7 +89,7 @@ python training/train.py --training-config configs/distill_config.json --wandb
 | Loss | CE + lambda * KL_div(student/T, teacher/T) * T^2 |
 | Temperature | 5.0 |
 | Lambda (LD) | 1.0 |
-| Token | ~52B |
+| Token | ~105B |
 | LR | 5e-4 (cosine decay) |
 | VRAM | ~80 GB (A100 80GB veya 2x A100 40GB) |
 
@@ -101,6 +101,7 @@ zenginligini dogrudan etkiler. Zengin logit = derin bilgi transferi = daha zeki 
 | Katman | Kaynak | Amac |
 |--------|--------|------|
 | **Core Knowledge** | FineWeb-Edu, DCLM | Yuksek kaliteli, filtrelenmis EN web text |
+| **Turkish** | Lumees TR 100B, Cosmos TR, CulturaX TR | 120B+ token deduplicated Turkce corpus |
 | **Multilingual** | CulturaX, FineWeb-2 | 20+ dil, domain cesitliligi |
 | **Code** | GitHub-Code-Clean | Cok dilli kaynak kodu (86 dil, Apache-2.0) |
 | **Reasoning** | Nemotron (25M), OpenHermes (1M), Orca-AgentInstruct (1M) | Derin reasoning, math, code, tool-calling |
@@ -119,6 +120,9 @@ zenginligini dogrudan etkiler. Zengin logit = derin bilgi transferi = daha zeki 
 | NousResearch/hermes-function-calling-v1 | 11K | Structured output |
 | CohereLabs/aya_dataset | 200K | 65 dilde instruction following |
 | atasoglu/turkish-tool-calling-10k | 10K | Turkce tool-calling |
+| barandinho/OpenTurkishDiverseReasoning-5k | 5K | Turkce reasoning + `<think>` traces |
+| AlicanKiraz0/Turkish-SFT-Dataset-v1.0 | 5.5K | Turkce genel instruction (RAG-destekli) |
+| ytu-ce-cosmos/gsm8k_tr | 8K | Turkce matematik reasoning |
 
 ```bash
 python training/train.py --training-config configs/sft_config.json
@@ -138,7 +142,7 @@ python training/train.py --training-config configs/sft_config.json
 # 1. Bagimliliklar
 pip install -r requirements.txt
 
-# 2. Stage 1: Continual pre-training (ternary warm-up, ~10B tokens)
+# 2. Stage 1: Continual pre-training (ternary warm-up, ~65B tokens)
 python training/train.py --training-config configs/distill_pretrain_config.json
 
 # 3. Stage 2: Knowledge distillation (Qwen3.5-27B teacher -> GwenBitNet student)
