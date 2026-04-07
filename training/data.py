@@ -35,12 +35,16 @@ class DatasetSource:
 
 
 PRETRAIN_SOURCES = [
-    # Layer 1: Core Knowledge (~40%)
+    # Core Knowledge — high-quality filtered EN web text (~37%)
     DatasetSource(name="HuggingFaceFW/fineweb-edu", weight=30.0, config="sample-10BT"),
     DatasetSource(name="mlfoundations/dclm-baseline-1.0", weight=13.0),
 
-    # Layer 2: Diversity (~7%)
-    DatasetSource(name="uonlp/CulturaX", weight=4.0, config="tr", language="tr", trust_remote_code=True),
+    # Turkish — large-scale deduplicated corpora (~23%)
+    DatasetSource(name="lumees/turkish-corpus-100b", weight=15.0, config="pretrain", language="tr"),
+    DatasetSource(name="ytu-ce-cosmos/Cosmos-Turkish-Corpus-v1.0", weight=8.0, language="tr"),
+    DatasetSource(name="uonlp/CulturaX", weight=2.0, config="tr", language="tr", trust_remote_code=True),
+
+    # Arabic
     DatasetSource(name="uonlp/CulturaX", weight=3.0, config="ar", language="ar", trust_remote_code=True),
 
     # Multilingual high-resource (~22%)
@@ -95,11 +99,16 @@ SFT_SOURCES = [
     SFTSource(name="NousResearch/hermes-function-calling-v1", weight=2.0, config="func_calling", format="sharegpt"),
     SFTSource(name="atasoglu/turkish-tool-calling-10k", weight=2.0, format="messages"),
 
-    # Multilingual Instruction (~18%)
+    # Multilingual Instruction (~16%)
     SFTSource(name="CohereLabs/aya_dataset", weight=15.0, format="aya"),
 
-    # Reasoning & Math (~8%)
+    # Reasoning & Math (~7%)
     SFTSource(name="Bingguang/FunReason-MT", weight=7.0, format="messages"),
+
+    # Turkish Reasoning & Instruction (~12%)
+    SFTSource(name="barandinho/OpenTurkishDiverseReasoning-5k", weight=5.0, format="messages"),
+    SFTSource(name="AlicanKiraz0/Turkish-SFT-Dataset-v1.0", weight=4.0, format="messages"),
+    SFTSource(name="ytu-ce-cosmos/gsm8k_tr", weight=3.0, format="messages"),
 ]
 
 
