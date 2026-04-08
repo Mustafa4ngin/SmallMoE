@@ -64,9 +64,18 @@ def train(args):
     import torch_xla.distributed.xla_backend  # noqa: registers 'xla://'
 
     device = torch_xla.device()
-    num_devices = xr.global_runtime_device_count()  # 32 for v4-32
+    num_devices = xr.global_runtime_device_count()  # 16 for v4-32
     rank = xr.global_ordinal()                       # 0-3 (one per host)
-    is_main = (rank == 0)
+
+    # In SPMD mode, global_ordinal() may return 0 on all hosts.
+    # Use dist process group rank for reliable main detection.
+    print(f"[INIT] Host starting — ordinal={rank}, devices={num_devices}", flush=True)
+
+    # ---- Init process group for distributed checkpoint etc. ---------------
+    dist.init_process_group("gloo", init_method="xla://")
+    dist_rank = dist.get_rank()
+    world_size = dist.get_world_size()
+    is_main = (dist_rank == 0)
 
     def log(msg):
         if is_main:
@@ -74,12 +83,8 @@ def train(args):
 
     log(f"[INIT] SPMD mode enabled")
     log(f"[INIT] Global devices: {num_devices} chips")
-    log(f"[INIT] Host rank: {rank}")
+    log(f"[INIT] Dist rank: {dist_rank}/{world_size}")
     log(f"[INIT] XLA device: {device}")
-
-    # ---- Init process group for distributed checkpoint etc. ---------------
-    dist.init_process_group("gloo", init_method="xla://")
-    log(f"[INIT] Process group initialized (world_size={dist.get_world_size()})")
 
     # ---- Create SPMD mesh -------------------------------------------------
     device_ids = np.arange(num_devices)
@@ -345,7 +350,8 @@ def train(args):
 
         # Forward pass
         output = model(input_ids=input_ids, labels=labels)
-        loss = output["loss"] / grad_accum
+        raw_loss = output["loss"]
+        loss = raw_loss / grad_accum
 
         # Backward pass
         loss.backward()
@@ -370,7 +376,7 @@ def train(args):
 
             if global_step % log_interval == 0:
                 # .item() triggers XLA sync — only at log intervals
-                running_loss = loss.item() * grad_accum
+                running_loss = raw_loss.item()
 
                 if is_main:
                     elapsed = time.time() - start_time
