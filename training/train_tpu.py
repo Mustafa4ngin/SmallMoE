@@ -144,19 +144,27 @@ def train_fn(args):
     log_main(f"Effective size: {params['effective_size_mb']:.1f} MB")
 
     # Gradient checkpointing (before moving to device)
+    # TPU requires special handling — torch.utils.checkpoint doesn't know "xla" device
     if use_grad_ckpt:
-        from torch_xla.utils.checkpoint import checkpoint as xla_checkpoint
+        try:
+            from torch_xla.utils.checkpoint import checkpoint as _ckpt_fn
+            ckpt_method = "torch_xla.utils.checkpoint"
+        except ImportError:
+            # Fallback: use torch checkpoint with reentrant mode (works on XLA)
+            def _ckpt_fn(fn, *args, **kwargs):
+                return torch.utils.checkpoint.checkpoint(fn, *args, use_reentrant=True, **kwargs)
+            ckpt_method = "torch.utils.checkpoint (reentrant)"
 
         def make_ckpt_forward(module, orig_fn):
             def ckpt_forward(*fwd_args, **fwd_kwargs):
                 if module.training:
-                    return xla_checkpoint(orig_fn, *fwd_args, **fwd_kwargs)
+                    return _ckpt_fn(orig_fn, *fwd_args, **fwd_kwargs)
                 return orig_fn(*fwd_args, **fwd_kwargs)
             return ckpt_forward
 
         for layer in model.model.layers:
             layer.forward = make_ckpt_forward(layer, layer.forward)
-        log_main("Gradient checkpointing enabled (XLA)")
+        log_main(f"Gradient checkpointing enabled ({ckpt_method})")
 
     # Move to TPU device
     model = model.to(device)
@@ -313,10 +321,12 @@ def train_fn(args):
 
             # Logging
             if global_step % log_interval == 0:
-                # Reduce loss across all chips
-                loss_tensor = torch.tensor([log_interval_loss], device=device)
-                reduced_loss = xm.mesh_reduce("loss", loss_tensor, lambda x: sum(x) / len(x))
-                avg_loss = reduced_loss.item() / (log_interval * grad_accum)
+                if use_fsdp:
+                    loss_tensor = torch.tensor([log_interval_loss], device=device)
+                    reduced_loss = xm.mesh_reduce("loss", loss_tensor, lambda x: sum(x) / len(x))
+                    avg_loss = reduced_loss.item() / (log_interval * grad_accum)
+                else:
+                    avg_loss = log_interval_loss / (log_interval * grad_accum)
 
                 if is_main_process():
                     elapsed = time.time() - start_time
@@ -350,12 +360,12 @@ def train_fn(args):
                 if is_main_process():
                     save_dir.mkdir(parents=True, exist_ok=True)
 
-                # Save FSDP consolidated state on main process
-                xm.rendezvous("pre_save")
+                # Save checkpoint
+                if use_fsdp:
+                    xm.rendezvous("pre_save")
                 if is_main_process():
-                    # Consolidate FSDP shards
                     full_state = model.state_dict()
-                    torch.save(
+                    xm.save(
                         {
                             "model_state_dict": full_state,
                             "optimizer_state_dict": optimizer.state_dict(),
@@ -366,13 +376,14 @@ def train_fn(args):
                             "train_config": train_cfg,
                             "stage": stage,
                         },
-                        save_dir / "checkpoint.pt",
+                        str(save_dir / "checkpoint.pt"),
                     )
                     with open(save_dir / "config.json", "w") as f:
                         json.dump(config_dict, f, indent=2)
                     tokenizer.save_pretrained(save_dir)
                     print(f"  Checkpoint saved: {save_dir}", flush=True)
-                xm.rendezvous("post_save")
+                if use_fsdp:
+                    xm.rendezvous("post_save")
 
             if global_step >= max_steps:
                 break
@@ -381,10 +392,11 @@ def train_fn(args):
     save_dir = Path(output_dir) / "final"
     if is_main_process():
         save_dir.mkdir(parents=True, exist_ok=True)
-    xm.rendezvous("pre_final_save")
+    if use_fsdp:
+        xm.rendezvous("pre_final_save")
     if is_main_process():
         full_state = model.state_dict()
-        torch.save(full_state, save_dir / "model.pt")
+        xm.save(full_state, str(save_dir / "model.pt"))
         with open(save_dir / "config.json", "w") as f:
             json.dump(config_dict, f, indent=2)
         tokenizer.save_pretrained(save_dir)
