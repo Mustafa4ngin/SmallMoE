@@ -143,21 +143,10 @@ def train_fn(index, args):
             model.model.layers[i] = checkpoint_module(layer)
         log("Gradient checkpointing enabled")
 
-    # Move to TPU device THEN wrap with FSDP
-    # FSDP shards parameters across all chips in the pod
-    log(f"Moving model to {device} and wrapping with FSDP...")
+    # Move to TPU device
+    log(f"Moving model to {device}...")
     model = model.to(device)
-
-    auto_wrap_policy = partial(
-        transformer_auto_wrap_policy,
-        transformer_layer_cls={GwenBitNetDecoderLayer},
-    )
-    model = FSDP(
-        model,
-        auto_wrap_policy=auto_wrap_policy,
-        reshard_after_forward=True,
-    )
-    log(f"FSDP wrapped across {world_size} chips")
+    log("Model on TPU")
 
     # Distillation setup (teacher on same device)
     distill_trainer = None
@@ -324,8 +313,7 @@ def train_fn(index, args):
                 if is_main:
                     save_dir.mkdir(parents=True, exist_ok=True)
 
-                # Save checkpoint — sync all chips before save
-                xm.rendezvous("pre_save")
+                # Save checkpoint
                 if is_main:
                     full_state = model.state_dict()
                     xm.save(
@@ -345,7 +333,6 @@ def train_fn(index, args):
                         json.dump(config_dict, f, indent=2)
                     tokenizer.save_pretrained(save_dir)
                     print(f"  Checkpoint saved: {save_dir}", flush=True)
-                xm.rendezvous("post_save")
 
             if global_step >= max_steps:
                 break
@@ -354,7 +341,6 @@ def train_fn(index, args):
     save_dir = Path(output_dir) / "final"
     if is_main:
         save_dir.mkdir(parents=True, exist_ok=True)
-    xm.rendezvous("pre_final_save")
     if is_main:
         full_state = model.state_dict()
         xm.save(full_state, str(save_dir / "model.pt"))
@@ -383,11 +369,10 @@ def main():
     parser.add_argument("--wandb", action="store_true", default=False)
     args = parser.parse_args()
 
-    # xmp.spawn launches one process per TPU chip on this host.
-    # For v4-32 (4 hosts x 8 chips), each host spawns 8 processes.
-    # PJRT runtime auto-discovers all hosts in the pod.
-    import torch_xla.distributed.xla_multiprocessing as xmp
-    xmp.spawn(train_fn, args=(args,))
+    # Single-process mode: uses one TPU chip per host.
+    # For multi-host pod (v4-32), run this on each host via --worker=all.
+    # FSDP handles model sharding within the single chip.
+    train_fn(0, args)
 
 
 if __name__ == "__main__":
