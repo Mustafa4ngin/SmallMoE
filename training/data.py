@@ -17,7 +17,7 @@ def _load_dataset_compat(path: str, config: str | None = None, **kwargs) -> Any:
     kwargs.pop("name", None)
     try:
         return load_dataset(path, config, **kwargs)
-    except TypeError:
+    except (TypeError, ValueError):
         kwargs.pop("trust_remote_code", None)
         return load_dataset(path, config, **kwargs)
 
@@ -42,10 +42,10 @@ PRETRAIN_SOURCES = [
     # Turkish — large-scale deduplicated corpora (~23%)
     DatasetSource(name="lumees/turkish-corpus-100b", weight=15.0, config="pretrain", language="tr"),
     DatasetSource(name="ytu-ce-cosmos/Cosmos-Turkish-Corpus-v1.0", weight=8.0, language="tr"),
-    DatasetSource(name="uonlp/CulturaX", weight=2.0, config="tr", language="tr", trust_remote_code=True),
+    DatasetSource(name="uonlp/CulturaX", weight=2.0, config="tr", language="tr"),
 
     # Arabic
-    DatasetSource(name="uonlp/CulturaX", weight=3.0, config="ar", language="ar", trust_remote_code=True),
+    DatasetSource(name="uonlp/CulturaX", weight=3.0, config="ar", language="ar"),
 
     # Multilingual high-resource (~22%)
     DatasetSource(name="HuggingFaceFW/fineweb-2", weight=4.0, config="rus_Cyrl", language="ru"),
