@@ -237,9 +237,8 @@ class GwenBitNetForCausalLM(nn.Module):
     def _init_weights(self, module: nn.Module):
         std = self.config.initializer_range
         if isinstance(module, BitLinear):
-            nn.init.normal_(module.weight, mean=0.0, std=std)
-            if module.bias is not None:
-                nn.init.zeros_(module.bias)
+            # BitLinear uses its own Kaiming init — don't override
+            pass
         elif isinstance(module, nn.Embedding):
             nn.init.normal_(module.weight, mean=0.0, std=std)
         elif isinstance(module, nn.Linear):

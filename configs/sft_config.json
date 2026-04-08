@@ -4,14 +4,15 @@
 
     "model_config": "configs/gwen_bitnet_4b_config.json",
     "tokenizer_name": "Qwen/Qwen3-4B",
+    "tokenizer_path": "/home/m_engin2172/tokenizer_local",
     "resume_from": "checkpoints/pretrain/final",
 
     "stage": "sft",
     "seq_len": 4096,
 
     "batch_size": 2,
-    "gradient_accumulation_steps": 32,
-    "max_steps": 60000,
+    "gradient_accumulation_steps": 8,
+    "max_steps": 30000,
 
     "learning_rate": 5e-5,
     "min_lr_ratio": 0.0,
@@ -19,7 +20,7 @@
     "beta2": 0.95,
     "weight_decay": 0.01,
     "max_grad_norm": 1.0,
-    "warmup_steps": 1000,
+    "warmup_steps": 500,
 
     "bf16": true,
     "gradient_checkpointing": true,
@@ -27,10 +28,10 @@
     "output_dir": "checkpoints/sft",
     "log_interval": 10,
     "save_interval": 2000,
-    "num_workers": 4,
+    "num_workers": 2,
 
     "wandb_project": "gwen-bitnet",
     "run_name": "4B-sft-toolcalling",
 
-    "_dataset_note": "Nemotron, OpenHermes, Orca-AgentInstruct, Toucan, xLAM, Aya, FunReason + Turkish Reasoning/Instruction/Math. ~16B tokens. See training/data.py SFT_SOURCES."
+    "_dataset_note": "SPMD: global=64, eff=512. Nemotron, OpenHermes, Orca-AgentInstruct, Toucan, xLAM, Aya, FunReason + Turkish. See training/data.py SFT_SOURCES."
 }

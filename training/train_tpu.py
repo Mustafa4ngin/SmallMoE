@@ -1,17 +1,20 @@
-"""GwenBitNet TPU training script using PyTorch/XLA + FSDP.
+"""GwenBitNet TPU training — SPMD + FSDPv2 for multi-host pods.
 
-Designed for Google Cloud TPU v4/v5e/v6e pods (multi-host).
-Uses xmp.spawn for per-host multi-process + FSDP for cross-host sharding.
+Uses PyTorch/XLA SPMD mode: ONE process per host, all chips visible
+through a global mesh. FSDPv2 (SpmdFullyShardedDataParallel) shards
+model parameters, gradients, and optimizer states across the mesh.
 
-Usage (on TPU VM, run on ALL workers simultaneously):
-    gcloud compute tpus tpu-vm ssh $TPU_NAME --worker=all --zone=$ZONE \
-        --command="cd ~/gwentobitnet && PJRT_DEVICE=TPU python training/train_tpu.py \
+Architecture (v4-32 = 4 hosts × 8 chips = 32 chips total):
+  - Each host runs a single Python process
+  - SPMD runtime exposes all 32 chips as a unified mesh
+  - FSDPv2 shards model across 'fsdp' mesh axis
+  - Data is sharded across 'fsdp' axis (each chip gets a slice)
+  - No xmp.spawn needed — avoids host RAM OOM from multiple model copies
+
+Launch (run on ALL workers simultaneously):
+    gcloud compute tpus tpu-vm ssh $TPU_NAME --worker=all --zone=$ZONE \\
+        --command="cd ~/gwentobitnet && PJRT_DEVICE=TPU python3 training/train_tpu.py \\
         --training-config configs/pretrain_config.json --wandb"
-
-    Or SSH into one worker and run in tmux:
-    tmux new -s train
-    PJRT_DEVICE=TPU python training/train_tpu.py \
-        --training-config configs/pretrain_config.json --wandb
 """
 
 import argparse
@@ -24,9 +27,13 @@ from pathlib import Path
 
 import torch
 import torch.nn as nn
-import torch.distributed as dist
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
+
+# ---------------------------------------------------------------------------
+# Must set env before importing torch_xla
+# ---------------------------------------------------------------------------
+os.environ.setdefault("PJRT_DEVICE", "TPU")
 
 
 def get_cosine_schedule_with_warmup(optimizer, warmup_steps, total_steps, min_lr_ratio=0.1):
@@ -38,34 +45,50 @@ def get_cosine_schedule_with_warmup(optimizer, warmup_steps, total_steps, min_lr
     return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
 
 
-def train_fn(index, args):
-    """Training function spawned per TPU chip."""
+def train(args):
+    """Main training function — one process per TPU host."""
+    import numpy as np
     import torch_xla
     import torch_xla.core.xla_model as xm
     import torch_xla.runtime as xr
-    from torch_xla.distributed.fsdp import XlaFullyShardedDataParallel as FSDP
-    from torch_xla.distributed.fsdp import checkpoint_module
-    from torch_xla.distributed.fsdp.wrap import transformer_auto_wrap_policy
-    from torch.utils.data import DataLoader
+    import torch_xla.distributed.spmd as xs
+    import torch_xla.distributed.parallel_loader as pl
+    import torch.distributed as dist
     from functools import partial
+    from torch.utils.data import DataLoader
 
-    from model.configuration_gwen_bitnet import GwenBitNetConfig
-    from model.modeling_gwen_bitnet import GwenBitNetForCausalLM, GwenBitNetDecoderLayer
-    from training.data import PretrainDataset, SFTDataset
+    # ---- Enable SPMD mode (must be before any XLA tensor creation) --------
+    xr.use_spmd()
 
-    device = xm.xla_device()
-    world_size = xr.world_size()
-    rank = xr.global_ordinal()
+    # ---- Import XLA backend for dist.init_process_group -------------------
+    import torch_xla.distributed.xla_backend  # noqa: registers 'xla://'
+
+    device = torch_xla.device()
+    num_devices = xr.global_runtime_device_count()  # 32 for v4-32
+    rank = xr.global_ordinal()                       # 0-3 (one per host)
     is_main = (rank == 0)
 
     def log(msg):
         if is_main:
             print(msg, flush=True)
 
-    log(f"TPU device: {device}")
-    log(f"World size: {world_size} chips")
-    log(f"Rank: {rank}")
+    log(f"[INIT] SPMD mode enabled")
+    log(f"[INIT] Global devices: {num_devices} chips")
+    log(f"[INIT] Host rank: {rank}")
+    log(f"[INIT] XLA device: {device}")
 
+    # ---- Init process group for distributed checkpoint etc. ---------------
+    dist.init_process_group("gloo", init_method="xla://")
+    log(f"[INIT] Process group initialized (world_size={dist.get_world_size()})")
+
+    # ---- Create SPMD mesh -------------------------------------------------
+    device_ids = np.arange(num_devices)
+    mesh_shape = (num_devices, 1)
+    mesh = xs.Mesh(device_ids, mesh_shape, ("fsdp", "model"))
+    xs.set_global_mesh(mesh)
+    log(f"[INIT] SPMD mesh: shape={mesh_shape}, axes=('fsdp', 'model')")
+
+    # ---- Load config ------------------------------------------------------
     with open(args.training_config) as f:
         train_cfg = json.load(f)
 
@@ -74,13 +97,15 @@ def train_fn(index, args):
     model_config_path = train_cfg.get("model_config", args.config)
     with open(model_config_path) as f:
         config_dict = json.load(f)
+
+    from model.configuration_gwen_bitnet import GwenBitNetConfig
     config = GwenBitNetConfig(
         **{k: v for k, v in config_dict.items() if not k.startswith("_")}
     )
 
     seq_len = train_cfg.get("seq_len", 2048)
-    batch_size = train_cfg.get("batch_size", 4)
-    grad_accum = train_cfg.get("gradient_accumulation_steps", 8)
+    per_device_batch = train_cfg.get("batch_size", 4)
+    grad_accum = train_cfg.get("gradient_accumulation_steps", 4)
     max_steps = train_cfg.get("max_steps", 100_000)
     lr = train_cfg.get("learning_rate", 1e-3)
     min_lr_ratio = train_cfg.get("min_lr_ratio", 0.1)
@@ -93,11 +118,14 @@ def train_fn(index, args):
     output_dir = train_cfg.get("output_dir", "checkpoints")
     log_interval = train_cfg.get("log_interval", 10)
     save_interval = train_cfg.get("save_interval", 5000)
-    num_workers = train_cfg.get("num_workers", 4)
     wandb_project = train_cfg.get("wandb_project", "gwen-bitnet")
     run_name = train_cfg.get("run_name", f"gwenbitnet-{stage}")
     resume_from = train_cfg.get("resume_from", None)
     tokenizer_name = train_cfg.get("tokenizer_name", "Qwen/Qwen3-4B")
+
+    # In SPMD mode, the single process feeds ALL devices.
+    # Global batch = per_device_batch * num_devices (sharded on 'fsdp' axis).
+    global_batch = per_device_batch * num_devices
 
     log(f"\n{'='*60}")
     log(f"GwenBitNet TPU Training — Stage: {stage.upper()}")
@@ -105,21 +133,39 @@ def train_fn(index, args):
     log(f"Model: {model_config_path}")
     log(f"Hidden: {config.hidden_size}, Layers: {config.num_hidden_layers}")
     log(f"Heads: {config.num_attention_heads} (KV: {config.num_key_value_heads})")
-    log(f"Seq len: {seq_len}, Batch: {batch_size}, Accum: {grad_accum}")
-    log(f"World size: {world_size} TPU chips")
+    log(f"Seq len: {seq_len}")
+    log(f"Per-device batch: {per_device_batch}")
+    log(f"Global batch (SPMD): {global_batch}")
+    log(f"Grad accum: {grad_accum}")
+    log(f"Effective batch: {global_batch * grad_accum}")
+    log(f"Devices: {num_devices} TPU chips")
     log(f"{'='*60}\n")
 
+    # ---- Tokenizer --------------------------------------------------------
     from transformers import AutoTokenizer
-    tokenizer = AutoTokenizer.from_pretrained(tokenizer_name, trust_remote_code=True)
+    tokenizer_path = train_cfg.get("tokenizer_path", None)
+    if tokenizer_path and Path(tokenizer_path).exists():
+        log(f"Loading tokenizer from local: {tokenizer_path}")
+        tokenizer = AutoTokenizer.from_pretrained(tokenizer_path, trust_remote_code=True)
+    else:
+        log(f"Loading tokenizer from hub: {tokenizer_name}")
+        tokenizer = AutoTokenizer.from_pretrained(tokenizer_name, trust_remote_code=True)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    # Create model on CPU then convert to bfloat16 to reduce memory (14GB fp32 -> 7GB bf16)
-    log("Creating model...")
+    # ---- Create model on CPU in bfloat16 ----------------------------------
+    log("Creating model on CPU (bfloat16)...")
+    from model.modeling_gwen_bitnet import GwenBitNetForCausalLM, GwenBitNetDecoderLayer
+
     model = GwenBitNetForCausalLM(config)
     model = model.to(dtype=torch.bfloat16)
-    log("Converted to bfloat16")
 
+    params = model.count_parameters()
+    log(f"Total parameters: {params['total']:,}")
+    log(f"BitLinear: {params['bitlinear_params']:,}")
+    log(f"Effective size: {params['effective_size_mb']:.0f} MB")
+
+    # ---- Load checkpoint weights (on CPU before FSDP) ---------------------
     if resume_from:
         resume_path = Path(resume_from)
         model_pt = resume_path / "model.pt"
@@ -128,61 +174,73 @@ def train_fn(index, args):
             log(f"Loading weights from {model_pt}...")
             state_dict = torch.load(model_pt, map_location="cpu", weights_only=True)
             model.load_state_dict(state_dict, strict=False)
+            del state_dict
+            log("Weights loaded")
         elif ckpt_pt.exists():
             log(f"Loading checkpoint from {ckpt_pt}...")
             ckpt = torch.load(ckpt_pt, map_location="cpu", weights_only=True)
             model.load_state_dict(ckpt["model_state_dict"], strict=False)
+            del ckpt
+            log("Checkpoint loaded")
 
-    params = model.count_parameters()
-    log(f"Total parameters: {params['total']:,}")
-    log(f"BitLinear: {params['bitlinear_params']:,}")
-
-    # Gradient checkpointing via FSDP checkpoint_module
+    # ---- Gradient checkpointing -------------------------------------------
     if use_grad_ckpt:
+        from torch_xla.distributed.fsdp import checkpoint_module
         for i, layer in enumerate(model.model.layers):
             model.model.layers[i] = checkpoint_module(layer)
         log("Gradient checkpointing enabled")
 
-    # Move to TPU device
+    # ---- Move model to XLA device -----------------------------------------
     log(f"Moving model to {device}...")
     model = model.to(device)
-    log("Model on TPU")
+    log("Model on XLA device")
 
-    # Distillation setup (teacher on same device)
-    distill_trainer = None
-    if stage == "distill":
-        from training.distill import DistillationTrainer
+    # ---- Wrap with FSDPv2 (SPMD-based FSDP) -------------------------------
+    log("Wrapping model with FSDPv2 (SPMD)...")
+    from torch_xla.experimental.spmd_fully_sharded_data_parallel import (
+        SpmdFullyShardedDataParallel as FSDPv2,
+    )
+    from torch_xla.distributed.fsdp.wrap import transformer_auto_wrap_policy
 
-        teacher_model_name = train_cfg.get("teacher_model", "Qwen/Qwen3.5-27B")
-        distill_trainer = DistillationTrainer(
-            student=model,
-            teacher_name=teacher_model_name,
-            temperature=train_cfg.get("temperature", 5.0),
-            lambda_ld=train_cfg.get("lambda_ld", 1.0),
-            gamma_ad=train_cfg.get("gamma_ad", 0.0),
-            distill_attention=train_cfg.get("distill_attention", False),
-            device=str(device),
-        )
-        distill_trainer.load_teacher()
-        log(f"Teacher loaded: {teacher_model_name}")
+    auto_wrap_policy = partial(
+        transformer_auto_wrap_policy,
+        transformer_layer_cls={GwenBitNetDecoderLayer},
+    )
 
-    # Dataset
+    model = FSDPv2(model, auto_wrap_policy=auto_wrap_policy)
+    log("FSDPv2 wrapping complete — model sharded across mesh")
+
+    # ---- Dataset -----------------------------------------------------------
     log(f"Loading {stage} datasets...")
-    if stage in ("pretrain", "distill"):
-        dataset = PretrainDataset(tokenizer=tokenizer, seq_len=seq_len, seed=42 + rank)
-    elif stage == "sft":
-        dataset = SFTDataset(tokenizer=tokenizer, max_len=seq_len, seed=42 + rank)
-    else:
-        dataset = PretrainDataset(tokenizer=tokenizer, seq_len=seq_len, seed=42 + rank)
+    from training.data import PretrainDataset, SFTDataset
 
+    # Each host gets a different seed for data diversity
+    data_seed = 42 + rank
+    if stage in ("pretrain", "distill"):
+        dataset = PretrainDataset(tokenizer=tokenizer, seq_len=seq_len, seed=data_seed)
+    elif stage == "sft":
+        dataset = SFTDataset(tokenizer=tokenizer, max_len=seq_len, seed=data_seed)
+    else:
+        dataset = PretrainDataset(tokenizer=tokenizer, seq_len=seq_len, seed=data_seed)
+
+    # DataLoader with num_workers=0 for streaming datasets (avoids fork issues)
     dataloader = DataLoader(
         dataset,
-        batch_size=batch_size,
-        num_workers=num_workers,
+        batch_size=global_batch,
+        num_workers=0,
         drop_last=True,
     )
 
-    # Optimizer & scheduler
+    # Wrap with MpDeviceLoader for async host-to-device transfer + sharding.
+    # input_sharding shards the batch dim across 'fsdp' axis.
+    input_sharding = xs.ShardingSpec(mesh, ("fsdp", None))
+    mp_dataloader = pl.MpDeviceLoader(
+        dataloader,
+        device,
+        input_sharding=input_sharding,
+    )
+
+    # ---- Optimizer & scheduler ---------------------------------------------
     optimizer = torch.optim.AdamW(
         model.parameters(),
         lr=lr,
@@ -192,16 +250,17 @@ def train_fn(index, args):
     )
 
     scheduler = get_cosine_schedule_with_warmup(
-        optimizer, warmup_steps=warmup_steps, total_steps=max_steps, min_lr_ratio=min_lr_ratio,
+        optimizer, warmup_steps=warmup_steps, total_steps=max_steps,
+        min_lr_ratio=min_lr_ratio,
     )
 
-    # Resume optimizer state
+    # ---- Resume optimizer/scheduler state ----------------------------------
     start_step = 0
     tokens_processed = 0
     if args.resume_checkpoint:
-        ckpt_path = Path(args.resume_checkpoint) / "checkpoint.pt"
+        ckpt_path = Path(args.resume_checkpoint) / "training_state.pt"
         if ckpt_path.exists():
-            log(f"Resuming from {ckpt_path}...")
+            log(f"Resuming training state from {ckpt_path}...")
             ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
             start_step = ckpt.get("global_step", 0)
             tokens_processed = ckpt.get("tokens_processed", 0)
@@ -210,26 +269,36 @@ def train_fn(index, args):
                 scheduler.load_state_dict(ckpt["scheduler_state_dict"])
             except Exception as e:
                 log(f"WARNING: Could not load optimizer/scheduler state: {e}")
+            del ckpt
             log(f"Resumed from step {start_step}")
 
-    # WandB (main process only)
+    # ---- WandB (main process only) ----------------------------------------
     wandb_run = None
     if args.wandb and is_main:
-        import wandb
-        wandb_run = wandb.init(
-            project=wandb_project,
-            name=f"{run_name}-tpu-v4x{world_size}",
-            config={**config_dict, **train_cfg, "world_size": world_size},
-        )
+        try:
+            import wandb
+            wandb_run = wandb.init(
+                project=wandb_project,
+                name=f"{run_name}-tpu-v4x{num_devices}",
+                config={
+                    **config_dict, **train_cfg,
+                    "num_devices": num_devices,
+                    "global_batch": global_batch,
+                    "effective_batch": global_batch * grad_accum,
+                },
+            )
+            log("WandB initialized")
+        except Exception as e:
+            log(f"WARNING: WandB init failed: {e}")
 
-    # Training loop
-    effective_batch = batch_size * grad_accum * world_size
+    # ---- Training loop -----------------------------------------------------
+    effective_batch = global_batch * grad_accum
     tokens_per_step = effective_batch * seq_len
 
     log(f"\nStarting {stage} training...")
-    log(f"Micro batch per chip: {batch_size}")
+    log(f"Per-device batch: {per_device_batch}")
+    log(f"Global batch (SPMD): {global_batch}")
     log(f"Grad accum: {grad_accum}")
-    log(f"World size: {world_size}")
     log(f"Effective batch: {effective_batch}")
     log(f"Tokens/step: {tokens_per_step:,}")
     log(f"Total tokens: ~{max_steps * tokens_per_step / 1e9:.1f}B")
@@ -238,115 +307,106 @@ def train_fn(index, args):
 
     model.train()
     global_step = start_step
-    log_interval_loss = 0.0
+    running_loss = 0.0
     start_time = time.time()
 
     optimizer.zero_grad()
 
-    for batch_idx, batch in enumerate(dataloader):
+    for batch_idx, batch in enumerate(mp_dataloader):
+        # Skip batches if resuming
         if batch_idx < start_step * grad_accum:
+            if batch_idx % 1000 == 0 and is_main:
+                print(f"  Skipping batch {batch_idx}/{start_step * grad_accum}...",
+                      flush=True)
             continue
 
-        input_ids = batch["input_ids"].to(device)
-        labels = batch["labels"].to(device)
+        input_ids = batch["input_ids"]   # Already on XLA device, sharded
+        labels = batch["labels"]
 
-        # TPU uses bf16 natively — no autocast needed, but can use for consistency
+        # Forward pass
         output = model(input_ids=input_ids, labels=labels)
+        loss = output["loss"] / grad_accum
 
-        if distill_trainer is not None:
-            loss_dict = distill_trainer.compute_loss(
-                input_ids=input_ids, labels=labels, student_output=output,
-            )
-            loss = loss_dict["loss"] / grad_accum
-        else:
-            loss = output["loss"] / grad_accum
-
+        # Backward pass
         loss.backward()
-
-        # Accumulate loss for logging
-        log_interval_loss += loss.item() * grad_accum
-        tokens_processed += input_ids.numel() * world_size
+        xm.mark_step()  # Execute graph after each micro-batch
 
         if (batch_idx + 1) % grad_accum == 0:
+            # Gradient clipping
             if max_grad_norm > 0:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
 
+            # Optimizer step
             optimizer.step()
-            xm.mark_step()
             scheduler.step()
             optimizer.zero_grad()
-            global_step += 1
+            xm.mark_step()
 
-            # Logging
+            global_step += 1
+            tokens_processed += tokens_per_step
+
             if global_step % log_interval == 0:
-                avg_loss = log_interval_loss / (log_interval * grad_accum)
+                # .item() triggers XLA sync — only at log intervals
+                running_loss = loss.item() * grad_accum
 
                 if is_main:
                     elapsed = time.time() - start_time
-                    tps = tokens_processed / elapsed
+                    tps = tokens_processed / elapsed if elapsed > 0 else 0
                     current_lr = scheduler.get_last_lr()[0]
 
                     log_line = (
                         f"[{stage.upper()}] "
                         f"Step {global_step:>7d}/{max_steps} | "
-                        f"Loss: {avg_loss:.4f} | "
+                        f"Loss: {running_loss:.4f} | "
                         f"LR: {current_lr:.2e} | "
                         f"Tok/s: {tps:,.0f} | "
-                        f"Tokens: {tokens_processed/1e9:.2f}B"
+                        f"Tokens: {tokens_processed/1e9:.3f}B"
                     )
                     print(log_line, flush=True)
 
                     if wandb_run is not None:
                         wandb_run.log({
-                            "loss": avg_loss,
+                            "loss": running_loss,
                             "learning_rate": current_lr,
                             "tokens_per_second": tps,
                             "tokens_processed": tokens_processed,
                             "global_step": global_step,
-                        })
-
-                log_interval_loss = 0.0
+                        }, step=global_step)
 
             # Save checkpoint
             if global_step % save_interval == 0:
-                save_dir = Path(output_dir) / f"checkpoint-{global_step}"
-                if is_main:
-                    save_dir.mkdir(parents=True, exist_ok=True)
-
-                # Save checkpoint
-                if is_main:
-                    full_state = model.state_dict()
-                    xm.save(
-                        {
-                            "model_state_dict": full_state,
-                            "optimizer_state_dict": optimizer.state_dict(),
-                            "scheduler_state_dict": scheduler.state_dict(),
-                            "global_step": global_step,
-                            "tokens_processed": tokens_processed,
-                            "config": config_dict,
-                            "train_config": train_cfg,
-                            "stage": stage,
-                        },
-                        str(save_dir / "checkpoint.pt"),
-                    )
-                    with open(save_dir / "config.json", "w") as f:
-                        json.dump(config_dict, f, indent=2)
-                    tokenizer.save_pretrained(save_dir)
-                    print(f"  Checkpoint saved: {save_dir}", flush=True)
+                _save_checkpoint(
+                    model=model,
+                    optimizer=optimizer,
+                    scheduler=scheduler,
+                    tokenizer=tokenizer,
+                    config_dict=config_dict,
+                    train_cfg=train_cfg,
+                    stage=stage,
+                    global_step=global_step,
+                    tokens_processed=tokens_processed,
+                    output_dir=output_dir,
+                    is_main=is_main,
+                )
 
             if global_step >= max_steps:
                 break
 
-    # Final save
-    save_dir = Path(output_dir) / "final"
-    if is_main:
-        save_dir.mkdir(parents=True, exist_ok=True)
-    if is_main:
-        full_state = model.state_dict()
-        xm.save(full_state, str(save_dir / "model.pt"))
-        with open(save_dir / "config.json", "w") as f:
-            json.dump(config_dict, f, indent=2)
-        tokenizer.save_pretrained(save_dir)
+    # ---- Final save --------------------------------------------------------
+    _save_checkpoint(
+        model=model,
+        optimizer=optimizer,
+        scheduler=scheduler,
+        tokenizer=tokenizer,
+        config_dict=config_dict,
+        train_cfg=train_cfg,
+        stage=stage,
+        global_step=global_step,
+        tokens_processed=tokens_processed,
+        output_dir=output_dir,
+        is_main=is_main,
+        is_final=True,
+    )
 
     total_time = time.time() - start_time
     log(f"\n{'='*60}")
@@ -354,25 +414,65 @@ def train_fn(index, args):
     log(f"  Steps: {global_step:,}")
     log(f"  Tokens: {tokens_processed/1e9:.2f}B")
     log(f"  Time: {total_time/3600:.1f} hours")
-    log(f"  Model saved: {save_dir}")
+    log(f"  Avg tok/s: {tokens_processed/total_time:,.0f}")
     log(f"{'='*60}")
 
     if wandb_run is not None:
         wandb_run.finish()
 
+    dist.destroy_process_group()
+
+
+def _save_checkpoint(
+    model, optimizer, scheduler, tokenizer,
+    config_dict, train_cfg, stage,
+    global_step, tokens_processed,
+    output_dir, is_main, is_final=False,
+):
+    """Save checkpoint — full model state from SPMD-sharded model."""
+    import torch_xla.core.xla_model as xm
+
+    tag = "final" if is_final else f"checkpoint-{global_step}"
+    save_dir = Path(output_dir) / tag
+
+    if is_main:
+        save_dir.mkdir(parents=True, exist_ok=True)
+
+    # xm.save handles SPMD state consolidation
+    model_state = model.state_dict()
+    xm.save(model_state, str(save_dir / "model.pt"))
+
+    training_state = {
+        "global_step": global_step,
+        "tokens_processed": tokens_processed,
+        "config": config_dict,
+        "train_config": train_cfg,
+        "stage": stage,
+        "optimizer_state_dict": optimizer.state_dict(),
+        "scheduler_state_dict": scheduler.state_dict(),
+    }
+    xm.save(training_state, str(save_dir / "training_state.pt"))
+
+    if is_main:
+        with open(save_dir / "config.json", "w") as f:
+            json.dump(config_dict, f, indent=2)
+        tokenizer.save_pretrained(save_dir)
+        print(f"  ✓ Checkpoint saved: {save_dir}", flush=True)
+
 
 def main():
-    parser = argparse.ArgumentParser(description="Train GwenBitNet on TPU")
-    parser.add_argument("--training-config", type=str, required=True)
-    parser.add_argument("--config", type=str, default="configs/gwen_bitnet_4b_config.json")
-    parser.add_argument("--resume-checkpoint", type=str, default=None)
-    parser.add_argument("--wandb", action="store_true", default=False)
+    parser = argparse.ArgumentParser(description="Train GwenBitNet on TPU (SPMD + FSDPv2)")
+    parser.add_argument("--training-config", type=str, required=True,
+                        help="Path to training config JSON")
+    parser.add_argument("--config", type=str, default="configs/gwen_bitnet_4b_config.json",
+                        help="Path to model config JSON (fallback)")
+    parser.add_argument("--resume-checkpoint", type=str, default=None,
+                        help="Path to checkpoint directory to resume from")
+    parser.add_argument("--wandb", action="store_true", default=False,
+                        help="Enable WandB logging")
     args = parser.parse_args()
 
-    # Single-process mode: uses one TPU chip per host.
-    # For multi-host pod (v4-32), run this on each host via --worker=all.
-    # FSDP handles model sharding within the single chip.
-    train_fn(0, args)
+    train(args)
 
 
 if __name__ == "__main__":
