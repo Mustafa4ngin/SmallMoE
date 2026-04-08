@@ -207,7 +207,23 @@ def train(args):
         transformer_layer_cls={GwenBitNetDecoderLayer},
     )
 
-    model = FSDPv2(model, auto_wrap_policy=auto_wrap_policy)
+    # FSDPv2 needs a custom shard_output for dict outputs.
+    # Our model returns {"logits": Tensor, "loss": Tensor|None, ...}
+    # We shard the logits on the batch dim and leave loss (scalar) unsharded.
+    def shard_output_fn(output, mesh):
+        if isinstance(output, dict):
+            for key, val in output.items():
+                if isinstance(val, torch.Tensor) and val.dim() >= 2:
+                    # Shard batch dim of multi-dim tensors (logits etc.)
+                    xs.mark_sharding(val, mesh, ("fsdp",) + (None,) * (val.dim() - 1))
+            # Don't shard scalars (loss) or None values
+        elif isinstance(output, (tuple, list)):
+            for val in output:
+                if isinstance(val, torch.Tensor) and val.dim() >= 2:
+                    xs.mark_sharding(val, mesh, ("fsdp",) + (None,) * (val.dim() - 1))
+
+    model = FSDPv2(model, auto_wrap_policy=auto_wrap_policy,
+                   shard_output=shard_output_fn)
     log("FSDPv2 wrapping complete — model sharded across mesh")
 
     # ---- Dataset -----------------------------------------------------------
