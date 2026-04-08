@@ -114,37 +114,40 @@ def train_fn(index, args):
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    # Create model on CPU first
+    # Create model on CPU then convert to bfloat16 to reduce memory (14GB fp32 -> 7GB bf16)
+    log("Creating model...")
     model = GwenBitNetForCausalLM(config)
+    model = model.to(dtype=torch.bfloat16)
+    log("Converted to bfloat16")
 
     if resume_from:
         resume_path = Path(resume_from)
         model_pt = resume_path / "model.pt"
         ckpt_pt = resume_path / "checkpoint.pt"
         if model_pt.exists():
-            log_main(f"Loading weights from {model_pt}...")
+            log(f"Loading weights from {model_pt}...")
             state_dict = torch.load(model_pt, map_location="cpu", weights_only=True)
             model.load_state_dict(state_dict, strict=False)
         elif ckpt_pt.exists():
-            log_main(f"Loading checkpoint from {ckpt_pt}...")
+            log(f"Loading checkpoint from {ckpt_pt}...")
             ckpt = torch.load(ckpt_pt, map_location="cpu", weights_only=True)
             model.load_state_dict(ckpt["model_state_dict"], strict=False)
 
     params = model.count_parameters()
     log(f"Total parameters: {params['total']:,}")
     log(f"BitLinear: {params['bitlinear_params']:,}")
-    log(f"Effective size: {params['effective_size_mb']:.1f} MB")
 
     # Gradient checkpointing via FSDP checkpoint_module
     if use_grad_ckpt:
         for i, layer in enumerate(model.model.layers):
             model.model.layers[i] = checkpoint_module(layer)
-        log("Gradient checkpointing enabled (FSDP checkpoint_module)")
+        log("Gradient checkpointing enabled")
 
-    # Move to TPU device
+    # Move to TPU device THEN wrap with FSDP
+    # FSDP shards parameters across all chips in the pod
+    log(f"Moving model to {device} and wrapping with FSDP...")
     model = model.to(device)
 
-    # FSDP wrapping — required for multi-chip and large models
     auto_wrap_policy = partial(
         transformer_auto_wrap_policy,
         transformer_layer_cls={GwenBitNetDecoderLayer},
