@@ -45,6 +45,51 @@ def get_cosine_schedule_with_warmup(optimizer, warmup_steps, total_steps, min_lr
     return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
 
 
+def _clip_grad_norm_spmd(
+    model: torch.nn.Module,
+    max_norm: float,
+    num_devices: int,
+) -> torch.Tensor:
+    """Gradient clipping that is correct under FSDPv2 / SPMD sharding.
+
+    In SPMD mode each device holds a *shard* of the gradients, so
+    ``torch.nn.utils.clip_grad_norm_`` only sees the local shard and
+    computes a norm that is roughly ``global_norm / sqrt(num_devices)``.
+    This causes over-aggressive clipping.
+
+    Fix: compute the sum-of-squares over the local shard, multiply by
+    ``num_devices`` to recover the (approximate) global sum-of-squares,
+    then derive the clip coefficient from that.
+
+    All operations stay on-device (no .item() / host sync) so they fuse
+    into the XLA graph.
+    """
+    parameters = [p for p in model.parameters() if p.grad is not None]
+    if not parameters:
+        return torch.tensor(0.0)
+
+    device = parameters[0].grad.device
+
+    # Local sum-of-squares (over this device's shard)
+    local_norm_sq = torch.zeros(1, device=device, dtype=torch.float32)
+    for p in parameters:
+        local_norm_sq += p.grad.data.float().pow(2).sum()
+
+    # Approximate global norm² = local × num_devices
+    # (FSDPv2 shards each param across all devices on the 'fsdp' axis)
+    global_norm_sq = local_norm_sq * num_devices
+    global_norm = global_norm_sq.sqrt()
+
+    # Clip coefficient (stays as tensor — no host sync)
+    clip_coef = max_norm / (global_norm + 1e-6)
+    clip_coef = torch.clamp(clip_coef, max=1.0)
+
+    for p in parameters:
+        p.grad.data.mul_(clip_coef)
+
+    return global_norm
+
+
 def train(args):
     """Main training function — one process per TPU host."""
     import numpy as np
@@ -235,8 +280,11 @@ def train(args):
     log(f"Loading {stage} datasets...")
     from training.data import PretrainDataset, SFTDataset
 
-    # Each host gets a different seed for data diversity
-    data_seed = 42 + rank
+    # Each host gets a different seed for data diversity.
+    # NOTE: Use dist_rank (from dist.get_rank()), NOT rank (from xr.global_ordinal()).
+    # In SPMD mode, global_ordinal() may return 0 on ALL hosts, causing every
+    # host to produce identical data and wasting N-1 hosts' compute.
+    data_seed = 42 + dist_rank
     if stage in ("pretrain", "distill"):
         dataset = PretrainDataset(tokenizer=tokenizer, seq_len=seq_len, seed=data_seed)
     elif stage == "sft":
@@ -283,10 +331,46 @@ def train(args):
     start_step = 0
     tokens_processed = 0
     if args.resume_checkpoint:
-        ckpt_path = Path(args.resume_checkpoint) / "training_state.pt"
-        if ckpt_path.exists():
-            log(f"Resuming training state from {ckpt_path}...")
-            ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+        resume_dir = Path(args.resume_checkpoint)
+
+        # Detect checkpoint format
+        meta_path = resume_dir / "training_meta.json"
+        legacy_path = resume_dir / "training_state.pt"
+
+        if meta_path.exists():
+            # ---- dist_cp format (recommended) ----
+            log(f"Resuming from dist_cp checkpoint: {resume_dir}...")
+            with open(meta_path) as f:
+                meta = json.load(f)
+            start_step = meta.get("global_step", 0)
+            tokens_processed = meta.get("tokens_processed", 0)
+
+            try:
+                import torch.distributed.checkpoint as dist_cp
+                from torch_xla.experimental.distributed_checkpoint import (
+                    SPMDLoadPlanner,
+                )
+                state_dict = {
+                    "model": model.state_dict(),
+                    "optimizer": optimizer.state_dict(),
+                    "scheduler": scheduler.state_dict(),
+                }
+                dist_cp.load(
+                    state_dict=state_dict,
+                    storage_reader=dist_cp.FileSystemReader(str(resume_dir)),
+                    planner=SPMDLoadPlanner(),
+                )
+                model.load_state_dict(state_dict["model"])
+                optimizer.load_state_dict(state_dict["optimizer"])
+                scheduler.load_state_dict(state_dict["scheduler"])
+                log(f"Resumed (dist_cp) from step {start_step}")
+            except Exception as e:
+                log(f"WARNING: dist_cp load failed ({e}), skipping optimizer/scheduler resume")
+
+        elif legacy_path.exists():
+            # ---- Legacy xm.save format ----
+            log(f"Resuming from legacy checkpoint: {legacy_path}...")
+            ckpt = torch.load(legacy_path, map_location="cpu", weights_only=True)
             start_step = ckpt.get("global_step", 0)
             tokens_processed = ckpt.get("tokens_processed", 0)
             try:
@@ -295,7 +379,10 @@ def train(args):
             except Exception as e:
                 log(f"WARNING: Could not load optimizer/scheduler state: {e}")
             del ckpt
-            log(f"Resumed from step {start_step}")
+            log(f"Resumed (legacy) from step {start_step}")
+
+        else:
+            log(f"WARNING: No checkpoint state found at {resume_dir}")
 
     # ---- WandB (main process only) ----------------------------------------
     wandb_run = None
@@ -361,9 +448,15 @@ def train(args):
             xm.mark_step()
 
         if (batch_idx + 1) % grad_accum == 0:
-            # Gradient clipping
+            # Gradient clipping — SPMD-aware.
+            # NOTE: torch.nn.utils.clip_grad_norm_ computes a LOCAL norm
+            # over each device's gradient shard, not the true global norm.
+            # In FSDPv2/SPMD with N devices, the local norm ≈ global/√N,
+            # leading to over-aggressive clipping that can stall training.
+            # We scale the local norm² by num_devices to approximate the
+            # global norm, then clip uniformly.
             if max_grad_norm > 0:
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+                _clip_grad_norm_spmd(model, max_grad_norm, num_devices)
 
             # Optimizer step
             optimizer.step()
@@ -458,35 +551,95 @@ def _save_checkpoint(
     global_step, tokens_processed,
     output_dir, is_main, is_final=False,
 ):
-    """Save checkpoint — full model state from SPMD-sharded model."""
+    """Save checkpoint — full model state from SPMD-sharded model.
+
+    Uses ``torch.distributed.checkpoint`` with ``SPMDSavePlanner`` when
+    available (the officially recommended approach for multi-host SPMD).
+    Falls back to ``xm.save`` (master-only, sufficient for single-host
+    or when dist_cp is not installed).
+
+    NOTE on xm.save: In SPMD mode, ``model.state_dict()`` triggers an
+    all-gather that consolidates shards into a full tensor on every host.
+    ``xm.save`` then writes only on ordinal-0.  This works but is
+    memory-intensive (full model on every host).  ``dist_cp`` avoids
+    this by saving shards directly.
+    """
     import torch_xla.core.xla_model as xm
+    import torch.distributed as dist
 
     tag = "final" if is_final else f"checkpoint-{global_step}"
     save_dir = Path(output_dir) / tag
 
+    # Ensure directory exists on all hosts (needed for dist_cp)
     if is_main:
         save_dir.mkdir(parents=True, exist_ok=True)
+    # Barrier so non-main hosts wait for mkdir
+    if dist.is_initialized():
+        dist.barrier()
 
-    # xm.save handles SPMD state consolidation
-    model_state = model.state_dict()
-    xm.save(model_state, str(save_dir / "model.pt"))
+    # ---- Try distributed checkpoint (recommended for multi-host SPMD) ----
+    _saved_with_dist_cp = False
+    try:
+        import torch.distributed.checkpoint as dist_cp
+        from torch_xla.experimental.distributed_checkpoint import (
+            SPMDSavePlanner,
+        )
 
-    training_state = {
-        "global_step": global_step,
-        "tokens_processed": tokens_processed,
-        "config": config_dict,
-        "train_config": train_cfg,
-        "stage": stage,
-        "optimizer_state_dict": optimizer.state_dict(),
-        "scheduler_state_dict": scheduler.state_dict(),
-    }
-    xm.save(training_state, str(save_dir / "training_state.pt"))
+        state_dict = {
+            "model": model.state_dict(),
+            "optimizer": optimizer.state_dict(),
+            "scheduler": scheduler.state_dict(),
+        }
+
+        dist_cp.save(
+            state_dict=state_dict,
+            storage_writer=dist_cp.FileSystemWriter(str(save_dir)),
+            planner=SPMDSavePlanner(),
+        )
+        _saved_with_dist_cp = True
+
+        # Save lightweight metadata (only on main)
+        if is_main:
+            import json as _json
+            meta = {
+                "global_step": global_step,
+                "tokens_processed": tokens_processed,
+                "config": config_dict,
+                "train_config": train_cfg,
+                "stage": stage,
+                "checkpoint_format": "dist_cp",
+            }
+            with open(save_dir / "training_meta.json", "w") as f:
+                _json.dump(meta, f, indent=2)
+
+    except (ImportError, Exception) as e:
+        if is_main:
+            print(f"  ⚠ dist_cp save failed ({e}), falling back to xm.save",
+                  flush=True)
+
+    # ---- Fallback: xm.save (works single-host, best-effort multi-host) ---
+    if not _saved_with_dist_cp:
+        model_state = model.state_dict()
+        xm.save(model_state, str(save_dir / "model.pt"))
+
+        training_state = {
+            "global_step": global_step,
+            "tokens_processed": tokens_processed,
+            "config": config_dict,
+            "train_config": train_cfg,
+            "stage": stage,
+            "optimizer_state_dict": optimizer.state_dict(),
+            "scheduler_state_dict": scheduler.state_dict(),
+            "checkpoint_format": "xm_save",
+        }
+        xm.save(training_state, str(save_dir / "training_state.pt"))
 
     if is_main:
         with open(save_dir / "config.json", "w") as f:
             json.dump(config_dict, f, indent=2)
         tokenizer.save_pretrained(save_dir)
-        print(f"  ✓ Checkpoint saved: {save_dir}", flush=True)
+        fmt = "dist_cp" if _saved_with_dist_cp else "xm.save"
+        print(f"  ✓ Checkpoint saved ({fmt}): {save_dir}", flush=True)
 
 
 def main():
