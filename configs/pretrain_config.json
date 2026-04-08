@@ -10,10 +10,10 @@
     "seq_len": 2048,
 
     "batch_size": 4,
-    "gradient_accumulation_steps": 2,
+    "gradient_accumulation_steps": 1,
     "max_steps": 500000,
 
-    "_batch_note": "SPMD: global_batch = batch_size(4) × num_devices(16) = 64. effective_batch = 64 × 2 = 128. tokens/step = 128 × 2048 = 262,144.",
+    "_batch_note": "v6e-64: global_batch = batch_size(4) × num_devices(64) = 256. effective_batch = 256. tokens/step = 256 × 2048 = 524,288. grad_accum=1 for max throughput.",
 
     "learning_rate": 1.5e-3,
     "min_lr_ratio": 0.1,
