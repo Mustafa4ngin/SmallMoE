@@ -29,7 +29,7 @@
     "output_dir": "checkpoints/pretrain",
     "log_interval": 10,
     "save_interval": 5000,
-    "num_workers": 4,
+    "num_workers": 0,
 
     "wandb_project": "gwen-bitnet",
     "run_name": "4B-pretrain-multilingual",

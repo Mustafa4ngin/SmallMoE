@@ -239,8 +239,8 @@ def train(args):
     else:
         dataset = PretrainDataset(tokenizer=tokenizer, seq_len=seq_len, seed=data_seed)
 
-    # DataLoader with workers for parallel data loading
-    dl_num_workers = train_cfg.get("num_workers", 4)
+    # DataLoader — num_workers=0 for streaming datasets (avoids deadlock)
+    dl_num_workers = train_cfg.get("num_workers", 0)
     dl_kwargs = dict(
         batch_size=global_batch,
         num_workers=dl_num_workers,
@@ -349,7 +349,10 @@ def train(args):
 
         # Backward pass
         loss.backward()
-        xm.mark_step()  # Execute graph after each micro-batch
+
+        # Only mark_step between micro-batches when doing gradient accumulation
+        if grad_accum > 1 and (batch_idx + 1) % grad_accum != 0:
+            xm.mark_step()
 
         if (batch_idx + 1) % grad_accum == 0:
             # Gradient clipping
@@ -360,7 +363,7 @@ def train(args):
             optimizer.step()
             scheduler.step()
             optimizer.zero_grad()
-            xm.mark_step()
+            xm.mark_step()  # Single mark_step per optimizer step
 
             global_step += 1
             tokens_processed += tokens_per_step
