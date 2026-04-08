@@ -42,8 +42,11 @@ gwentobitnet/
 ├── training/
 │   ├── data.py                       # Multi-dataset mixer + SFT formatter
 │   ├── distill.py                    # BitDistill knowledge distillation
-│   ├── train.py                      # 3-aşamalı eğitim scripti
+│   ├── train.py                      # 3-aşamalı eğitim scripti (GPU)
+│   ├── train_tpu.py                  # TPU eğitim scripti (FSDP + XLA)
 │   └── colab_train.ipynb             # Colab Pro+ notebook
+├── scripts/
+│   └── setup_tpu.sh                  # TPU VM kurulum scripti
 ├── conversion/
 │   └── convert_to_gguf.py            # GGUF dönüştürme
 ├── inference/
@@ -157,6 +160,32 @@ python conversion/convert_to_gguf.py --model-dir checkpoints/sft/final --outtype
 # 6. BitNet.cpp ile inference
 python ~/BitNet/run_inference.py -m output/ggml-model-tl1.gguf -p "Merhaba" -cnv
 ```
+
+## ☁️ Google Cloud TPU Egitimi
+
+TPU v4/v5e/v6e pod'larinda egitim icin `train_tpu.py` scripti mevcuttur.
+
+```bash
+# 1. TPU VM olustur (v4-32 on-demand)
+gcloud compute tpus tpu-vm create gwenbitnet \
+    --zone=us-central2-b --accelerator-type=v4-32 \
+    --version=tpu-ubuntu2204-base --project=qwen2bitnet
+
+# 2. Setup scriptini calistir
+gcloud compute tpus tpu-vm ssh gwenbitnet --zone=us-central2-b \
+    --command="bash ~/gwentobitnet/scripts/setup_tpu.sh"
+
+# 3. Egitimi baslat (tum worker'larda)
+gcloud compute tpus tpu-vm ssh gwenbitnet --worker=all --zone=us-central2-b \
+    --command="cd ~/gwentobitnet && PJRT_DEVICE=TPU python training/train_tpu.py \
+    --training-config configs/pretrain_config.json --wandb"
+```
+
+| TPU | Chip | ~343B Token Suresi |
+|-----|------|--------------------|
+| v4-32 (on-demand) | 32 | ~7-10 gun |
+| v5e-64 (spot) | 64 | ~4-5 gun |
+| v6e-64 (spot) | 64 | ~3-4 gun |
 
 ## ⚡ TurboQuant KV Cache Compression
 
