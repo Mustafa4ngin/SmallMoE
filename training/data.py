@@ -68,8 +68,8 @@ PRETRAIN_SOURCES = [
     DatasetSource(name="HuggingFaceFW/fineweb-2", weight=1.0, config="hin_Deva", language="hi"),
     DatasetSource(name="HuggingFaceFW/fineweb-2", weight=1.0, config="ind_Latn", language="id"),
 
-    # Code (~13%)
-    DatasetSource(name="codeparrot/github-code-clean", weight=12.0, text_field="code"),
+    # Code (~10%)
+    DatasetSource(name="OpenCoder-LLM/opc-fineweb-code-corpus", weight=12.0),
 ]
 
 
