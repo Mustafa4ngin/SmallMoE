@@ -143,29 +143,39 @@ def train_fn(args):
     log_main(f"BitLinear: {params['bitlinear_params']:,}")
     log_main(f"Effective size: {params['effective_size_mb']:.1f} MB")
 
+    # Gradient checkpointing (before moving to device)
+    if use_grad_ckpt:
+        def make_ckpt_forward(module, orig_fn):
+            def ckpt_forward(*fwd_args, **fwd_kwargs):
+                if module.training:
+                    return torch.utils.checkpoint.checkpoint(
+                        orig_fn, *fwd_args, use_reentrant=False, **fwd_kwargs
+                    )
+                return orig_fn(*fwd_args, **fwd_kwargs)
+            return ckpt_forward
+
+        for layer in model.model.layers:
+            layer.forward = make_ckpt_forward(layer, layer.forward)
+        log_main("Gradient checkpointing enabled")
+
     # Move to TPU device
     model = model.to(device)
 
-    # Wrap with FSDP for multi-chip sharding
-    auto_wrap_policy = partial(
-        transformer_auto_wrap_policy,
-        transformer_layer_cls={GwenBitNetDecoderLayer},
-    )
-
-    if use_grad_ckpt:
-        # Apply gradient checkpointing to each decoder layer before FSDP wrap
-        for i, layer in enumerate(model.model.layers):
-            model.model.layers[i] = checkpoint_module(layer)
-
-    model = FSDP(
-        model,
-        auto_wrap_policy=auto_wrap_policy,
-        reshard_after_forward=True,
-    )
-
-    log_main(f"FSDP wrapped with {world_size} shards")
-    if use_grad_ckpt:
-        log_main("Gradient checkpointing enabled")
+    # FSDP only when multi-chip is properly connected
+    use_fsdp = world_size > 1
+    if use_fsdp:
+        auto_wrap_policy = partial(
+            transformer_auto_wrap_policy,
+            transformer_layer_cls={GwenBitNetDecoderLayer},
+        )
+        model = FSDP(
+            model,
+            auto_wrap_policy=auto_wrap_policy,
+            reshard_after_forward=True,
+        )
+        log_main(f"FSDP wrapped with {world_size} shards")
+    else:
+        log_main(f"Running without FSDP (world_size={world_size})")
 
     # Distillation setup (teacher on same device)
     distill_trainer = None
@@ -282,7 +292,8 @@ def train_fn(args):
 
         loss.backward()
 
-        # Accumulate loss for logging
+        # Accumulate loss for logging (mark_step to materialize)
+        xm.mark_step()
         loss_val = loss.item() * grad_accum
         log_interval_loss += loss_val
         tokens_processed += input_ids.numel() * world_size
@@ -291,7 +302,11 @@ def train_fn(args):
             if max_grad_norm > 0:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
 
-            xm.optimizer_step(optimizer)
+            if use_fsdp:
+                xm.optimizer_step(optimizer)
+            else:
+                optimizer.step()
+                xm.mark_step()
             scheduler.step()
             optimizer.zero_grad()
             global_step += 1
