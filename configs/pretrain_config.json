@@ -9,11 +9,11 @@
     "stage": "pretrain",
     "seq_len": 2048,
 
-    "batch_size": 4,
-    "gradient_accumulation_steps": 4,
+    "batch_size": 8,
+    "gradient_accumulation_steps": 1,
     "max_steps": 500000,
 
-    "_batch_note": "SPMD: global_batch = batch_size(4) × num_devices(32) = 128. effective_batch = 128 × grad_accum(4) = 512. tokens/step = 512 × 2048 ≈ 1M. total ≈ 500K × 1M = ~524B tokens. At 200K tok/s ≈ 30 days.",
+    "_batch_note": "SPMD: global_batch = batch_size(8) × num_devices(16) = 128. effective_batch = 128. tokens/step = 128 × 2048 = 262,144. grad_accum=1 for max TPU utilization.",
 
     "learning_rate": 1.5e-3,
     "min_lr_ratio": 0.1,
@@ -29,7 +29,7 @@
     "output_dir": "checkpoints/pretrain",
     "log_interval": 10,
     "save_interval": 5000,
-    "num_workers": 2,
+    "num_workers": 4,
 
     "wandb_project": "gwen-bitnet",
     "run_name": "4B-pretrain-multilingual",

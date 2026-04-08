@@ -239,13 +239,17 @@ def train(args):
     else:
         dataset = PretrainDataset(tokenizer=tokenizer, seq_len=seq_len, seed=data_seed)
 
-    # DataLoader with num_workers=0 for streaming datasets (avoids fork issues)
-    dataloader = DataLoader(
-        dataset,
+    # DataLoader with workers for parallel data loading
+    dl_num_workers = train_cfg.get("num_workers", 4)
+    dl_kwargs = dict(
         batch_size=global_batch,
-        num_workers=0,
+        num_workers=dl_num_workers,
         drop_last=True,
     )
+    if dl_num_workers > 0:
+        dl_kwargs["prefetch_factor"] = 4
+        dl_kwargs["persistent_workers"] = True
+    dataloader = DataLoader(dataset, **dl_kwargs)
 
     # Wrap with MpDeviceLoader for async host-to-device transfer + sharding.
     # input_sharding shards the batch dim across 'fsdp' axis.
