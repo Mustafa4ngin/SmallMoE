@@ -331,46 +331,10 @@ def train(args):
     start_step = 0
     tokens_processed = 0
     if args.resume_checkpoint:
-        resume_dir = Path(args.resume_checkpoint)
-
-        # Detect checkpoint format
-        meta_path = resume_dir / "training_meta.json"
-        legacy_path = resume_dir / "training_state.pt"
-
-        if meta_path.exists():
-            # ---- dist_cp format (recommended) ----
-            log(f"Resuming from dist_cp checkpoint: {resume_dir}...")
-            with open(meta_path) as f:
-                meta = json.load(f)
-            start_step = meta.get("global_step", 0)
-            tokens_processed = meta.get("tokens_processed", 0)
-
-            try:
-                import torch.distributed.checkpoint as dist_cp
-                from torch_xla.experimental.distributed_checkpoint import (
-                    SPMDLoadPlanner,
-                )
-                state_dict = {
-                    "model": model.state_dict(),
-                    "optimizer": optimizer.state_dict(),
-                    "scheduler": scheduler.state_dict(),
-                }
-                dist_cp.load(
-                    state_dict=state_dict,
-                    storage_reader=dist_cp.FileSystemReader(str(resume_dir)),
-                    planner=SPMDLoadPlanner(),
-                )
-                model.load_state_dict(state_dict["model"])
-                optimizer.load_state_dict(state_dict["optimizer"])
-                scheduler.load_state_dict(state_dict["scheduler"])
-                log(f"Resumed (dist_cp) from step {start_step}")
-            except Exception as e:
-                log(f"WARNING: dist_cp load failed ({e}), skipping optimizer/scheduler resume")
-
-        elif legacy_path.exists():
-            # ---- Legacy xm.save format ----
-            log(f"Resuming from legacy checkpoint: {legacy_path}...")
-            ckpt = torch.load(legacy_path, map_location="cpu", weights_only=True)
+        ckpt_path = Path(args.resume_checkpoint) / "training_state.pt"
+        if ckpt_path.exists():
+            log(f"Resuming from {ckpt_path}...")
+            ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
             start_step = ckpt.get("global_step", 0)
             tokens_processed = ckpt.get("tokens_processed", 0)
             try:
@@ -379,10 +343,9 @@ def train(args):
             except Exception as e:
                 log(f"WARNING: Could not load optimizer/scheduler state: {e}")
             del ckpt
-            log(f"Resumed (legacy) from step {start_step}")
-
+            log(f"Resumed from step {start_step}")
         else:
-            log(f"WARNING: No checkpoint state found at {resume_dir}")
+            log(f"WARNING: No checkpoint found at {ckpt_path}")
 
     # ---- WandB (main process only) ----------------------------------------
     wandb_run = None
@@ -551,95 +514,35 @@ def _save_checkpoint(
     global_step, tokens_processed,
     output_dir, is_main, is_final=False,
 ):
-    """Save checkpoint — full model state from SPMD-sharded model.
-
-    Uses ``torch.distributed.checkpoint`` with ``SPMDSavePlanner`` when
-    available (the officially recommended approach for multi-host SPMD).
-    Falls back to ``xm.save`` (master-only, sufficient for single-host
-    or when dist_cp is not installed).
-
-    NOTE on xm.save: In SPMD mode, ``model.state_dict()`` triggers an
-    all-gather that consolidates shards into a full tensor on every host.
-    ``xm.save`` then writes only on ordinal-0.  This works but is
-    memory-intensive (full model on every host).  ``dist_cp`` avoids
-    this by saving shards directly.
-    """
+    """Save checkpoint via xm.save (handles SPMD consolidation)."""
     import torch_xla.core.xla_model as xm
-    import torch.distributed as dist
 
     tag = "final" if is_final else f"checkpoint-{global_step}"
     save_dir = Path(output_dir) / tag
 
-    # Ensure directory exists on all hosts (needed for dist_cp)
     if is_main:
         save_dir.mkdir(parents=True, exist_ok=True)
-    # Barrier so non-main hosts wait for mkdir
-    if dist.is_initialized():
-        dist.barrier()
 
-    # ---- Try distributed checkpoint (recommended for multi-host SPMD) ----
-    _saved_with_dist_cp = False
-    try:
-        import torch.distributed.checkpoint as dist_cp
-        from torch_xla.experimental.distributed_checkpoint import (
-            SPMDSavePlanner,
-        )
+    # xm.save handles SPMD consolidation — only writes on ordinal 0
+    model_state = model.state_dict()
+    xm.save(model_state, str(save_dir / "model.pt"))
 
-        state_dict = {
-            "model": model.state_dict(),
-            "optimizer": optimizer.state_dict(),
-            "scheduler": scheduler.state_dict(),
-        }
-
-        dist_cp.save(
-            state_dict=state_dict,
-            storage_writer=dist_cp.FileSystemWriter(str(save_dir)),
-            planner=SPMDSavePlanner(),
-        )
-        _saved_with_dist_cp = True
-
-        # Save lightweight metadata (only on main)
-        if is_main:
-            import json as _json
-            meta = {
-                "global_step": global_step,
-                "tokens_processed": tokens_processed,
-                "config": config_dict,
-                "train_config": train_cfg,
-                "stage": stage,
-                "checkpoint_format": "dist_cp",
-            }
-            with open(save_dir / "training_meta.json", "w") as f:
-                _json.dump(meta, f, indent=2)
-
-    except (ImportError, Exception) as e:
-        if is_main:
-            print(f"  ⚠ dist_cp save failed ({e}), falling back to xm.save",
-                  flush=True)
-
-    # ---- Fallback: xm.save (works single-host, best-effort multi-host) ---
-    if not _saved_with_dist_cp:
-        model_state = model.state_dict()
-        xm.save(model_state, str(save_dir / "model.pt"))
-
-        training_state = {
-            "global_step": global_step,
-            "tokens_processed": tokens_processed,
-            "config": config_dict,
-            "train_config": train_cfg,
-            "stage": stage,
-            "optimizer_state_dict": optimizer.state_dict(),
-            "scheduler_state_dict": scheduler.state_dict(),
-            "checkpoint_format": "xm_save",
-        }
-        xm.save(training_state, str(save_dir / "training_state.pt"))
+    training_state = {
+        "global_step": global_step,
+        "tokens_processed": tokens_processed,
+        "config": config_dict,
+        "train_config": train_cfg,
+        "stage": stage,
+        "optimizer_state_dict": optimizer.state_dict(),
+        "scheduler_state_dict": scheduler.state_dict(),
+    }
+    xm.save(training_state, str(save_dir / "training_state.pt"))
 
     if is_main:
         with open(save_dir / "config.json", "w") as f:
             json.dump(config_dict, f, indent=2)
         tokenizer.save_pretrained(save_dir)
-        fmt = "dist_cp" if _saved_with_dist_cp else "xm.save"
-        print(f"  ✓ Checkpoint saved ({fmt}): {save_dir}", flush=True)
+        print(f"  ✓ Checkpoint saved: {save_dir}", flush=True)
 
 
 def main():

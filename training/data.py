@@ -331,6 +331,15 @@ class MultiDatasetMixer:
                 if w_sum == 0:
                     break
                 active_weights = [w / w_sum for w in active_weights]
+            except Exception as e:
+                # Network errors (503, timeout, etc.) — disable this source
+                print(f"  [Mixer] ERROR {active_sources[idx].name}: {e}")
+                active_weights[idx] = 0.0
+                iterators[idx] = None
+                w_sum = sum(active_weights)
+                if w_sum == 0:
+                    break
+                active_weights = [w / w_sum for w in active_weights]
 
 
 class SFTMixer:
