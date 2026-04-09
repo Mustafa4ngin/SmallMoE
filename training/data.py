@@ -332,14 +332,27 @@ class MultiDatasetMixer:
                     break
                 active_weights = [w / w_sum for w in active_weights]
             except Exception as e:
-                # Network errors (503, timeout, etc.) — disable this source
+                # Network errors (503, timeout, etc.) — retry after delay
                 print(f"  [Mixer] ERROR {active_sources[idx].name}: {e}")
-                active_weights[idx] = 0.0
-                iterators[idx] = None
-                w_sum = sum(active_weights)
-                if w_sum == 0:
-                    break
-                active_weights = [w / w_sum for w in active_weights]
+                print(f"  [Mixer] Retrying {active_sources[idx].name} in 30s...")
+                import time as _time
+                _time.sleep(30)
+                try:
+                    kwargs = {"split": active_sources[idx].split,
+                              "streaming": active_sources[idx].streaming,
+                              "trust_remote_code": active_sources[idx].trust_remote_code}
+                    ds = _load_dataset_compat(active_sources[idx].name,
+                                              config=active_sources[idx].config, **kwargs)
+                    iterators[idx] = iter(ds)
+                    print(f"  [Mixer] Reconnected: {active_sources[idx].name}")
+                except Exception:
+                    print(f"  [Mixer] Retry failed, skipping: {active_sources[idx].name}")
+                    active_weights[idx] = 0.0
+                    iterators[idx] = None
+                    w_sum = sum(active_weights)
+                    if w_sum == 0:
+                        break
+                    active_weights = [w / w_sum for w in active_weights]
 
 
 class SFTMixer:
