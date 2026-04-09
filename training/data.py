@@ -315,9 +315,27 @@ class MultiDatasetMixer:
             raise RuntimeError("No datasets could be loaded!")
         active_weights = [w / w_sum for w in active_weights]
 
+        import time as _time
+        last_reconnect = [0.0] * len(iterators)  # timestamp of last reconnect attempt
+
         while True:
             idx = rng.choices(range(len(iterators)), weights=active_weights, k=1)[0]
             if iterators[idx] is None:
+                # Throttled reconnect — at most once per 60 seconds per source
+                now = _time.monotonic()
+                if now - last_reconnect[idx] < 60:
+                    continue
+                last_reconnect[idx] = now
+                try:
+                    kwargs = {"split": active_sources[idx].split,
+                              "streaming": active_sources[idx].streaming,
+                              "trust_remote_code": active_sources[idx].trust_remote_code}
+                    ds = _load_dataset_compat(active_sources[idx].name,
+                                              config=active_sources[idx].config, **kwargs)
+                    iterators[idx] = iter(ds)
+                    print(f"  [Mixer] Reconnected: {active_sources[idx].name}")
+                except Exception:
+                    pass  # Still down, will retry in 60s
                 continue
             try:
                 example = next(iterators[idx])
@@ -332,27 +350,10 @@ class MultiDatasetMixer:
                     break
                 active_weights = [w / w_sum for w in active_weights]
             except Exception as e:
-                # Network errors (503, timeout, etc.) — retry after delay
+                # Network errors (503, timeout, etc.) — mark for reconnect
                 print(f"  [Mixer] ERROR {active_sources[idx].name}: {e}")
-                print(f"  [Mixer] Retrying {active_sources[idx].name} in 30s...")
-                import time as _time
-                _time.sleep(30)
-                try:
-                    kwargs = {"split": active_sources[idx].split,
-                              "streaming": active_sources[idx].streaming,
-                              "trust_remote_code": active_sources[idx].trust_remote_code}
-                    ds = _load_dataset_compat(active_sources[idx].name,
-                                              config=active_sources[idx].config, **kwargs)
-                    iterators[idx] = iter(ds)
-                    print(f"  [Mixer] Reconnected: {active_sources[idx].name}")
-                except Exception:
-                    print(f"  [Mixer] Retry failed, skipping: {active_sources[idx].name}")
-                    active_weights[idx] = 0.0
-                    iterators[idx] = None
-                    w_sum = sum(active_weights)
-                    if w_sum == 0:
-                        break
-                    active_weights = [w / w_sum for w in active_weights]
+                iterators[idx] = None
+                last_reconnect[idx] = _time.monotonic()  # Don't retry immediately
 
 
 class SFTMixer:
