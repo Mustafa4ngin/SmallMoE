@@ -327,25 +327,39 @@ def train(args):
         min_lr_ratio=min_lr_ratio,
     )
 
-    # ---- Resume optimizer/scheduler state ----------------------------------
+    # ---- Resume training state -----------------------------------------------
     start_step = 0
     tokens_processed = 0
     if args.resume_checkpoint:
-        ckpt_path = Path(args.resume_checkpoint) / "training_state.pt"
-        if ckpt_path.exists():
-            log(f"Resuming from {ckpt_path}...")
-            ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+        resume_dir = Path(args.resume_checkpoint)
+        meta_path = resume_dir / "training_meta.json"
+        legacy_path = resume_dir / "training_state.pt"
+
+        if meta_path.exists():
+            with open(meta_path) as f:
+                meta = json.load(f)
+            start_step = meta.get("global_step", 0)
+            tokens_processed = meta.get("tokens_processed", 0)
+            log(f"Resumed from step {start_step} (meta)")
+        elif legacy_path.exists():
+            ckpt = torch.load(legacy_path, map_location="cpu", weights_only=True)
             start_step = ckpt.get("global_step", 0)
             tokens_processed = ckpt.get("tokens_processed", 0)
             try:
                 optimizer.load_state_dict(ckpt["optimizer_state_dict"])
                 scheduler.load_state_dict(ckpt["scheduler_state_dict"])
             except Exception as e:
-                log(f"WARNING: Could not load optimizer/scheduler state: {e}")
+                log(f"WARNING: Could not load optimizer/scheduler: {e}")
             del ckpt
-            log(f"Resumed from step {start_step}")
+            log(f"Resumed from step {start_step} (legacy)")
         else:
-            log(f"WARNING: No checkpoint found at {ckpt_path}")
+            log(f"WARNING: No checkpoint state at {resume_dir}")
+
+        # Fast-forward scheduler to correct step
+        if start_step > 0:
+            for _ in range(start_step):
+                scheduler.step()
+            log(f"Scheduler fast-forwarded to step {start_step}")
 
     # ---- WandB (main process only) ----------------------------------------
     wandb_run = None
@@ -524,25 +538,28 @@ def _save_checkpoint(
         save_dir.mkdir(parents=True, exist_ok=True)
 
     # xm.save handles SPMD consolidation — only writes on ordinal 0
-    model_state = model.state_dict()
-    xm.save(model_state, str(save_dir / "model.pt"))
+    try:
+        model_state = model.state_dict()
+        xm.save(model_state, str(save_dir / "model.pt"))
 
-    training_state = {
-        "global_step": global_step,
-        "tokens_processed": tokens_processed,
-        "config": config_dict,
-        "train_config": train_cfg,
-        "stage": stage,
-        "optimizer_state_dict": optimizer.state_dict(),
-        "scheduler_state_dict": scheduler.state_dict(),
-    }
-    xm.save(training_state, str(save_dir / "training_state.pt"))
-
-    if is_main:
-        with open(save_dir / "config.json", "w") as f:
-            json.dump(config_dict, f, indent=2)
-        tokenizer.save_pretrained(save_dir)
-        print(f"  ✓ Checkpoint saved: {save_dir}", flush=True)
+        # Save training metadata as simple JSON (no xm.save — avoids multi-host sync)
+        if is_main:
+            meta = {
+                "global_step": global_step,
+                "tokens_processed": tokens_processed,
+                "config": config_dict,
+                "train_config": train_cfg,
+                "stage": stage,
+            }
+            with open(save_dir / "training_meta.json", "w") as f:
+                json.dump(meta, f, indent=2)
+            with open(save_dir / "config.json", "w") as f:
+                json.dump(config_dict, f, indent=2)
+            tokenizer.save_pretrained(save_dir)
+            print(f"  ✓ Checkpoint saved: {save_dir}", flush=True)
+    except Exception as e:
+        if is_main:
+            print(f"  ⚠ Checkpoint save error: {e}", flush=True)
 
 
 def main():

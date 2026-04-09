@@ -9,11 +9,11 @@
     "stage": "pretrain",
     "seq_len": 2048,
 
-    "batch_size": 4,
-    "gradient_accumulation_steps": 2,
+    "batch_size": 6,
+    "gradient_accumulation_steps": 1,
     "max_steps": 500000,
 
-    "_batch_note": "v4-32: global_batch = batch_size(4) × num_devices(16) = 64. effective_batch = 64 × 2 = 128. tokens/step = 128 × 2048 = 262,144.",
+    "_batch_note": "v4-32: global_batch = batch_size(6) × num_devices(16) = 96. effective_batch = 96. tokens/step = 96 × 2048 = 196,608.",
 
     "learning_rate": 1.5e-3,
     "min_lr_ratio": 0.1,
