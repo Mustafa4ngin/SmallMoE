@@ -402,13 +402,6 @@ def train(args):
     optimizer.zero_grad()
 
     for batch_idx, batch in enumerate(mp_dataloader):
-        # Skip batches if resuming
-        if batch_idx < start_step * grad_accum:
-            if batch_idx % 1000 == 0 and is_main:
-                print(f"  Skipping batch {batch_idx}/{start_step * grad_accum}...",
-                      flush=True)
-            continue
-
         input_ids = batch["input_ids"]   # Already on XLA device, sharded
         labels = batch["labels"]
 
