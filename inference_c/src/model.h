@@ -122,6 +122,7 @@ typedef struct {
     RMSNorm output_norm;
 
     /* LM head (packed ternary) */
+    RMSNorm lm_head_rms_norm;
     PackedLinear lm_head;
 
     /* Memory block (for mmap or single malloc) */

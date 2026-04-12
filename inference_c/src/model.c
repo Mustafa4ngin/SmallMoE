@@ -192,6 +192,7 @@ int model_init(Model *m, const Config *cfg) {
     m->output_norm.weight = (float *)malloc(cfg->hidden_size * sizeof(float));
 
     /* LM head */
+    m->lm_head_rms_norm.weight = (float *)malloc(cfg->hidden_size * sizeof(float));
     m->lm_head.weight = (uint8_t *)malloc((size_t)(cfg->vocab_size / 4) * cfg->hidden_size);
 
     return 0;
@@ -229,6 +230,7 @@ void model_free(Model *m) {
 
     free(m->embed_tokens);
     free(m->output_norm.weight);
+    free(m->lm_head_rms_norm.weight);
     free(m->lm_head.weight);
 
     memset(m, 0, sizeof(*m));
@@ -325,7 +327,8 @@ int model_load(Model *m, const char *path) {
     load_rmsnorm(&st, &m->output_norm, "model.norm.weight", h);
 
     /* LM head */
-    load_packed_linear(&st, &m->lm_head, "lm_head.weight", "lm_head.weight_scale", V, h);  /* lm_head.weight_scale exists */
+    load_rmsnorm(&st, &m->lm_head_rms_norm, "lm_head.rms_norm.weight", h);
+    load_packed_linear(&st, &m->lm_head, "lm_head.weight", "lm_head.weight_scale", V, h);
 
     safetensors_close(&st);
     return 0;

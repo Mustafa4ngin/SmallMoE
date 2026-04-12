@@ -218,8 +218,12 @@ void model_forward(Model *m, int *input_ids, int seq_len,
                  hidden + s * h, h, cfg->rms_norm_eps);
     }
 
-    /* LM head → logits (only last token for generation) */
+    /* LM head: rms_norm → ternary_matmul → logits (only last token) */
     float *last_hidden = hidden + (seq_len - 1) * h;
+    if (m->lm_head_rms_norm.weight) {
+        rms_norm(last_hidden, m->lm_head_rms_norm.weight,
+                 last_hidden, h, cfg->rms_norm_eps);
+    }
     ternary_matmul(last_hidden, m->lm_head.weight, m->lm_head.scale,
                    logits_out, 1, h, V);
 
