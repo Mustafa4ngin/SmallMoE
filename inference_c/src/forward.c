@@ -233,14 +233,24 @@ static void layer_forward(Layer *layer, const Config *cfg,
  * Full forward pass
  * ============================================================================ */
 
+/* Persistent buffer pool: allocated once for max decode (seq_len=1),
+ * re-allocated only if prefill needs larger buffers. */
+static ForwardBufs *g_bufs = NULL;
+static int g_bufs_seq = 0;
+
 void model_forward(Model *m, int *input_ids, int seq_len,
                    float *logits_out, KVCache *cache) {
     Config *cfg = &m->config;
     int h = cfg->hidden_size;
     int V = cfg->vocab_size;
 
-    /* Allocate buffer pool once (reused across all layers) */
-    ForwardBufs *bufs = bufs_alloc(cfg, seq_len);
+    /* Reuse buffer pool if large enough, otherwise reallocate */
+    if (!g_bufs || seq_len > g_bufs_seq) {
+        if (g_bufs) bufs_free(g_bufs);
+        g_bufs = bufs_alloc(cfg, seq_len);
+        g_bufs_seq = seq_len;
+    }
+    ForwardBufs *bufs = g_bufs;
 
     /* Embedding lookup */
     float *hidden = (float *)malloc((size_t)seq_len * h * sizeof(float));
@@ -280,7 +290,7 @@ void model_forward(Model *m, int *input_ids, int seq_len,
 
     free(hidden);
     free(layer_out);
-    bufs_free(bufs);
+    /* bufs persists in g_bufs for reuse across decode steps */
 }
 
 /* ============================================================================
@@ -301,9 +311,16 @@ static float rand_float(unsigned int *rng) {
     return (float)(xorshift32(rng) & 0x7FFFFFFF) / (float)0x7FFFFFFF;
 }
 
+/* Index-value pair for sorting */
+typedef struct { int idx; float val; } IdxVal;
+
+static int cmp_idxval_desc(const void *a, const void *b) {
+    float diff = ((const IdxVal *)b)->val - ((const IdxVal *)a)->val;
+    return (diff > 0) ? 1 : (diff < 0) ? -1 : 0;
+}
+
 static int sample_token(float *logits, int vocab_size, SampleParams *params) {
     if (params == NULL || params->temperature <= 0.0f) {
-        /* Greedy */
         int best = 0;
         for (int i = 1; i < vocab_size; i++) {
             if (logits[i] > logits[best]) best = i;
@@ -312,99 +329,82 @@ static int sample_token(float *logits, int vocab_size, SampleParams *params) {
     }
 
     float temp = params->temperature;
-    int top_k = params->top_k > 0 ? params->top_k : vocab_size;
+    int top_k = params->top_k > 0 ? params->top_k : 40;
     if (top_k > vocab_size) top_k = vocab_size;
 
-    /* Apply temperature */
-    for (int i = 0; i < vocab_size; i++) {
-        logits[i] /= temp;
-    }
+    /* Apply temperature and find top-K candidates in one pass.
+     * Use a min-heap of size K for O(V*log(K)) instead of O(V*K). 
+     * For simplicity, use partial insertion sort into small array. */
+    IdxVal *candidates = (IdxVal *)malloc(top_k * sizeof(IdxVal));
+    int n_cand = 0;
 
-    /* Top-K: find top_k largest logits */
-    /* Simple partial sort: find k-th largest value, then zero out the rest */
-    if (top_k < vocab_size) {
-        float kth = -1e30f;
-        /* Quick select approximation: sort a sample to find threshold */
-        float threshold = -1e30f;
-        /* Find top_k-th value by scanning (acceptable for top_k <= 100) */
-        for (int pass = 0; pass < top_k; pass++) {
-            float best_val = -1e30f;
-            for (int i = 0; i < vocab_size; i++) {
-                if (logits[i] > best_val && logits[i] < threshold + (pass == 0 ? 1e30f : 0)) {
-                    /* This is O(k*V) which is fine for small k */
-                    if (logits[i] <= threshold) continue;
-                    best_val = logits[i];
-                }
+    for (int i = 0; i < vocab_size; i++) {
+        float val = logits[i] / temp;
+        if (n_cand < top_k) {
+            candidates[n_cand].idx = i;
+            candidates[n_cand].val = val;
+            n_cand++;
+            /* Bubble up to maintain min at position 0 (lazy) */
+            if (n_cand == top_k) {
+                /* Sort so candidates[0] is the minimum */
+                qsort(candidates, n_cand, sizeof(IdxVal), cmp_idxval_desc);
             }
-            kth = best_val;
-            if (pass == 0) threshold = best_val + 1; /* reset */
+        } else if (val > candidates[top_k - 1].val) {
+            /* Replace the smallest (last after desc sort) */
+            candidates[top_k - 1].idx = i;
+            candidates[top_k - 1].val = val;
+            /* Re-sort (insertion sort since only 1 element changed) */
+            for (int j = top_k - 1; j > 0; j--) {
+                if (candidates[j].val > candidates[j-1].val) {
+                    IdxVal tmp = candidates[j];
+                    candidates[j] = candidates[j-1];
+                    candidates[j-1] = tmp;
+                } else break;
+            }
         }
-        /* Actually let's use a simpler approach: just do softmax then top-p */
-        (void)kth;
     }
 
-    /* Softmax */
-    float max_val = logits[0];
-    for (int i = 1; i < vocab_size; i++) {
-        if (logits[i] > max_val) max_val = logits[i];
-    }
+    /* Softmax over candidates */
+    float max_val = candidates[0].val;
     float sum = 0.0f;
-    for (int i = 0; i < vocab_size; i++) {
-        logits[i] = expf(logits[i] - max_val);
-        sum += logits[i];
+    for (int i = 0; i < n_cand; i++) {
+        candidates[i].val = expf(candidates[i].val - max_val);
+        sum += candidates[i].val;
     }
     float inv_sum = 1.0f / sum;
-    for (int i = 0; i < vocab_size; i++) {
-        logits[i] *= inv_sum;
+    for (int i = 0; i < n_cand; i++) {
+        candidates[i].val *= inv_sum;
     }
 
-    /* Top-P (nucleus sampling) */
+    /* Top-P: truncate sorted candidates until cumulative >= top_p */
+    int n_final = n_cand;
     if (params->top_p < 1.0f && params->top_p > 0.0f) {
-        /* Sort indices by probability (descending) - use simple selection for top tokens */
-        /* Instead of full sort, accumulate probs and zero out tail */
-        float cumulative = 0.0f;
-        float cutoff = 0.0f;
-
-        /* Find cutoff probability: repeatedly find max, accumulate until >= top_p */
-        float *probs_copy = (float *)malloc(vocab_size * sizeof(float));
-        memcpy(probs_copy, logits, vocab_size * sizeof(float));
-
-        while (cumulative < params->top_p) {
-            float best_p = 0.0f;
-            int best_i = 0;
-            for (int i = 0; i < vocab_size; i++) {
-                if (probs_copy[i] > best_p) {
-                    best_p = probs_copy[i];
-                    best_i = i;
-                }
+        float cumul = 0.0f;
+        for (int i = 0; i < n_cand; i++) {
+            cumul += candidates[i].val;
+            if (cumul >= params->top_p) {
+                n_final = i + 1;
+                break;
             }
-            if (best_p <= 0.0f) break;
-            cumulative += best_p;
-            cutoff = best_p;
-            probs_copy[best_i] = 0.0f;
         }
-        free(probs_copy);
-
-        /* Zero out tokens below cutoff and renormalize */
+        /* Renormalize */
         sum = 0.0f;
-        for (int i = 0; i < vocab_size; i++) {
-            if (logits[i] < cutoff) logits[i] = 0.0f;
-            sum += logits[i];
-        }
-        if (sum > 0.0f) {
-            inv_sum = 1.0f / sum;
-            for (int i = 0; i < vocab_size; i++) logits[i] *= inv_sum;
-        }
+        for (int i = 0; i < n_final; i++) sum += candidates[i].val;
+        inv_sum = 1.0f / sum;
+        for (int i = 0; i < n_final; i++) candidates[i].val *= inv_sum;
     }
 
-    /* Sample from distribution */
+    /* Sample */
     float r = rand_float(&params->seed);
     float cumul = 0.0f;
-    for (int i = 0; i < vocab_size; i++) {
-        cumul += logits[i];
-        if (cumul >= r) return i;
+    int result = candidates[0].idx;
+    for (int i = 0; i < n_final; i++) {
+        cumul += candidates[i].val;
+        if (cumul >= r) { result = candidates[i].idx; break; }
     }
-    return vocab_size - 1;
+
+    free(candidates);
+    return result;
 }
 
 /* ============================================================================

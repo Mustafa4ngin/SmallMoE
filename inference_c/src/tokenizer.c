@@ -518,19 +518,83 @@ static int apply_bpe_merges(Tokenizer *tok, int *ids, int len) {
  * Encode (text -> tokens)
  * ============================================================================ */
 
-int tokenizer_encode(Tokenizer *tok,
-                     const char *text,
-                     int        *tokens,
-                     int         max_tokens) {
-    if (!tok || !text || !tokens || max_tokens <= 0) return -1;
+/* Known special token patterns to scan for before pre-tokenization */
+static const char *SPECIAL_PATTERNS[] = {
+    "<|im_start|>", "<|im_end|>", "<|endoftext|>",
+    "<|object_ref_start|>", "<|object_ref_end|>",
+    "<|box_start|>", "<|box_end|>",
+    "<|quad_start|>", "<|quad_end|>",
+    "<|vision_start|>", "<|vision_end|>",
+    "<|vision_pad|>", "<|image_pad|>",
+    "<|file_sep|>",
+    "<tool_response>", "</tool_response>",
+    "<think>", "</think>",
+    NULL
+};
 
-    int text_len = (int)strlen(text);
-    if (text_len == 0) return 0;
+/*
+ * Split text into segments: alternating between special tokens and normal text.
+ * Returns array of {start, len, is_special} triples.
+ */
+typedef struct { int start; int len; int token_id; } Segment;
 
-    /* Check for special tokens first (exact match of full text) */
-    /* In practice, special tokens are embedded in chat templates */
+static Segment *split_special_tokens(Tokenizer *tok, const char *text, int text_len,
+                                      int *out_count) {
+    int cap = 64;
+    Segment *segs = (Segment *)malloc(cap * sizeof(Segment));
+    int count = 0;
+    int pos = 0;
 
-    /* Pre-tokenize */
+    while (pos < text_len) {
+        /* Try to match a special token at current position */
+        int matched = 0;
+        for (int s = 0; SPECIAL_PATTERNS[s]; s++) {
+            int slen = strlen(SPECIAL_PATTERNS[s]);
+            if (pos + slen <= text_len && memcmp(text + pos, SPECIAL_PATTERNS[s], slen) == 0) {
+                int sid = vocab_hash_lookup(tok, SPECIAL_PATTERNS[s], slen);
+                if (sid >= 0) {
+                    if (count >= cap) { cap *= 2; segs = (Segment *)realloc(segs, cap * sizeof(Segment)); }
+                    segs[count].start = pos;
+                    segs[count].len = slen;
+                    segs[count].token_id = sid;
+                    count++;
+                    pos += slen;
+                    matched = 1;
+                    break;
+                }
+            }
+        }
+        if (matched) continue;
+
+        /* Normal text: consume until next special token or end */
+        int seg_start = pos;
+        while (pos < text_len) {
+            int found = 0;
+            for (int s = 0; SPECIAL_PATTERNS[s]; s++) {
+                int slen = strlen(SPECIAL_PATTERNS[s]);
+                if (pos + slen <= text_len && memcmp(text + pos, SPECIAL_PATTERNS[s], slen) == 0) {
+                    found = 1; break;
+                }
+            }
+            if (found) break;
+            pos++;
+        }
+        if (pos > seg_start) {
+            if (count >= cap) { cap *= 2; segs = (Segment *)realloc(segs, cap * sizeof(Segment)); }
+            segs[count].start = seg_start;
+            segs[count].len = pos - seg_start;
+            segs[count].token_id = -1;  /* normal text */
+            count++;
+        }
+    }
+
+    *out_count = count;
+    return segs;
+}
+
+/* Encode a segment of normal (non-special) text using BPE */
+static int encode_normal_text(Tokenizer *tok, const char *text, int text_len,
+                               int *tokens, int max_tokens) {
     int num_pretokens;
     PreToken *pretokens = pre_tokenize(text, text_len, &num_pretokens);
 
@@ -541,26 +605,44 @@ int tokenizer_encode(Tokenizer *tok,
         const char *pt_text = text + pretokens[p].start;
         int pt_len = pretokens[p].len;
 
-        /* Check if the entire pre-token is a special token */
-        int special_id = vocab_hash_lookup(tok, pt_text, pt_len);
-        if (special_id >= 0) {
-            tokens[total++] = special_id;
-            continue;
-        }
-
-        /* Byte-encode the pre-token */
         int n_ids = byte_encode_pretoken(tok, pt_text, pt_len, temp_ids, TOK_MAX_TOKEN_LEN);
-
-        /* Apply BPE merges */
         n_ids = apply_bpe_merges(tok, temp_ids, n_ids);
 
-        /* Copy to output */
         for (int i = 0; i < n_ids && total < max_tokens; i++) {
             tokens[total++] = temp_ids[i];
         }
     }
 
     free(pretokens);
+    return total;
+}
+
+int tokenizer_encode(Tokenizer *tok,
+                     const char *text,
+                     int        *tokens,
+                     int         max_tokens) {
+    if (!tok || !text || !tokens || max_tokens <= 0) return -1;
+
+    int text_len = (int)strlen(text);
+    if (text_len == 0) return 0;
+
+    /* Split text into special token segments and normal text segments */
+    int num_segs;
+    Segment *segs = split_special_tokens(tok, text, text_len, &num_segs);
+
+    int total = 0;
+    for (int s = 0; s < num_segs && total < max_tokens; s++) {
+        if (segs[s].token_id >= 0) {
+            /* Special token: emit directly */
+            tokens[total++] = segs[s].token_id;
+        } else {
+            /* Normal text: BPE encode */
+            total += encode_normal_text(tok, text + segs[s].start, segs[s].len,
+                                         tokens + total, max_tokens - total);
+        }
+    }
+
+    free(segs);
     return total;
 }
 
