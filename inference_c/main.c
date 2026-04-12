@@ -48,12 +48,19 @@ static int stream_callback(int token_id, void *user_data) {
  * ============================================================================ */
 
 static int build_chat_prompt(Tokenizer *tok, const char *user_msg,
-                              int *ids, int max_ids) {
-    /* Format: <|im_start|>user\n{message}<|im_end|>\n<|im_start|>assistant\n */
+                              int *ids, int max_ids, int enable_thinking) {
     char template_buf[65536];
-    snprintf(template_buf, sizeof(template_buf),
-             "<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n",
-             user_msg);
+    if (enable_thinking) {
+        /* Thinking mode: model generates <think>...</think> then answer */
+        snprintf(template_buf, sizeof(template_buf),
+                 "<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n",
+                 user_msg);
+    } else {
+        /* No-think mode: direct answer, no reasoning trace */
+        snprintf(template_buf, sizeof(template_buf),
+                 "<|im_start|>user\n%s /no_think<|im_end|>\n<|im_start|>assistant\n",
+                 user_msg);
+    }
     return tokenizer_encode(tok, template_buf, ids, max_ids);
 }
 
@@ -84,6 +91,7 @@ static void usage(const char *prog) {
         "  --top-p FLOAT      Top-p nucleus sampling (default 0.9)\n"
         "  --top-k INT        Top-k filter (default 40)\n"
         "  --seed INT         Random seed (default: time-based)\n"
+        "  --think            Enable thinking mode (default: off)\n"
         "  --no-chat-template Raw completion (no ChatML wrapping)\n"
         "  --help             Show this help\n",
         prog);
@@ -95,6 +103,7 @@ int main(int argc, char **argv) {
     const char *prompt = NULL;
     int chat_mode = 0;
     int use_chat_template = 1;
+    int enable_thinking = 0;
     int max_new_tokens = 256;
     int max_context = 2048;
     float temperature = 0.7f;
@@ -123,6 +132,8 @@ int main(int argc, char **argv) {
             top_k = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) {
             seed = (unsigned int)atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--think") == 0) {
+            enable_thinking = 1;
         } else if (strcmp(argv[i], "--no-chat-template") == 0) {
             use_chat_template = 0;
         } else if (strcmp(argv[i], "--help") == 0) {
@@ -206,7 +217,7 @@ int main(int argc, char **argv) {
             /* Build prompt */
             int prompt_len;
             if (use_chat_template) {
-                prompt_len = build_chat_prompt(&tok, input_buf, prompt_ids, max_context);
+                prompt_len = build_chat_prompt(&tok, input_buf, prompt_ids, max_context, enable_thinking);
             } else {
                 prompt_len = tokenizer_encode(&tok, input_buf, prompt_ids, max_context);
             }
@@ -245,7 +256,7 @@ int main(int argc, char **argv) {
          * ============================================================ */
         int prompt_len;
         if (use_chat_template) {
-            prompt_len = build_chat_prompt(&tok, prompt, prompt_ids, max_context);
+            prompt_len = build_chat_prompt(&tok, prompt, prompt_ids, max_context, enable_thinking);
         } else {
             prompt_len = tokenizer_encode(&tok, prompt, prompt_ids, max_context);
         }
