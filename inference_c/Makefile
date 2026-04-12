@@ -1,0 +1,27 @@
+# Makefile — Qwen3-8B-BitNet C inference engine
+
+CC = gcc
+CFLAGS = -Wall -O2 -I.
+
+SRC = src/model.c src/forward.c src/ops.c src/pack.c \
+      src/safetensors.c src/kv_cache.c src/tokenizer.c
+
+OBJ = $(SRC:.c=.o)
+
+TARGET = gwen
+
+all: $(TARGET)
+
+$(TARGET): main.c $(OBJ)
+	$(CC) $(CFLAGS) -o $@ main.c $(OBJ) -lm
+
+%.o: %.c
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+clean:
+	rm -f $(OBJ) $(TARGET)
+
+run: $(TARGET)
+	./$(TARGET) --help
+
+.PHONY: all clean run

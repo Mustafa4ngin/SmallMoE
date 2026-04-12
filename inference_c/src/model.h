@@ -1,0 +1,156 @@
+/*
+ * model.h — Qwen3-8B-BitNet C inference engine
+ *
+ * Struct definitions for model, config, layers, and weights.
+ * All weights are stored in packed format (uint8 for ternary).
+ */
+
+#ifndef MODEL_H
+#define MODEL_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include "kv_cache.h"
+
+/* ============================================================================
+ * CONFIG
+ * ============================================================================ */
+
+typedef struct {
+    int num_layers;              /* 36 */
+    int hidden_size;             /* 4096 */
+    int num_attention_heads;     /* 32 */
+    int num_key_value_heads;     /* 8 */
+    int head_dim;                /* 128 */
+    int intermediate_size;       /* 12288 */
+    int vocab_size;              /* 151936 */
+    float rope_theta;            /* 1000000.0 */
+    float rms_norm_eps;          /* 1e-6 */
+    int max_position_embeddings; /* 40960 */
+    int eos_token_id;            /* 151645 */
+} Config;
+
+/* ============================================================================
+ * PACKED LINEAR (ternary weight)
+ * ============================================================================
+ * Weight stored as packed uint8: (out_features/4, in_features)
+ * 4 ternary values {-1,0,+1} per byte
+ * Scale is per-tensor float32
+ */
+
+typedef struct {
+    uint8_t *weight;    /* packed: (out_features/4) × in_features bytes */
+    float    scale;     /* per-tensor scale */
+    int      out_features;
+    int      in_features;
+} PackedLinear;
+
+/* ============================================================================
+ * RMSNorm
+ * ============================================================================ */
+
+typedef struct {
+    float *weight;  /* (hidden_size) float — stored as f32 for simplicity */
+    float  eps;
+} RMSNorm;
+
+/* ============================================================================
+ * ATTENTION LAYER
+ * ============================================================================ */
+
+typedef struct {
+    RMSNorm input_layernorm;          /* pre-attention norm */
+
+    /* Per-projection RMSNorms (BitNet) */
+    RMSNorm q_proj_norm;
+    RMSNorm k_proj_norm;
+    RMSNorm v_proj_norm;
+    RMSNorm o_proj_norm;
+
+    /* Qwen3 Q/K norms */
+    RMSNorm q_norm;
+    RMSNorm k_norm;
+
+    /* Projections (packed ternary) */
+    PackedLinear q_proj;
+    PackedLinear k_proj;
+    PackedLinear v_proj;
+    PackedLinear o_proj;
+} AttentionLayer;
+
+/* ============================================================================
+ * FFN (SwiGLU)
+ * ============================================================================ */
+
+typedef struct {
+    RMSNorm post_attention_layernorm; /* pre-FFN norm */
+
+    /* Per-projection RMSNorms (BitNet) */
+    RMSNorm gate_proj_norm;
+    RMSNorm up_proj_norm;
+    RMSNorm down_proj_norm;
+
+    /* Projections (packed ternary) */
+    PackedLinear gate_proj;
+    PackedLinear up_proj;
+    PackedLinear down_proj;
+} FFNLayer;
+
+/* ============================================================================
+ * DECODER LAYER
+ * ============================================================================ */
+
+typedef struct {
+    AttentionLayer attn;
+    FFNLayer       ffn;
+} Layer;
+
+/* ============================================================================
+ * FULL MODEL
+ * ============================================================================ */
+
+typedef struct {
+    Config config;
+
+    /* Embedding */
+    float *embed_tokens;   /* (vocab_size, hidden_size) — f32 for now */
+
+    /* Layers */
+    Layer *layers;         /* [num_layers] */
+
+    /* Final norm */
+    RMSNorm output_norm;
+
+    /* LM head (packed ternary) */
+    PackedLinear lm_head;
+
+    /* Memory block (for mmap or single malloc) */
+    void  *mem;            /* raw memory */
+    size_t mem_size;
+} Model;
+
+/* ============================================================================
+ * INIT / FREE
+ * ============================================================================ */
+
+int  model_init(Model *m, const Config *cfg);
+void model_free(Model *m);
+
+/* Load weights from custom binary format */
+int  model_load(Model *m, const char *path);
+
+/* Load config from JSON (or hardcode defaults) */
+void config_default(Config *cfg);
+
+/* ============================================================================
+ * Forward Pass
+ * ============================================================================ */
+
+void model_forward(Model *m, int *input_ids, int seq_len,
+                   float *logits_out, KVCache *cache);
+
+int  model_generate(Model *m, int *prompt, int prompt_len,
+                    int *output, int max_new_tokens,
+                    KVCache *cache);
+
+#endif /* MODEL_H */
