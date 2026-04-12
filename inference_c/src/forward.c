@@ -12,31 +12,82 @@
 #include "kv_cache.h"
 
 /* ============================================================================
- * Forward pass — single layer
+ * Pre-allocated buffer pool for forward pass
+ * ============================================================================
+ * Avoids malloc/free per layer. Allocated once in model_forward,
+ * reused across all 36 layers.
+ */
+
+typedef struct {
+    float *attn_input;   /* (max_seq, hidden) */
+    float *proj_in;      /* (max_seq, max(hidden, ffn)) */
+    float *Q;            /* (max_seq, num_heads * head_dim) */
+    float *K;            /* (max_seq, num_kv_heads * head_dim) */
+    float *V;            /* (max_seq, num_kv_heads * head_dim) */
+    float *attn_out;     /* (max_seq, hidden) */
+    float *ffn_input;    /* (max_seq, hidden) */
+    float *ffn_buf;      /* (max_seq, ffn) */
+    float *up_buf;       /* (max_seq, ffn) */
+    int   *pos_ids;      /* (max_seq) */
+} ForwardBufs;
+
+static ForwardBufs *bufs_alloc(const Config *cfg, int max_seq) {
+    ForwardBufs *b = (ForwardBufs *)calloc(1, sizeof(ForwardBufs));
+    int h = cfg->hidden_size;
+    int i = cfg->intermediate_size;
+    int heads = cfg->num_attention_heads;
+    int kv_heads = cfg->num_key_value_heads;
+    int hd = cfg->head_dim;
+    int proj_size = (h > i) ? h : i;
+
+    b->attn_input = (float *)malloc((size_t)max_seq * h * sizeof(float));
+    b->proj_in    = (float *)malloc((size_t)max_seq * proj_size * sizeof(float));
+    b->Q          = (float *)malloc((size_t)max_seq * heads * hd * sizeof(float));
+    b->K          = (float *)malloc((size_t)max_seq * kv_heads * hd * sizeof(float));
+    b->V          = (float *)malloc((size_t)max_seq * kv_heads * hd * sizeof(float));
+    b->attn_out   = (float *)malloc((size_t)max_seq * h * sizeof(float));
+    b->ffn_input  = (float *)malloc((size_t)max_seq * h * sizeof(float));
+    b->ffn_buf    = (float *)malloc((size_t)max_seq * i * sizeof(float));
+    b->up_buf     = (float *)malloc((size_t)max_seq * i * sizeof(float));
+    b->pos_ids    = (int *)malloc((size_t)max_seq * sizeof(int));
+    return b;
+}
+
+static void bufs_free(ForwardBufs *b) {
+    if (!b) return;
+    free(b->attn_input); free(b->proj_in);
+    free(b->Q); free(b->K); free(b->V);
+    free(b->attn_out); free(b->ffn_input);
+    free(b->ffn_buf); free(b->up_buf);
+    free(b->pos_ids);
+    free(b);
+}
+
+/* ============================================================================
+ * Forward pass -- single layer
  * ============================================================================ */
 
 static void layer_forward(Layer *layer, const Config *cfg,
-                          const float *input,   /* (seq, hidden) */
-                          float *output,        /* (seq, hidden) — output buffer */
+                          const float *input,
+                          float *output,
                           int seq_len,
-                          KVCache *cache,       /* NULL = prefill only, no append */
-                          int layer_idx) {
+                          KVCache *cache,
+                          int layer_idx,
+                          ForwardBufs *bufs) {
     int h = cfg->hidden_size;
     int i = cfg->intermediate_size;
     int heads = cfg->num_attention_heads;
     int kv_heads = cfg->num_key_value_heads;
     int hd = cfg->head_dim;
 
-    /* Temporary buffers */
-    float *attn_input = (float *)malloc((size_t)seq_len * h * sizeof(float));  /* attn_norm output */
-    int proj_size = (h > i) ? h : i;  /* max for attention (h) and FFN (i) */
-    float *proj_in = (float *)malloc((size_t)seq_len * proj_size * sizeof(float));  /* per-proj input */
-    float *Q = (float *)malloc((size_t)seq_len * heads * hd * sizeof(float));
-    float *K = (float *)malloc((size_t)seq_len * kv_heads * hd * sizeof(float));
-    float *V = (float *)malloc((size_t)seq_len * kv_heads * hd * sizeof(float));
-    float *attn_out = (float *)malloc((size_t)seq_len * h * sizeof(float));
-    float *ffn_input = (float *)malloc((size_t)seq_len * h * sizeof(float));   /* ffn_norm output */
-    float *ffn_buf = (float *)malloc((size_t)seq_len * i * sizeof(float));
+    float *attn_input = bufs->attn_input;
+    float *proj_in    = bufs->proj_in;
+    float *Q          = bufs->Q;
+    float *K          = bufs->K;
+    float *V          = bufs->V;
+    float *attn_out   = bufs->attn_out;
+    float *ffn_input  = bufs->ffn_input;
+    float *ffn_buf    = bufs->ffn_buf;
 
     /* ────────────────────────────────────────────────────────────────────
      * ATTENTION
@@ -90,15 +141,13 @@ static void layer_forward(Layer *layer, const Config *cfg,
         }
     }
 
-    /* RoPE — apply to each head separately */
-    /* position_ids: prefill [0..seq-1], decode [cache_len..cache_len+seq-1] */
-    int *pos_ids = (int *)malloc(seq_len * sizeof(int));
+    /* RoPE */
+    int *pos_ids = bufs->pos_ids;
     int base_pos = (cache != NULL) ? cache->seq_len : 0;
     for (int s = 0; s < seq_len; s++) pos_ids[s] = base_pos + s;
     /* Q has heads=32, K has kv_heads=8 — call separately */
     rope(Q, NULL, pos_ids, seq_len, heads, hd, cfg->rope_theta);
     rope(K, NULL, pos_ids, seq_len, kv_heads, hd, cfg->rope_theta);
-    free(pos_ids);
 
     /* KV cache: append current K,V, then get full cache for attention */
     int kv_len = seq_len;
@@ -147,8 +196,8 @@ static void layer_forward(Layer *layer, const Config *cfg,
     ternary_matmul(proj_in, layer->ffn.gate_proj.weight, layer->ffn.gate_proj.scale,
                    ffn_buf, seq_len, h, i);
 
-    /* Up projection: ffn_input → up_proj_norm → ternary_matmul → up_buf */
-    float *up_buf = (float *)malloc((size_t)seq_len * i * sizeof(float));
+    /* Up projection */
+    float *up_buf = bufs->up_buf;
     for (int s = 0; s < seq_len; s++) {
         rms_norm(ffn_input + s * h, layer->ffn.up_proj_norm.weight,
                  proj_in + s * h, h, cfg->rms_norm_eps);
@@ -161,7 +210,6 @@ static void layer_forward(Layer *layer, const Config *cfg,
         silu(ffn_buf + s * i, ffn_buf + s * i, i);
         elemwise_mul(ffn_buf + s * i, up_buf + s * i, ffn_buf + s * i, i);
     }
-    free(up_buf);
 
     /* Down projection: ffn_buf → down_proj_norm → ternary_matmul → proj_in */
     for (int s = 0; s < seq_len; s++) {
@@ -178,9 +226,7 @@ static void layer_forward(Layer *layer, const Config *cfg,
         }
     }
 
-    free(attn_input); free(proj_in);
-    free(Q); free(K); free(V);
-    free(attn_out); free(ffn_input); free(ffn_buf);
+    /* Buffers are reused across layers -- no free here */
 }
 
 /* ============================================================================
@@ -192,6 +238,9 @@ void model_forward(Model *m, int *input_ids, int seq_len,
     Config *cfg = &m->config;
     int h = cfg->hidden_size;
     int V = cfg->vocab_size;
+
+    /* Allocate buffer pool once (reused across all layers) */
+    ForwardBufs *bufs = bufs_alloc(cfg, seq_len);
 
     /* Embedding lookup */
     float *hidden = (float *)malloc((size_t)seq_len * h * sizeof(float));
@@ -207,7 +256,7 @@ void model_forward(Model *m, int *input_ids, int seq_len,
     float *layer_out = (float *)malloc((size_t)seq_len * h * sizeof(float));
     for (int l = 0; l < cfg->num_layers; l++) {
         layer_forward(&m->layers[l], cfg, hidden, layer_out,
-                      seq_len, cache, l);
+                      seq_len, cache, l, bufs);
         /* Swap buffers */
         float *tmp = hidden;
         hidden = layer_out;
@@ -231,6 +280,7 @@ void model_forward(Model *m, int *input_ids, int seq_len,
 
     free(hidden);
     free(layer_out);
+    bufs_free(bufs);
 }
 
 /* ============================================================================

@@ -7,6 +7,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
 #include "ops.h"
 
 /* ============================================================================
@@ -62,6 +63,46 @@ void rms_norm_inplace(
  * But we only need one output row at a time, so we unpack per-output-element.
  */
 
+/* ============================================================================
+ * Thread pool for ternary_matmul
+ * ============================================================================ */
+
+#ifndef NUM_THREADS
+#define NUM_THREADS 4
+#endif
+
+typedef struct {
+    const int8_t  *input_q;        /* pre-quantized input row (K) */
+    const uint8_t *weight_packed;  /* (N/4, K) */
+    float         *output;         /* output row (N) */
+    float          dequant_scale;  /* 1.0 / (input_scale * weight_scale) */
+    int            K;
+    int            N;
+    int            n_start;        /* output neuron range */
+    int            n_end;
+} MatmulTask;
+
+static void *matmul_worker(void *arg) {
+    MatmulTask *t = (MatmulTask *)arg;
+    int quarter = t->N / 4;
+
+    for (int n = t->n_start; n < t->n_end; n++) {
+        int packed_row = n % quarter;
+        int shift      = (n / quarter) * 2;
+        const uint8_t *w_row = t->weight_packed + (size_t)packed_row * t->K;
+
+        /* Accumulate: input_q[k] * ternary(w[k]) */
+        int32_t acc = 0;
+        for (int k = 0; k < t->K; k++) {
+            int8_t w_val = ((w_row[k] >> shift) & 0x03) - 1;
+            acc += (int32_t)t->input_q[k] * (int32_t)w_val;
+        }
+
+        t->output[n] = to_bf16((float)acc * t->dequant_scale);
+    }
+    return NULL;
+}
+
 void ternary_matmul(
     const float   *input,         /* (M, K) */
     const uint8_t *weight_packed, /* (N/4, K) */
@@ -71,18 +112,15 @@ void ternary_matmul(
     int            K,
     int            N
 ) {
-    /* BitLinear forward (matches HuggingFace Transformers):
-     *   1. Activation quant: input_scale = 127 / max(|input_row|)
-     *      input_q = round(input * input_scale).clamp(-128, 127)
-     *   2. Cast input_q to bf16 (matches Transformers dtype)
-     *   3. Ternary matmul in bf16: y = input_q_bf16 @ W^T
-     *   4. Dequant: output = y / (input_scale * weight_scale)
-     *
-     * Weight packing layout:
-     *   packed shape: (N/4, K)
-     *   Output neuron n: packed_row = n % (N/4), bit_pair = n / (N/4)
+    /*
+     * Optimized BitLinear forward:
+     * 1. Pre-quantize input to int8 ONCE per row (outside N loop)
+     * 2. Integer accumulation (no bf16 per-element in inner loop)
+     * 3. Multi-threaded across output neurons
+     * 4. Single dequant at the end: output = acc / (input_scale * weight_scale)
      */
-    int quarter = N / 4;
+    int8_t *input_q = (int8_t *)malloc((size_t)K * sizeof(int8_t));
+
     for (int m = 0; m < M; m++) {
         const float *inp_row = input + m * K;
 
@@ -95,30 +133,60 @@ void ternary_matmul(
         if (abs_max < 1e-5f) abs_max = 1e-5f;
         float input_scale = 127.0f / abs_max;
 
-        for (int n = 0; n < N; n++) {
-            int packed_row = n % quarter;
-            int bit_pair   = n / quarter;
-            int shift      = bit_pair * 2;
+        /* Pre-quantize entire input row to int8 */
+        for (int k = 0; k < K; k++) {
+            float x_q = rintf(inp_row[k] * input_scale);
+            if (x_q < -128.0f) x_q = -128.0f;
+            if (x_q > 127.0f) x_q = 127.0f;
+            input_q[k] = (int8_t)to_bf16(x_q);
+        }
 
-            float acc = 0.0f;
-            const uint8_t *w_row = weight_packed + packed_row * K;
+        float dequant_scale = 1.0f / (input_scale * scale);
+        float *out_row = output + m * N;
 
-            /* Step 2-3: quantize input to int8, cast to bf16, matmul with ternary */
-            for (int k = 0; k < K; k++) {
-                float x_q = rintf(inp_row[k] * input_scale);  /* banker's rounding like PyTorch */
-                if (x_q < -128.0f) x_q = -128.0f;
-                if (x_q > 127.0f) x_q = 127.0f;
-                x_q = to_bf16(x_q);  /* match Transformers bf16 cast */
-                uint8_t byte = w_row[k];
-                int8_t ternary = ((byte >> shift) & 0x03) - 1;
-                acc += x_q * (float)ternary;
+        /* Multi-threaded matmul across output neurons */
+        int num_threads = NUM_THREADS;
+        if (N < num_threads * 64) num_threads = 1;  /* not worth threading for small N */
+
+        if (num_threads <= 1) {
+            /* Single-threaded fast path */
+            int quarter = N / 4;
+            for (int n = 0; n < N; n++) {
+                int packed_row = n % quarter;
+                int shift      = (n / quarter) * 2;
+                const uint8_t *w_row = weight_packed + (size_t)packed_row * K;
+
+                int32_t acc = 0;
+                for (int k = 0; k < K; k++) {
+                    int8_t w_val = ((w_row[k] >> shift) & 0x03) - 1;
+                    acc += (int32_t)input_q[k] * (int32_t)w_val;
+                }
+                out_row[n] = to_bf16((float)acc * dequant_scale);
             }
+        } else {
+            pthread_t threads[NUM_THREADS];
+            MatmulTask tasks[NUM_THREADS];
+            int chunk = (N + num_threads - 1) / num_threads;
 
-            /* Step 4: dequant (bf16 precision) */
-            float result = acc / (input_scale * scale);
-            output[m * N + n] = to_bf16(result);
+            for (int t = 0; t < num_threads; t++) {
+                tasks[t].input_q = input_q;
+                tasks[t].weight_packed = weight_packed;
+                tasks[t].output = out_row;
+                tasks[t].dequant_scale = dequant_scale;
+                tasks[t].K = K;
+                tasks[t].N = N;
+                tasks[t].n_start = t * chunk;
+                tasks[t].n_end = (t + 1) * chunk;
+                if (tasks[t].n_end > N) tasks[t].n_end = N;
+                pthread_create(&threads[t], NULL, matmul_worker, &tasks[t]);
+            }
+            for (int t = 0; t < num_threads; t++) {
+                pthread_join(threads[t], NULL);
+            }
         }
     }
+
+    free(input_q);
 }
 
 /* ============================================================================

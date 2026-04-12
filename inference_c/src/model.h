@@ -39,10 +39,11 @@ typedef struct {
  */
 
 typedef struct {
-    uint8_t *weight;    /* packed: (out_features/4) × in_features bytes */
+    uint8_t *weight;    /* packed: (out_features/4) x in_features bytes */
     float    scale;     /* per-tensor scale */
     int      out_features;
     int      in_features;
+    int      is_mmap;   /* 1 if weight points into mmap'd region (don't free) */
 } PackedLinear;
 
 /* ============================================================================
@@ -125,9 +126,8 @@ typedef struct {
     RMSNorm lm_head_rms_norm;
     PackedLinear lm_head;
 
-    /* Memory block (for mmap or single malloc) */
-    void  *mem;            /* raw memory */
-    size_t mem_size;
+    /* Safetensors mmap (kept open for zero-copy weight access) */
+    void  *_st_handle;     /* Safetensors* (opaque, freed by model_free) */
 } Model;
 
 /* ============================================================================

@@ -1,7 +1,8 @@
 /*
- * tokenizer.h — Qwen3-8B-BitNet C inference engine
+ * tokenizer.h -- Qwen3-8B-BitNet C inference engine
  *
- * BPE tokenizer. Loads from tokenizer.json (HuggingFace format).
+ * BPE tokenizer. Loads from tokenizer.bin (pre-converted binary).
+ * GPT2-style byte-level BPE with regex pre-tokenization.
  */
 
 #ifndef TOKENIZER_H
@@ -10,75 +11,92 @@
 #include <stdint.h>
 #include <stddef.h>
 
+#define TOK_MAX_TOKEN_LEN 512
+
 /* ============================================================================
- * BPE Tokenizer
- * ============================================================================
- * Qwen3 tokenizer: BPE with byte-level encoding.
- * - Vocab: ~151936 tokens
- * - Merges: learned BPE merge rules
- * - Pre-tokenizer: whitespace + punctuation split, then byte-level
- * - Special tokens: <|im_start|>, <|im_end|>, etc.
- */
-
-#define MAX_TOKEN_LEN 256
-#define MAX_VOCAB_SIZE 200000
+ * Merge rule: (a_id, b_id) -> merged_id
+ * ============================================================================ */
 
 typedef struct {
-    char token[MAX_TOKEN_LEN];
-    int  id;
-} VocabEntry;
-
-typedef struct {
-    char pair[2][MAX_TOKEN_LEN];
+    int a_id;
+    int b_id;
+    int merged_id;
 } MergeRule;
 
+/* ============================================================================
+ * Hash table for vocab lookup: token_string -> id
+ * ============================================================================ */
+
+#define TOK_HASH_SIZE (1 << 18)  /* 262144 buckets */
+
+typedef struct TokHashEntry {
+    char *key;                   /* token string (UTF-8) */
+    int   value;                 /* token id */
+    struct TokHashEntry *next;
+} TokHashEntry;
+
+/* ============================================================================
+ * Merge lookup hash: (a_id, b_id) -> merge_rank
+ * ============================================================================ */
+
+#define MERGE_HASH_SIZE (1 << 18)
+
+typedef struct MergeHashEntry {
+    uint64_t key;                /* (a_id << 32) | b_id */
+    int      rank;               /* merge priority (lower = higher priority) */
+    int      merged_id;
+    struct MergeHashEntry *next;
+} MergeHashEntry;
+
+/* ============================================================================
+ * Tokenizer
+ * ============================================================================ */
+
 typedef struct {
-    /* Vocab: token string -> id */
-    VocabEntry *vocab;      /* array, size = vocab_size */
-    int         vocab_size;
+    /* Vocab: id -> token string */
+    char **id_to_token;          /* array of strings, size = vocab_size */
+    int   *token_lengths;        /* byte length of each token string */
+    int    vocab_size;
 
-    /* Reverse: id -> token string */
-    char **id_to_token;     /* array of strings, size = vocab_size */
+    /* Vocab lookup: string -> id */
+    TokHashEntry *vocab_hash[TOK_HASH_SIZE];
 
-    /* Merges: ordered list of (token1, token2) -> new_token */
+    /* Merges */
     MergeRule *merges;
     int        num_merges;
 
-    /* Special tokens */
-    int bos_token_id;       /* 151643 */
-    int eos_token_id;       /* 151645 */
-    int pad_token_id;       /* 151643 (same as bos for Qwen) */
-    int unk_token_id;       /* -1 (no unk in Qwen) */
+    /* Merge lookup: (a_id, b_id) -> {rank, merged_id} */
+    MergeHashEntry *merge_hash[MERGE_HASH_SIZE];
 
-    /* Byte-level encoding table */
-    char byte_to_char[256][4];  /* UTF-8 char for each byte */
-    int  byte_to_char_len[256];
+    /* Special tokens */
+    int bos_token_id;
+    int eos_token_id;
+    int pad_token_id;
+
+    /* GPT2 byte-level tables */
+    /* byte_to_chars[b] = UTF-8 string for byte b */
+    char byte_to_chars[256][4];
+    int  byte_to_chars_len[256];
+    /* char_to_byte: reverse mapping (stored in vocab_hash implicitly) */
+    int  unicode_to_byte[512];   /* unicode codepoint -> byte value, for first 512 codepoints */
 } Tokenizer;
 
 /* ============================================================================
  * Load / Free
  * ============================================================================ */
 
-int  tokenizer_load(Tokenizer *tok, const char *json_path);
+int  tokenizer_load(Tokenizer *tok, const char *bin_path);
 void tokenizer_free(Tokenizer *tok);
 
 /* ============================================================================
  * Encode / Decode
  * ============================================================================ */
 
-/* Encode text to token IDs.
- * tokens: output buffer (pre-allocated, max_tokens capacity)
- * Returns: number of tokens written, or -1 on error
- */
 int tokenizer_encode(Tokenizer *tok,
                      const char *text,
                      int        *tokens,
                      int         max_tokens);
 
-/* Decode token IDs to text.
- * text: output buffer (pre-allocated, max_bytes capacity)
- * Returns: bytes written (null-terminated), or -1 on error
- */
 int tokenizer_decode(Tokenizer *tok,
                      const int  *tokens,
                      int         num_tokens,
@@ -86,10 +104,10 @@ int tokenizer_decode(Tokenizer *tok,
                      int         max_bytes);
 
 /* ============================================================================
- * Special token helpers
+ * Helpers
  * ============================================================================ */
 
-int tokenizer_is_special(Tokenizer *tok, int token_id);
-const char* tokenizer_get_special(Tokenizer *tok, const char *name);
+int  tokenizer_is_special(Tokenizer *tok, int token_id);
+int  tokenizer_vocab_lookup(Tokenizer *tok, const char *str, int len);
 
 #endif /* TOKENIZER_H */

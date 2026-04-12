@@ -71,15 +71,13 @@ static int load_packed_linear(Safetensors *st, PackedLinear *pl,
     if (safetensors_get_tensor(st, weight_name, &wt) != 0) return -1;
     if (safetensors_get_tensor(st, scale_name, &sc) != 0) return -1;
 
-    /* Allocate packed weight only if not already malloc'd by model_init */
-    size_t w_bytes = (size_t)(out_features / 4) * in_features;
-    if (!pl->weight) {
-        pl->weight = (uint8_t *)malloc(w_bytes);
-        if (!pl->weight) return -1;
+    /* Zero-copy: point directly into mmap'd safetensors data */
+    /* Free any pre-allocated buffer from model_init */
+    if (pl->weight && !pl->is_mmap) {
+        free(pl->weight);
     }
-
-    /* Copy from safetensors (uint8) */
-    memcpy(pl->weight, safetensors_data_ptr(st, &wt), w_bytes);
+    pl->weight = (uint8_t *)safetensors_data_ptr(st, &wt);
+    pl->is_mmap = 1;
 
     /* Scale: single float */
     float *scale_ptr = (float *)safetensors_data_ptr(st, &sc);
@@ -198,13 +196,18 @@ int model_init(Model *m, const Config *cfg) {
     return 0;
 }
 
+static void free_packed_linear(PackedLinear *pl) {
+    if (pl->weight && !pl->is_mmap) free(pl->weight);
+    pl->weight = NULL;
+}
+
 void model_free(Model *m) {
     if (!m) return;
 
     if (m->layers) {
         for (int l = 0; l < m->config.num_layers; l++) {
             Layer *layer = &m->layers[l];
-            /* Free attention */
+            /* Free attention norms (always malloc'd, bf16->f32 converted) */
             free(layer->attn.input_layernorm.weight);
             free(layer->attn.q_proj_norm.weight);
             free(layer->attn.k_proj_norm.weight);
@@ -212,18 +215,19 @@ void model_free(Model *m) {
             free(layer->attn.o_proj_norm.weight);
             free(layer->attn.q_norm.weight);
             free(layer->attn.k_norm.weight);
-            free(layer->attn.q_proj.weight);
-            free(layer->attn.k_proj.weight);
-            free(layer->attn.v_proj.weight);
-            free(layer->attn.o_proj.weight);
+            /* Free packed weights (skip if mmap'd) */
+            free_packed_linear(&layer->attn.q_proj);
+            free_packed_linear(&layer->attn.k_proj);
+            free_packed_linear(&layer->attn.v_proj);
+            free_packed_linear(&layer->attn.o_proj);
             /* Free FFN */
             free(layer->ffn.post_attention_layernorm.weight);
             free(layer->ffn.gate_proj_norm.weight);
             free(layer->ffn.up_proj_norm.weight);
             free(layer->ffn.down_proj_norm.weight);
-            free(layer->ffn.gate_proj.weight);
-            free(layer->ffn.up_proj.weight);
-            free(layer->ffn.down_proj.weight);
+            free_packed_linear(&layer->ffn.gate_proj);
+            free_packed_linear(&layer->ffn.up_proj);
+            free_packed_linear(&layer->ffn.down_proj);
         }
         free(m->layers);
     }
@@ -231,7 +235,13 @@ void model_free(Model *m) {
     free(m->embed_tokens);
     free(m->output_norm.weight);
     free(m->lm_head_rms_norm.weight);
-    free(m->lm_head.weight);
+    free_packed_linear(&m->lm_head);
+
+    /* Close safetensors mmap */
+    if (m->_st_handle) {
+        safetensors_close((Safetensors *)m->_st_handle);
+        free(m->_st_handle);
+    }
 
     memset(m, 0, sizeof(*m));
 }
@@ -241,9 +251,10 @@ void model_free(Model *m) {
  * ============================================================================ */
 
 int model_load(Model *m, const char *path) {
-    Safetensors st;
-    if (safetensors_open(&st, path) != 0) return -1;
-
+    /* Allocate on heap so it persists (mmap'd weights point into it) */
+    Safetensors *st = (Safetensors *)malloc(sizeof(Safetensors));
+    if (safetensors_open(st, path) != 0) { free(st); return -1; }
+    m->_st_handle = st;
     Config *cfg = &m->config;
     int h = cfg->hidden_size;
     int i = cfg->intermediate_size;
@@ -253,7 +264,7 @@ int model_load(Model *m, const char *path) {
     int V = cfg->vocab_size;
 
     /* Embedding */
-    load_embedding(&st, &m->embed_tokens, "model.embed_tokens.weight", V, h);
+    load_embedding(st, &m->embed_tokens, "model.embed_tokens.weight", V, h);
 
     /* Layers */
     for (int l = 0; l < cfg->num_layers; l++) {
@@ -262,75 +273,76 @@ int model_load(Model *m, const char *path) {
 
         /* Input layernorm */
         snprintf(name, sizeof(name), "model.layers.%d.input_layernorm.weight", l);
-        load_rmsnorm(&st, &layer->attn.input_layernorm, name, h);
+        load_rmsnorm(st, &layer->attn.input_layernorm, name, h);
 
         /* Per-proj RMSNorms + PackedLinears */
         snprintf(name, sizeof(name), "model.layers.%d.self_attn.q_proj.rms_norm.weight", l);
-        load_rmsnorm(&st, &layer->attn.q_proj_norm, name, h);
+        load_rmsnorm(st, &layer->attn.q_proj_norm, name, h);
         snprintf(name, sizeof(name), "model.layers.%d.self_attn.q_proj.weight", l);
         char scale_name[ST_MAX_NAME];
         snprintf(scale_name, sizeof(scale_name), "model.layers.%d.self_attn.q_proj.weight_scale", l);
-        load_packed_linear(&st, &layer->attn.q_proj, name, scale_name, heads * hd, h);
+        load_packed_linear(st, &layer->attn.q_proj, name, scale_name, heads * hd, h);
 
         snprintf(name, sizeof(name), "model.layers.%d.self_attn.k_proj.rms_norm.weight", l);
-        load_rmsnorm(&st, &layer->attn.k_proj_norm, name, h);
+        load_rmsnorm(st, &layer->attn.k_proj_norm, name, h);
         snprintf(name, sizeof(name), "model.layers.%d.self_attn.k_proj.weight", l);
         snprintf(scale_name, sizeof(scale_name), "model.layers.%d.self_attn.k_proj.weight_scale", l);
-        load_packed_linear(&st, &layer->attn.k_proj, name, scale_name, kv_heads * hd, h);
+        load_packed_linear(st, &layer->attn.k_proj, name, scale_name, kv_heads * hd, h);
 
         snprintf(name, sizeof(name), "model.layers.%d.self_attn.v_proj.rms_norm.weight", l);
-        load_rmsnorm(&st, &layer->attn.v_proj_norm, name, h);
+        load_rmsnorm(st, &layer->attn.v_proj_norm, name, h);
         snprintf(name, sizeof(name), "model.layers.%d.self_attn.v_proj.weight", l);
         snprintf(scale_name, sizeof(scale_name), "model.layers.%d.self_attn.v_proj.weight_scale", l);
-        load_packed_linear(&st, &layer->attn.v_proj, name, scale_name, kv_heads * hd, h);
+        load_packed_linear(st, &layer->attn.v_proj, name, scale_name, kv_heads * hd, h);
 
         snprintf(name, sizeof(name), "model.layers.%d.self_attn.o_proj.rms_norm.weight", l);
-        load_rmsnorm(&st, &layer->attn.o_proj_norm, name, h);
+        load_rmsnorm(st, &layer->attn.o_proj_norm, name, h);
         snprintf(name, sizeof(name), "model.layers.%d.self_attn.o_proj.weight", l);
         snprintf(scale_name, sizeof(scale_name), "model.layers.%d.self_attn.o_proj.weight_scale", l);
-        load_packed_linear(&st, &layer->attn.o_proj, name, scale_name, h, heads * hd);
+        load_packed_linear(st, &layer->attn.o_proj, name, scale_name, h, heads * hd);
 
         /* Q/K norms */
         snprintf(name, sizeof(name), "model.layers.%d.self_attn.q_norm.weight", l);
-        load_rmsnorm(&st, &layer->attn.q_norm, name, hd);
+        load_rmsnorm(st, &layer->attn.q_norm, name, hd);
         snprintf(name, sizeof(name), "model.layers.%d.self_attn.k_norm.weight", l);
-        load_rmsnorm(&st, &layer->attn.k_norm, name, hd);
+        load_rmsnorm(st, &layer->attn.k_norm, name, hd);
 
         /* Post-attention layernorm */
         snprintf(name, sizeof(name), "model.layers.%d.post_attention_layernorm.weight", l);
-        load_rmsnorm(&st, &layer->ffn.post_attention_layernorm, name, h);
+        load_rmsnorm(st, &layer->ffn.post_attention_layernorm, name, h);
 
         /* FFN per-proj RMSNorms */
         snprintf(name, sizeof(name), "model.layers.%d.mlp.gate_proj.rms_norm.weight", l);
-        load_rmsnorm(&st, &layer->ffn.gate_proj_norm, name, h);
+        load_rmsnorm(st, &layer->ffn.gate_proj_norm, name, h);
         snprintf(name, sizeof(name), "model.layers.%d.mlp.gate_proj.weight", l);
         snprintf(scale_name, sizeof(scale_name), "model.layers.%d.mlp.gate_proj.weight_scale", l);
-        load_packed_linear(&st, &layer->ffn.gate_proj, name, scale_name, i, h);
+        load_packed_linear(st, &layer->ffn.gate_proj, name, scale_name, i, h);
 
         snprintf(name, sizeof(name), "model.layers.%d.mlp.up_proj.rms_norm.weight", l);
-        load_rmsnorm(&st, &layer->ffn.up_proj_norm, name, h);
+        load_rmsnorm(st, &layer->ffn.up_proj_norm, name, h);
         snprintf(name, sizeof(name), "model.layers.%d.mlp.up_proj.weight", l);
         snprintf(scale_name, sizeof(scale_name), "model.layers.%d.mlp.up_proj.weight_scale", l);
-        load_packed_linear(&st, &layer->ffn.up_proj, name, scale_name, i, h);
+        load_packed_linear(st, &layer->ffn.up_proj, name, scale_name, i, h);
 
         snprintf(name, sizeof(name), "model.layers.%d.mlp.down_proj.rms_norm.weight", l);
-        load_rmsnorm(&st, &layer->ffn.down_proj_norm, name, i);
+        load_rmsnorm(st, &layer->ffn.down_proj_norm, name, i);
         snprintf(name, sizeof(name), "model.layers.%d.mlp.down_proj.weight", l);
         snprintf(scale_name, sizeof(scale_name), "model.layers.%d.mlp.down_proj.weight_scale", l);
-        load_packed_linear(&st, &layer->ffn.down_proj, name, scale_name, h, i);
+        load_packed_linear(st, &layer->ffn.down_proj, name, scale_name, h, i);
 
         /* LM head scale placeholder */
         /* In real load, we'd read actual scale tensors */
     }
 
     /* Final norm */
-    load_rmsnorm(&st, &m->output_norm, "model.norm.weight", h);
+    load_rmsnorm(st, &m->output_norm, "model.norm.weight", h);
 
     /* LM head */
-    load_rmsnorm(&st, &m->lm_head_rms_norm, "lm_head.rms_norm.weight", h);
-    load_packed_linear(&st, &m->lm_head, "lm_head.weight", "lm_head.weight_scale", V, h);
+    load_rmsnorm(st, &m->lm_head_rms_norm, "lm_head.rms_norm.weight", h);
+    load_packed_linear(st, &m->lm_head, "lm_head.weight", "lm_head.weight_scale", V, h);
 
-    safetensors_close(&st);
+    /* safetensors stays open: packed weights are zero-copy mmap pointers.
+     * Closed by model_free(). */
     return 0;
 }
 
