@@ -71,13 +71,18 @@ void ternary_matmul(
     int            K,
     int            N
 ) {
-    /* For each output element (m, n):
-     *   output[m,n] = sum_k( input[m,k] * ternary(w[n/4, k], n%4) ) * scale
+    /* Weight packing layout (matches Python/HuggingFace):
+     *   packed shape: (N/4, K)
+     *   Output neuron n uses:
+     *     packed_row = n % (N/4)
+     *     bit_pair   = n / (N/4)    (0..3)
+     *   i.e., outputs 0..N/4-1 use shift=0, N/4..2N/4-1 use shift=2, etc.
      */
+    int quarter = N / 4;
     for (int m = 0; m < M; m++) {
         for (int n = 0; n < N; n++) {
-            int packed_row = n / 4;  /* which row in weight_packed */
-            int bit_pair   = n % 4;  /* which 2-bit field (0..3) */
+            int packed_row = n % quarter;
+            int bit_pair   = n / quarter;  /* 0,1,2,3 */
             int shift      = bit_pair * 2;
 
             float acc = 0.0f;
