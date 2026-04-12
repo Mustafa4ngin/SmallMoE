@@ -93,9 +93,9 @@ static int build_chat_prompt(Tokenizer *tok, const char *user_msg,
                  "<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n",
                  user_msg);
     } else {
-        /* No-think mode: direct answer, no reasoning trace */
+        /* No-think mode: force empty think block then answer */
         snprintf(template_buf, sizeof(template_buf),
-                 "<|im_start|>user\n%s /no_think<|im_end|>\n<|im_start|>assistant\n",
+                 "<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n",
                  user_msg);
     }
     return tokenizer_encode(tok, template_buf, ids, max_ids);
