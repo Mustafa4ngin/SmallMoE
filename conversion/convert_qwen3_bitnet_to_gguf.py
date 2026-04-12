@@ -160,46 +160,13 @@ def write_tokenizer(writer, model_dir: Path, vocab_size: int):
     writer.add_token_list(tokens)
     writer.add_token_scores(scores)
     writer.add_token_types(toktypes)
-
-    # Pre-tokenizer type (critical for Qwen3!)
     writer.add_add_bos_token(False)
-    try:
-        writer.add_pre_tokenizer_type("qwen2")
-    except AttributeError:
-        # Older gguf-py may not have this method
-        writer.add_string("tokenizer.ggml.pre", "qwen2")
 
-    # Merges
-    if merges:
-        writer.add_token_merges(merges)
+    # Merges + special tokens + pre-tokenizer via SpecialVocab
+    sv = gguf.SpecialVocab(str(model_dir), load_merges=True)
+    sv.add_to_gguf(writer)
 
-    # Special tokens
-    try:
-        sv = gguf.SpecialVocab(str(model_dir), load_merges=False)
-        sv.add_to_gguf(writer)
-    except Exception:
-        # Manual fallback
-        for at in added_tokens:
-            if at.get("content") == "<|endoftext|>":
-                writer.add_eos_token_id(at["id"])
-            if at.get("content") == "<|im_start|>":
-                writer.add_bos_token_id(at["id"])
-
-    # Chat template
-    chat_template_path = model_dir / "chat_template.jinja"
-    if chat_template_path.exists():
-        writer.add_chat_template(chat_template_path.read_text())
-    else:
-        # Try from tokenizer_config.json
-        tc_path = model_dir / "tokenizer_config.json"
-        if tc_path.exists():
-            with open(tc_path) as f:
-                tc = json.load(f)
-            ct = tc.get("chat_template")
-            if ct:
-                writer.add_chat_template(ct)
-
-    print(f"  Tokenizer: {vocab_size} tokens, {len(merges)} merges, pre=qwen2")
+    print(f"  Tokenizer: {vocab_size} tokens")
 
 
 # ============================================================================
