@@ -9,6 +9,15 @@
 #include <string.h>
 #include "ops.h"
 
+/* BF16 truncation: match Transformers bf16 precision */
+static inline float to_bf16(float f) {
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    u &= 0xFFFF0000u;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
 /* ============================================================================
  * RMSNorm
  * ============================================================================ */
@@ -28,9 +37,9 @@ void rms_norm(
     }
     float inv_rms = 1.0f / sqrtf(sum_sq / (float)size + eps);
 
-    /* Normalize and apply weight */
+    /* Normalize and apply weight (bf16 precision to match Transformers) */
     for (int i = 0; i < size; i++) {
-        output[i] = input[i] * inv_rms * weight[i];
+        output[i] = to_bf16(input[i] * inv_rms * weight[i]);
     }
 }
 
@@ -48,7 +57,7 @@ void rms_norm_inplace(
     float inv_rms = 1.0f / sqrtf(sum_sq / (float)size + eps);
 
     for (int i = 0; i < size; i++) {
-        data[i] = data[i] * inv_rms * weight[i];
+        data[i] = to_bf16(data[i] * inv_rms * weight[i]);
     }
 }
 
@@ -74,8 +83,9 @@ void ternary_matmul(
     /* BitLinear forward (matches HuggingFace Transformers):
      *   1. Activation quant: input_scale = 127 / max(|input_row|)
      *      input_q = round(input * input_scale).clamp(-128, 127)
-     *   2. Ternary matmul: y = input_q @ W^T  (W = {-1,0,+1})
-     *   3. Dequant: output = y / (input_scale * weight_scale)
+     *   2. Cast input_q to bf16 (matches Transformers dtype)
+     *   3. Ternary matmul in bf16: y = input_q_bf16 @ W^T
+     *   4. Dequant: output = y / (input_scale * weight_scale)
      *
      * Weight packing layout:
      *   packed shape: (N/4, K)
@@ -102,18 +112,20 @@ void ternary_matmul(
             float acc = 0.0f;
             const uint8_t *w_row = weight_packed + packed_row * K;
 
-            /* Step 2: quantized input @ ternary weight */
+            /* Step 2-3: quantize input to int8, cast to bf16, matmul with ternary */
             for (int k = 0; k < K; k++) {
                 float x_q = roundf(inp_row[k] * input_scale);
                 if (x_q < -128.0f) x_q = -128.0f;
                 if (x_q > 127.0f) x_q = 127.0f;
+                x_q = to_bf16(x_q);  /* match Transformers bf16 cast */
                 uint8_t byte = w_row[k];
                 int8_t ternary = ((byte >> shift) & 0x03) - 1;
                 acc += x_q * (float)ternary;
             }
 
-            /* Step 3: dequant */
-            output[m * N + n] = acc / (input_scale * scale);
+            /* Step 4: dequant (bf16 precision) */
+            float result = acc / (input_scale * scale);
+            output[m * N + n] = to_bf16(result);
         }
     }
 }
