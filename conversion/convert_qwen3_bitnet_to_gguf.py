@@ -116,38 +116,90 @@ def map_name(hf_name: str, n_layers: int) -> str | None:
 # ============================================================================
 
 def write_tokenizer(writer, model_dir: Path, vocab_size: int):
-    """Write tokenizer to GGUF."""
-    try:
-        from transformers import AutoTokenizer
-        tokenizer = AutoTokenizer.from_pretrained(str(model_dir))
-    except Exception as e:
-        print(f"  WARNING: tokenizer failed: {e}")
+    """Write Qwen3 tokenizer to GGUF (BPE with qwen2 pre-tokenizer)."""
+    import gguf
+
+    tokenizer_json = model_dir / "tokenizer.json"
+    if not tokenizer_json.exists():
+        print("  WARNING: tokenizer.json not found")
         return
 
-    tokens, scores, toktypes = [], [], []
+    with open(tokenizer_json, encoding="utf-8") as f:
+        tok_json = json.load(f)
+
+    # Vocab from tokenizer.json
+    vocab = tok_json["model"]["vocab"]
+    merges = tok_json["model"].get("merges", [])
+    added_tokens = tok_json.get("added_tokens", [])
+
+    # Build token list in ID order
+    id_to_token = {}
+    for token_str, token_id in vocab.items():
+        id_to_token[token_id] = token_str
+
+    # Added tokens (special tokens with higher IDs)
+    added_ids = set()
+    for at in added_tokens:
+        id_to_token[at["id"]] = at["content"]
+        if at.get("special", False):
+            added_ids.add(at["id"])
+
+    tokens = []
+    scores = []
+    toktypes = []
     for i in range(vocab_size):
-        tok = tokenizer.convert_ids_to_tokens(i) or f"[UNK_{i}]"
-        tokens.append(tok.encode("utf-8", errors="replace"))
+        tok_str = id_to_token.get(i, f"[UNK_{i}]")
+        tokens.append(tok_str.encode("utf-8", errors="replace"))
         scores.append(0.0)
-        toktypes.append(3 if i in tokenizer.all_special_ids else 1)
+        if i in added_ids:
+            toktypes.append(3)  # CONTROL
+        else:
+            toktypes.append(1)  # NORMAL
 
     writer.add_tokenizer_model("gpt2")
     writer.add_token_list(tokens)
     writer.add_token_scores(scores)
     writer.add_token_types(toktypes)
 
-    # Merges
+    # Pre-tokenizer type (critical for Qwen3!)
+    writer.add_add_bos_token(False)
     try:
-        import gguf
-        sv = gguf.SpecialVocab(str(model_dir), load_merges=True)
+        writer.add_pre_tokenizer_type("qwen2")
+    except AttributeError:
+        # Older gguf-py may not have this method
+        writer.add_string("tokenizer.ggml.pre", "qwen2")
+
+    # Merges
+    if merges:
+        writer.add_token_merges([m.encode("utf-8") for m in merges])
+
+    # Special tokens
+    try:
+        sv = gguf.SpecialVocab(str(model_dir), load_merges=False)
         sv.add_to_gguf(writer)
     except Exception:
-        if tokenizer.bos_token_id is not None:
-            writer.add_bos_token_id(tokenizer.bos_token_id)
-        if tokenizer.eos_token_id is not None:
-            writer.add_eos_token_id(tokenizer.eos_token_id)
+        # Manual fallback
+        for at in added_tokens:
+            if at.get("content") == "<|endoftext|>":
+                writer.add_eos_token_id(at["id"])
+            if at.get("content") == "<|im_start|>":
+                writer.add_bos_token_id(at["id"])
 
-    print(f"  Tokenizer: {vocab_size} tokens")
+    # Chat template
+    chat_template_path = model_dir / "chat_template.jinja"
+    if chat_template_path.exists():
+        writer.add_chat_template(chat_template_path.read_text())
+    else:
+        # Try from tokenizer_config.json
+        tc_path = model_dir / "tokenizer_config.json"
+        if tc_path.exists():
+            with open(tc_path) as f:
+                tc = json.load(f)
+            ct = tc.get("chat_template")
+            if ct:
+                writer.add_chat_template(ct)
+
+    print(f"  Tokenizer: {vocab_size} tokens, {len(merges)} merges, pre=qwen2")
 
 
 # ============================================================================
