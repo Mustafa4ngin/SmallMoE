@@ -171,7 +171,7 @@ def write_tokenizer(writer, model_dir: Path, vocab_size: int):
 
     # Merges
     if merges:
-        writer.add_token_merges([m.encode("utf-8") for m in merges])
+        writer.add_token_merges(merges)
 
     # Special tokens
     try:
