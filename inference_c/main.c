@@ -25,13 +25,50 @@
 typedef struct {
     Tokenizer *tok;
     int        count;
+    int        in_think;       /* 1 = inside <think>...</think>, suppress output */
+    int        thinking_done;  /* 1 = saw </think>, start printing */
+    int        enable_thinking; /* show think content to user */
     struct timespec start_time;
 } StreamState;
+
+#define TOKEN_THINK_OPEN  151667
+#define TOKEN_THINK_CLOSE 151668
 
 static int stream_callback(int token_id, void *user_data) {
     StreamState *st = (StreamState *)user_data;
     st->count++;
 
+    /* Track <think>...</think> blocks */
+    if (token_id == TOKEN_THINK_OPEN) {
+        st->in_think = 1;
+        if (st->enable_thinking) {
+            fprintf(stderr, "[thinking] ");
+        }
+        return 0;
+    }
+    if (token_id == TOKEN_THINK_CLOSE) {
+        st->in_think = 0;
+        st->thinking_done = 1;
+        if (st->enable_thinking) {
+            fprintf(stderr, "\n");
+        }
+        return 0;
+    }
+
+    /* Suppress think content unless --think is enabled */
+    if (st->in_think) {
+        if (st->enable_thinking) {
+            /* Print thinking to stderr */
+            if (st->tok && !tokenizer_is_special(st->tok, token_id)) {
+                char buf[256];
+                int len = tokenizer_decode(st->tok, &token_id, 1, buf, sizeof(buf));
+                if (len > 0) fwrite(buf, 1, len, stderr);
+            }
+        }
+        return 0;
+    }
+
+    /* Normal output */
     if (st->tok && !tokenizer_is_special(st->tok, token_id)) {
         char buf[256];
         int len = tokenizer_decode(st->tok, &token_id, 1, buf, sizeof(buf));
@@ -230,7 +267,9 @@ int main(int argc, char **argv) {
             printf("AI: ");
             fflush(stdout);
 
-            StreamState ss = { .tok = &tok, .count = 0 };
+            StreamState ss = {0};
+            ss.tok = &tok;
+            ss.enable_thinking = enable_thinking;
             clock_gettime(CLOCK_MONOTONIC, &ss.start_time);
 
             int gen_len = model_generate_ex(&model, prompt_ids, prompt_len,
@@ -267,7 +306,9 @@ int main(int argc, char **argv) {
 
         fprintf(stderr, "Prompt: %d tokens, generating max %d...\n", prompt_len, max_new_tokens);
 
-        StreamState ss = { .tok = &tok, .count = 0 };
+        StreamState ss = {0};
+        ss.tok = &tok;
+        ss.enable_thinking = enable_thinking;
         clock_gettime(CLOCK_MONOTONIC, &ss.start_time);
 
         int gen_len = model_generate_ex(&model, prompt_ids, prompt_len,
