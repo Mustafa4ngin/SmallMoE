@@ -85,6 +85,9 @@ class BitLinear(nn.Module):
     During inference (after export):
         - Weights are stored as int2 (ternary)
         - Activations are quantized to int8 on-the-fly
+
+    If use_rms_norm=True, an RMSNorm is applied to the input before
+    quantization (codys12/Qwen3-8B-BitNet style).
     """
 
     def __init__(
@@ -93,6 +96,8 @@ class BitLinear(nn.Module):
         out_features: int,
         bias: bool = False,
         input_bits: int = 8,
+        use_rms_norm: bool = False,
+        rms_norm_eps: float = 1e-6,
     ):
         super().__init__()
         self.in_features = in_features
@@ -108,7 +113,17 @@ class BitLinear(nn.Module):
         else:
             self.bias = None
 
+        # Per-linear RMSNorm (codys12 style)
+        if use_rms_norm:
+            self.rms_norm = RMSNorm(in_features, eps=rms_norm_eps)
+        else:
+            self.rms_norm = None
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # 0. Per-linear RMSNorm (if enabled)
+        if self.rms_norm is not None:
+            x = self.rms_norm(x)
+
         # 1. Quantize weights to ternary via STE
         w_q, w_scale = WeightQuantSTE.apply(self.weight)
 
@@ -123,5 +138,6 @@ class BitLinear(nn.Module):
     def extra_repr(self) -> str:
         return (
             f"in_features={self.in_features}, out_features={self.out_features}, "
-            f"bias={self.bias is not None}, input_bits={self.input_bits}"
+            f"bias={self.bias is not None}, input_bits={self.input_bits}, "
+            f"rms_norm={self.rms_norm is not None}"
         )

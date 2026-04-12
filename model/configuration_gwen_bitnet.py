@@ -41,6 +41,8 @@ class GwenBitNetConfig(_BASE_CLASS):
         weight_quant_method: str = "absmean",
         weight_bits: float = 1.58,
         input_bits: int = 8,
+        use_per_linear_rms_norm: bool = False,
+        use_qk_norm: bool = False,
         # TurboQuant KV cache compression (inference-time)
         kv_cache_bits: int = 4,
         kv_cache_use_qjl: bool = False,
@@ -66,6 +68,8 @@ class GwenBitNetConfig(_BASE_CLASS):
         self.weight_quant_method = weight_quant_method
         self.weight_bits = weight_bits
         self.input_bits = input_bits
+        self.use_per_linear_rms_norm = use_per_linear_rms_norm
+        self.use_qk_norm = use_qk_norm
         # TurboQuant KV cache
         self.kv_cache_bits = kv_cache_bits
         self.kv_cache_use_qjl = kv_cache_use_qjl

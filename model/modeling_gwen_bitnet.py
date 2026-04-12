@@ -53,13 +53,25 @@ class GwenBitNetAttention(nn.Module):
         self.head_dim = config.head_dim
         self.num_kv_groups = self.num_heads // self.num_kv_heads
         self.attention_dropout = config.attention_dropout
+        self.use_qk_norm = config.use_qk_norm
 
-        self.q_proj = BitLinear(self.hidden_size, self.num_heads * self.head_dim, bias=config.attention_bias)
-        self.k_proj = BitLinear(self.hidden_size, self.num_kv_heads * self.head_dim, bias=config.attention_bias)
-        self.v_proj = BitLinear(self.hidden_size, self.num_kv_heads * self.head_dim, bias=config.attention_bias)
-        self.o_proj = BitLinear(self.num_heads * self.head_dim, self.hidden_size, bias=config.attention_bias)
+        use_rms = config.use_per_linear_rms_norm
+        eps = config.rms_norm_eps
+        self.q_proj = BitLinear(self.hidden_size, self.num_heads * self.head_dim, bias=config.attention_bias, use_rms_norm=use_rms, rms_norm_eps=eps)
+        self.k_proj = BitLinear(self.hidden_size, self.num_kv_heads * self.head_dim, bias=config.attention_bias, use_rms_norm=use_rms, rms_norm_eps=eps)
+        self.v_proj = BitLinear(self.hidden_size, self.num_kv_heads * self.head_dim, bias=config.attention_bias, use_rms_norm=use_rms, rms_norm_eps=eps)
+        self.o_proj = BitLinear(self.num_heads * self.head_dim, self.hidden_size, bias=config.attention_bias, use_rms_norm=use_rms, rms_norm_eps=eps)
 
-        self.attn_sub_norm = RMSNorm(self.num_heads * self.head_dim, eps=config.rms_norm_eps)
+        # Q/K per-head norms (Qwen3 style)
+        if self.use_qk_norm:
+            self.q_norm = RMSNorm(self.head_dim, eps=eps)
+            self.k_norm = RMSNorm(self.head_dim, eps=eps)
+
+        # attn_sub_norm only when NOT using per-linear RMSNorm (original GwenBitNet style)
+        if not use_rms:
+            self.attn_sub_norm = RMSNorm(self.num_heads * self.head_dim, eps=eps)
+        else:
+            self.attn_sub_norm = None
 
         self.rotary_emb = RotaryEmbedding(
             self.head_dim,
@@ -102,6 +114,11 @@ class GwenBitNetAttention(nn.Module):
         k = k.view(bsz, seq_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
         v = v.view(bsz, seq_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
 
+        # Q/K per-head norms (applied before RoPE)
+        if self.use_qk_norm:
+            q = self.q_norm(q)
+            k = self.k_norm(k)
+
         cos, sin = self.rotary_emb(q, position_ids)
         q, k = apply_rotary_pos_emb(q, k, cos, sin)
 
@@ -126,7 +143,8 @@ class GwenBitNetAttention(nn.Module):
         )
 
         attn_output = attn_output.transpose(1, 2).contiguous().view(bsz, seq_len, -1)
-        attn_output = self.attn_sub_norm(attn_output)
+        if self.attn_sub_norm is not None:
+            attn_output = self.attn_sub_norm(attn_output)
         attn_output = self.o_proj(attn_output)
 
         return attn_output, new_kv
@@ -135,15 +153,23 @@ class GwenBitNetAttention(nn.Module):
 class GwenBitNetMLP(nn.Module):
     def __init__(self, config: GwenBitNetConfig):
         super().__init__()
-        self.gate_proj = BitLinear(config.hidden_size, config.intermediate_size, bias=False)
-        self.up_proj = BitLinear(config.hidden_size, config.intermediate_size, bias=False)
-        self.down_proj = BitLinear(config.intermediate_size, config.hidden_size, bias=False)
-        self.ffn_sub_norm = RMSNorm(config.intermediate_size, eps=config.rms_norm_eps)
+        use_rms = config.use_per_linear_rms_norm
+        eps = config.rms_norm_eps
+        self.gate_proj = BitLinear(config.hidden_size, config.intermediate_size, bias=False, use_rms_norm=use_rms, rms_norm_eps=eps)
+        self.up_proj = BitLinear(config.hidden_size, config.intermediate_size, bias=False, use_rms_norm=use_rms, rms_norm_eps=eps)
+        self.down_proj = BitLinear(config.intermediate_size, config.hidden_size, bias=False, use_rms_norm=use_rms, rms_norm_eps=eps)
         self.act_fn = nn.SiLU()
+
+        # ffn_sub_norm only when NOT using per-linear RMSNorm
+        if not use_rms:
+            self.ffn_sub_norm = RMSNorm(config.intermediate_size, eps=eps)
+        else:
+            self.ffn_sub_norm = None
 
     def forward(self, x: Tensor) -> Tensor:
         intermediate = self.act_fn(self.gate_proj(x)) * self.up_proj(x)
-        intermediate = self.ffn_sub_norm(intermediate)
+        if self.ffn_sub_norm is not None:
+            intermediate = self.ffn_sub_norm(intermediate)
         return self.down_proj(intermediate)
 
 
@@ -229,8 +255,14 @@ class GwenBitNetForCausalLM(nn.Module):
 
         if config.tie_word_embeddings:
             self.lm_head = None
+            self.lm_head_norm = None
+        elif config.use_per_linear_rms_norm:
+            self.lm_head = BitLinear(config.hidden_size, config.vocab_size, bias=False,
+                                     use_rms_norm=True, rms_norm_eps=config.rms_norm_eps)
+            self.lm_head_norm = None  # RMSNorm is inside BitLinear
         else:
             self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+            self.lm_head_norm = None
 
         self.apply(self._init_weights)
 
