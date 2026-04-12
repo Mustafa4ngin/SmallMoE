@@ -82,23 +82,66 @@ typedef struct {
     int            n_end;
 } MatmulTask;
 
+/*
+ * Process 4 output neurons at once from the same packed byte row.
+ * Each byte contains 4 ternary values (shifts 0,2,4,6).
+ * This reads input[] and weight[] each only once for 4 outputs.
+ *
+ * For ternary {-1,0,+1}: use conditional add/subtract instead of multiply.
+ */
+static void matmul_4neurons(const int8_t *input_q, const uint8_t *packed_row,
+                             int K, float dequant_scale, float *out4) {
+    int32_t acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0;
+
+    for (int k = 0; k < K; k++) {
+        uint8_t byte = packed_row[k];
+        int32_t x = (int32_t)input_q[k];
+
+        /* Ternary: (bits & 3) - 1 gives {-1, 0, +1} */
+        /* Instead of multiply: branch on ternary value */
+        int8_t w0 = (byte & 0x03) - 1;
+        int8_t w1 = ((byte >> 2) & 0x03) - 1;
+        int8_t w2 = ((byte >> 4) & 0x03) - 1;
+        int8_t w3 = ((byte >> 6) & 0x03) - 1;
+
+        /* Conditional add/subtract (compiler optimizes well) */
+        if (w0 == 1) acc0 += x; else if (w0 == -1) acc0 -= x;
+        if (w1 == 1) acc1 += x; else if (w1 == -1) acc1 -= x;
+        if (w2 == 1) acc2 += x; else if (w2 == -1) acc2 -= x;
+        if (w3 == 1) acc3 += x; else if (w3 == -1) acc3 -= x;
+    }
+
+    out4[0] = to_bf16((float)acc0 * dequant_scale);
+    out4[1] = to_bf16((float)acc1 * dequant_scale);
+    out4[2] = to_bf16((float)acc2 * dequant_scale);
+    out4[3] = to_bf16((float)acc3 * dequant_scale);
+}
+
 static void *matmul_worker(void *arg) {
     MatmulTask *t = (MatmulTask *)arg;
     int quarter = t->N / 4;
 
-    for (int n = t->n_start; n < t->n_end; n++) {
-        int packed_row = n % quarter;
-        int shift      = (n / quarter) * 2;
-        const uint8_t *w_row = t->weight_packed + (size_t)packed_row * t->K;
+    /* Process packed rows: each packed row produces 4 output neurons */
+    int pr_start = t->n_start / 4;  /* packed row range */
+    int pr_end   = (t->n_end + 3) / 4;
+    if (pr_end > quarter) pr_end = quarter;
 
-        /* Accumulate: input_q[k] * ternary(w[k]) */
-        int32_t acc = 0;
-        for (int k = 0; k < t->K; k++) {
-            int8_t w_val = ((w_row[k] >> shift) & 0x03) - 1;
-            acc += (int32_t)t->input_q[k] * (int32_t)w_val;
-        }
+    for (int pr = pr_start; pr < pr_end; pr++) {
+        const uint8_t *w_row = t->weight_packed + (size_t)pr * t->K;
+        float out4[4];
+        matmul_4neurons(t->input_q, w_row, t->K, t->dequant_scale, out4);
 
-        t->output[n] = to_bf16((float)acc * t->dequant_scale);
+        /* Map packed row -> 4 output neuron indices */
+        /* n = pr + quarter * bit_pair, for bit_pair in {0,1,2,3} */
+        int n0 = pr;
+        int n1 = pr + quarter;
+        int n2 = pr + quarter * 2;
+        int n3 = pr + quarter * 3;
+
+        if (n0 >= t->n_start && n0 < t->n_end) t->output[n0] = out4[0];
+        if (n1 >= t->n_start && n1 < t->n_end) t->output[n1] = out4[1];
+        if (n2 >= t->n_start && n2 < t->n_end) t->output[n2] = out4[2];
+        if (n3 >= t->n_start && n3 < t->n_end) t->output[n3] = out4[3];
     }
     return NULL;
 }
@@ -149,24 +192,23 @@ void ternary_matmul(
         if (N < num_threads * 64) num_threads = 1;  /* not worth threading for small N */
 
         if (num_threads <= 1) {
-            /* Single-threaded fast path */
+            /* Single-threaded fast path: process 4 neurons per packed row */
             int quarter = N / 4;
-            for (int n = 0; n < N; n++) {
-                int packed_row = n % quarter;
-                int shift      = (n / quarter) * 2;
-                const uint8_t *w_row = weight_packed + (size_t)packed_row * K;
-
-                int32_t acc = 0;
-                for (int k = 0; k < K; k++) {
-                    int8_t w_val = ((w_row[k] >> shift) & 0x03) - 1;
-                    acc += (int32_t)input_q[k] * (int32_t)w_val;
-                }
-                out_row[n] = to_bf16((float)acc * dequant_scale);
+            for (int pr = 0; pr < quarter; pr++) {
+                const uint8_t *w_row = weight_packed + (size_t)pr * K;
+                float out4[4];
+                matmul_4neurons(input_q, w_row, K, dequant_scale, out4);
+                out_row[pr]               = out4[0];
+                out_row[pr + quarter]     = out4[1];
+                out_row[pr + quarter * 2] = out4[2];
+                out_row[pr + quarter * 3] = out4[3];
             }
         } else {
+            /* Split by packed rows for clean 4-neuron boundaries */
+            int quarter = N / 4;
             pthread_t threads[NUM_THREADS];
             MatmulTask tasks[NUM_THREADS];
-            int chunk = (N + num_threads - 1) / num_threads;
+            int pr_chunk = (quarter + num_threads - 1) / num_threads;
 
             for (int t = 0; t < num_threads; t++) {
                 tasks[t].input_q = input_q;
@@ -175,8 +217,8 @@ void ternary_matmul(
                 tasks[t].dequant_scale = dequant_scale;
                 tasks[t].K = K;
                 tasks[t].N = N;
-                tasks[t].n_start = t * chunk;
-                tasks[t].n_end = (t + 1) * chunk;
+                tasks[t].n_start = t * pr_chunk * 4;
+                tasks[t].n_end = (t + 1) * pr_chunk * 4;
                 if (tasks[t].n_end > N) tasks[t].n_end = N;
                 pthread_create(&threads[t], NULL, matmul_worker, &tasks[t]);
             }
