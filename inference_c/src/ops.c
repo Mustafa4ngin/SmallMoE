@@ -9,15 +9,6 @@
 #include <string.h>
 #include "ops.h"
 
-/* BF16 truncation: match Transformers bf16 precision */
-static inline float to_bf16(float f) {
-    uint32_t u;
-    memcpy(&u, &f, 4);
-    u &= 0xFFFF0000u;
-    memcpy(&f, &u, 4);
-    return f;
-}
-
 /* ============================================================================
  * RMSNorm
  * ============================================================================ */
@@ -114,7 +105,7 @@ void ternary_matmul(
 
             /* Step 2-3: quantize input to int8, cast to bf16, matmul with ternary */
             for (int k = 0; k < K; k++) {
-                float x_q = roundf(inp_row[k] * input_scale);
+                float x_q = rintf(inp_row[k] * input_scale);  /* banker's rounding like PyTorch */
                 if (x_q < -128.0f) x_q = -128.0f;
                 if (x_q > 127.0f) x_q = 127.0f;
                 x_q = to_bf16(x_q);  /* match Transformers bf16 cast */
@@ -202,7 +193,7 @@ void silu(
 ) {
     for (int i = 0; i < size; i++) {
         float x = input[i];
-        output[i] = x / (1.0f + expf(-x));  /* x * sigmoid(x) */
+        output[i] = to_bf16(x / (1.0f + expf(-x)));  /* x * sigmoid(x) */
     }
 }
 
@@ -212,7 +203,7 @@ void silu_inplace(
 ) {
     for (int i = 0; i < size; i++) {
         float x = data[i];
-        data[i] = x / (1.0f + expf(-x));
+        data[i] = to_bf16(x / (1.0f + expf(-x)));
     }
 }
 
@@ -227,7 +218,7 @@ void elemwise_mul(
     int          size
 ) {
     for (int i = 0; i < size; i++) {
-        c[i] = a[i] * b[i];
+        c[i] = to_bf16(a[i] * b[i]);
     }
 }
 
@@ -238,7 +229,7 @@ void elemwise_add(
     int          size
 ) {
     for (int i = 0; i < size; i++) {
-        c[i] = a[i] + b[i];
+        c[i] = to_bf16(a[i] + b[i]);
     }
 }
 
@@ -271,8 +262,8 @@ void rope_per_head(
 
             float x = row[2*i];
             float y = row[2*i + 1];
-            row[2*i]     = x * c - y * s;
-            row[2*i + 1] = x * s + y * c;
+            row[2*i]     = to_bf16(x * c - y * s);
+            row[2*i + 1] = to_bf16(x * s + y * c);
         }
     }
 }

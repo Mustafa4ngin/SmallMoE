@@ -125,7 +125,7 @@ static void layer_forward(Layer *layer, const Config *cfg,
     /* Residual: output = input + attn */
     for (int s = 0; s < seq_len; s++) {
         for (int d = 0; d < h; d++) {
-            output[s * h + d] = input[s * h + d] + attn_out[s * h + d];
+            output[s * h + d] = to_bf16(input[s * h + d] + attn_out[s * h + d]);
         }
     }
 
@@ -172,7 +172,7 @@ static void layer_forward(Layer *layer, const Config *cfg,
     /* Residual: output = output + ffn */
     for (int s = 0; s < seq_len; s++) {
         for (int d = 0; d < h; d++) {
-            output[s * h + d] += proj_in[s * h + d];
+            output[s * h + d] = to_bf16(output[s * h + d] + proj_in[s * h + d]);
         }
     }
 

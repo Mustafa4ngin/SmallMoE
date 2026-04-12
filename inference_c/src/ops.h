@@ -10,6 +10,16 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <string.h>
+
+/* BF16 truncation: match Transformers bf16 precision */
+static inline float to_bf16(float f) {
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    u &= 0xFFFF0000u;
+    memcpy(&f, &u, 4);
+    return f;
+}
 
 /* ============================================================================
  * RMSNorm
