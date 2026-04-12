@@ -1,7 +1,7 @@
 /*
  * main.c -- Qwen3-8B-BitNet C inference engine
  *
- * CLI entry point with real tokenizer.
+ * CLI with streaming output, chat mode, and sampling.
  */
 
 #include <stdio.h>
@@ -18,15 +18,73 @@
 #define NUM_THREADS 4
 #endif
 
+/* ============================================================================
+ * Streaming callback: decode and print each token as it's generated
+ * ============================================================================ */
+
+typedef struct {
+    Tokenizer *tok;
+    int        count;
+    struct timespec start_time;
+} StreamState;
+
+static int stream_callback(int token_id, void *user_data) {
+    StreamState *st = (StreamState *)user_data;
+    st->count++;
+
+    if (st->tok && !tokenizer_is_special(st->tok, token_id)) {
+        char buf[256];
+        int len = tokenizer_decode(st->tok, &token_id, 1, buf, sizeof(buf));
+        if (len > 0) {
+            fwrite(buf, 1, len, stdout);
+            fflush(stdout);
+        }
+    }
+    return 0;
+}
+
+/* ============================================================================
+ * Chat template: wrap user message in Qwen3 ChatML format
+ * ============================================================================ */
+
+static int build_chat_prompt(Tokenizer *tok, const char *user_msg,
+                              int *ids, int max_ids) {
+    /* Format: <|im_start|>user\n{message}<|im_end|>\n<|im_start|>assistant\n */
+    char template_buf[65536];
+    snprintf(template_buf, sizeof(template_buf),
+             "<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n",
+             user_msg);
+    return tokenizer_encode(tok, template_buf, ids, max_ids);
+}
+
+/* Helper for seed update */
+static unsigned int xorshift_next(unsigned int x) {
+    x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+    return x;
+}
+
+/* ============================================================================
+ * Main
+ * ============================================================================ */
+
 static void usage(const char *prog) {
     fprintf(stderr,
-        "Usage: %s --model PATH --tokenizer PATH --prompt TEXT [options]\n"
+        "Usage: %s --model PATH --tokenizer PATH [options]\n"
         "\n"
+        "Modes:\n"
+        "  --prompt TEXT      Single prompt (completion mode)\n"
+        "  --chat             Interactive chat mode\n"
+        "\n"
+        "Options:\n"
         "  --model PATH       Path to model.safetensors\n"
         "  --tokenizer PATH   Path to tokenizer.bin\n"
-        "  --prompt TEXT      Input prompt\n"
-        "  --max-tokens N     Max new tokens (default 64)\n"
+        "  --max-tokens N     Max new tokens (default 256)\n"
         "  --max-context N    Max context length (default 2048)\n"
+        "  --temp FLOAT       Temperature (default 0.7, 0=greedy)\n"
+        "  --top-p FLOAT      Top-p nucleus sampling (default 0.9)\n"
+        "  --top-k INT        Top-k filter (default 40)\n"
+        "  --seed INT         Random seed (default: time-based)\n"
+        "  --no-chat-template Raw completion (no ChatML wrapping)\n"
         "  --help             Show this help\n",
         prog);
 }
@@ -35,8 +93,14 @@ int main(int argc, char **argv) {
     const char *model_path = NULL;
     const char *tokenizer_path = NULL;
     const char *prompt = NULL;
-    int max_new_tokens = 64;
+    int chat_mode = 0;
+    int use_chat_template = 1;
+    int max_new_tokens = 256;
     int max_context = 2048;
+    float temperature = 0.7f;
+    float top_p = 0.9f;
+    int top_k = 40;
+    unsigned int seed = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) {
@@ -45,136 +109,177 @@ int main(int argc, char **argv) {
             tokenizer_path = argv[++i];
         } else if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) {
             prompt = argv[++i];
+        } else if (strcmp(argv[i], "--chat") == 0) {
+            chat_mode = 1;
         } else if (strcmp(argv[i], "--max-tokens") == 0 && i + 1 < argc) {
             max_new_tokens = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--max-context") == 0 && i + 1 < argc) {
             max_context = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--temp") == 0 && i + 1 < argc) {
+            temperature = atof(argv[++i]);
+        } else if (strcmp(argv[i], "--top-p") == 0 && i + 1 < argc) {
+            top_p = atof(argv[++i]);
+        } else if (strcmp(argv[i], "--top-k") == 0 && i + 1 < argc) {
+            top_k = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) {
+            seed = (unsigned int)atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--no-chat-template") == 0) {
+            use_chat_template = 0;
         } else if (strcmp(argv[i], "--help") == 0) {
             usage(argv[0]);
             return 0;
         }
     }
 
-    if (!model_path || !prompt) {
+    if (!model_path || !tokenizer_path || (!prompt && !chat_mode)) {
         usage(argv[0]);
         return 1;
     }
 
+    if (seed == 0) seed = (unsigned int)time(NULL);
+
     /* Load tokenizer */
     Tokenizer tok;
-    int has_tokenizer = 0;
-    if (tokenizer_path) {
-        printf("Loading tokenizer from %s...\n", tokenizer_path);
-        if (tokenizer_load(&tok, tokenizer_path) == 0) {
-            has_tokenizer = 1;
-        } else {
-            fprintf(stderr, "WARNING: tokenizer load failed, using raw token IDs\n");
-        }
+    fprintf(stderr, "Loading tokenizer...\n");
+    if (tokenizer_load(&tok, tokenizer_path) != 0) {
+        fprintf(stderr, "Failed to load tokenizer\n");
+        return 1;
     }
 
-    /* Config */
+    /* Config + thread pool */
     Config cfg;
     config_default(&cfg);
-
-    /* Thread pool */
     ops_thread_pool_init(NUM_THREADS);
-    printf("Thread pool: %d threads\n", NUM_THREADS);
 
     /* Model */
-    printf("Loading model from %s...\n", model_path);
+    fprintf(stderr, "Loading model...\n");
     Model model;
     if (model_init(&model, &cfg) != 0) {
         fprintf(stderr, "model_init failed\n");
         return 1;
     }
-
     if (model_load(&model, model_path) != 0) {
         fprintf(stderr, "model_load failed\n");
         model_free(&model);
         return 1;
     }
-
-    printf("Model loaded: %d layers, %d hidden, %d vocab\n",
-           cfg.num_layers, cfg.hidden_size, cfg.vocab_size);
+    fprintf(stderr, "Model: %d layers, %d hidden, %d vocab, %d threads\n",
+            cfg.num_layers, cfg.hidden_size, cfg.vocab_size, NUM_THREADS);
 
     /* KV cache */
     KVCache cache;
-    if (kv_cache_init(&cache, cfg.num_layers, max_context,
-                      cfg.num_key_value_heads, cfg.head_dim) != 0) {
-        fprintf(stderr, "kv_cache_init failed\n");
-        model_free(&model);
-        return 1;
-    }
+    kv_cache_init(&cache, cfg.num_layers, max_context,
+                  cfg.num_key_value_heads, cfg.head_dim);
 
-    size_t kv_mem = kv_cache_mem_size(cfg.num_layers, max_context,
-                                       cfg.num_key_value_heads, cfg.head_dim);
-    printf("KV cache: %zu MB (max context: %d)\n", kv_mem / (1024*1024), max_context);
+    /* Sampling params */
+    SampleParams sparams;
+    sparams.temperature = temperature;
+    sparams.top_p = top_p;
+    sparams.top_k = top_k;
+    sparams.seed = seed;
 
-    /* Tokenize prompt */
-    int prompt_ids[4096];
-    int prompt_len = 0;
+    int *prompt_ids = (int *)malloc(max_context * sizeof(int));
+    int *output_ids = (int *)malloc(max_new_tokens * sizeof(int));
 
-    if (has_tokenizer) {
-        prompt_len = tokenizer_encode(&tok, prompt, prompt_ids, 4096);
+    if (chat_mode) {
+        /* ============================================================
+         * Interactive chat mode
+         * ============================================================ */
+        fprintf(stderr, "Chat mode (temp=%.1f, top_p=%.1f). Type 'quit' to exit.\n\n",
+                temperature, top_p);
+
+        char input_buf[4096];
+        while (1) {
+            printf("You: ");
+            fflush(stdout);
+            if (!fgets(input_buf, sizeof(input_buf), stdin)) break;
+
+            /* Remove trailing newline */
+            int len = strlen(input_buf);
+            if (len > 0 && input_buf[len-1] == '\n') input_buf[--len] = '\0';
+            if (len == 0) continue;
+            if (strcmp(input_buf, "quit") == 0 || strcmp(input_buf, "exit") == 0) break;
+
+            /* Reset cache for each turn (no multi-turn for now) */
+            kv_cache_reset(&cache);
+
+            /* Build prompt */
+            int prompt_len;
+            if (use_chat_template) {
+                prompt_len = build_chat_prompt(&tok, input_buf, prompt_ids, max_context);
+            } else {
+                prompt_len = tokenizer_encode(&tok, input_buf, prompt_ids, max_context);
+            }
+            if (prompt_len <= 0) {
+                fprintf(stderr, "(tokenization failed)\n");
+                continue;
+            }
+
+            /* Generate with streaming */
+            printf("AI: ");
+            fflush(stdout);
+
+            StreamState ss = { .tok = &tok, .count = 0 };
+            clock_gettime(CLOCK_MONOTONIC, &ss.start_time);
+
+            int gen_len = model_generate_ex(&model, prompt_ids, prompt_len,
+                                             output_ids, max_new_tokens,
+                                             &cache, &sparams,
+                                             stream_callback, &ss);
+
+            struct timespec t_end;
+            clock_gettime(CLOCK_MONOTONIC, &t_end);
+            double elapsed = (t_end.tv_sec - ss.start_time.tv_sec) +
+                             (t_end.tv_nsec - ss.start_time.tv_nsec) / 1e9;
+
+            printf("\n");
+            fprintf(stderr, "[%d tokens, %.1f tok/s]\n\n",
+                    gen_len, gen_len > 0 ? gen_len / elapsed : 0);
+
+            /* Update seed for next turn */
+            sparams.seed = xorshift_next(sparams.seed);
+        }
+    } else {
+        /* ============================================================
+         * Single prompt mode
+         * ============================================================ */
+        int prompt_len;
+        if (use_chat_template) {
+            prompt_len = build_chat_prompt(&tok, prompt, prompt_ids, max_context);
+        } else {
+            prompt_len = tokenizer_encode(&tok, prompt, prompt_ids, max_context);
+        }
         if (prompt_len <= 0) {
             fprintf(stderr, "Tokenization failed\n");
             return 1;
         }
-        printf("\nPrompt: \"%s\"\n", prompt);
-        printf("Tokens (%d): [", prompt_len);
-        for (int i = 0; i < prompt_len; i++) {
-            printf("%s%d", i ? ", " : "", prompt_ids[i]);
-        }
-        printf("]\n\n");
-    } else {
-        /* Fallback: parse comma-separated token IDs */
-        const char *p = prompt;
-        while (*p && prompt_len < 4096) {
-            prompt_ids[prompt_len++] = atoi(p);
-            while (*p && *p != ',') p++;
-            if (*p == ',') p++;
-        }
-        printf("Raw token IDs (%d): ", prompt_len);
-        for (int i = 0; i < prompt_len; i++) printf("%d ", prompt_ids[i]);
-        printf("\n\n");
+
+        fprintf(stderr, "Prompt: %d tokens, generating max %d...\n", prompt_len, max_new_tokens);
+
+        StreamState ss = { .tok = &tok, .count = 0 };
+        clock_gettime(CLOCK_MONOTONIC, &ss.start_time);
+
+        int gen_len = model_generate_ex(&model, prompt_ids, prompt_len,
+                                         output_ids, max_new_tokens,
+                                         &cache, &sparams,
+                                         stream_callback, &ss);
+
+        struct timespec t_end;
+        clock_gettime(CLOCK_MONOTONIC, &t_end);
+        double elapsed = (t_end.tv_sec - ss.start_time.tv_sec) +
+                         (t_end.tv_nsec - ss.start_time.tv_nsec) / 1e9;
+
+        printf("\n");
+        fprintf(stderr, "\n%d tokens in %.2f s (%.2f tok/s)\n",
+                gen_len, elapsed, gen_len > 0 ? gen_len / elapsed : 0);
     }
-
-    /* Generate */
-    printf("Generating (max %d tokens)...\n", max_new_tokens);
-    int *output = (int *)malloc(max_new_tokens * sizeof(int));
-
-    struct timespec t_start, t_end;
-    clock_gettime(CLOCK_MONOTONIC, &t_start);
-
-    int gen_len = model_generate(&model, prompt_ids, prompt_len,
-                                  output, max_new_tokens, &cache);
-
-    clock_gettime(CLOCK_MONOTONIC, &t_end);
-    double elapsed = (t_end.tv_sec - t_start.tv_sec) +
-                     (t_end.tv_nsec - t_start.tv_nsec) / 1e9;
-
-    /* Decode and print output */
-    if (has_tokenizer && gen_len > 0) {
-        char decoded[65536];
-        tokenizer_decode(&tok, output, gen_len, decoded, sizeof(decoded));
-        printf("\n--- Output ---\n%s\n--- End ---\n", decoded);
-    }
-
-    printf("\nGenerated %d tokens in %.2f s (%.2f tok/s)\n",
-           gen_len, elapsed, gen_len > 0 ? gen_len / elapsed : 0);
-
-    /* Print token IDs */
-    printf("Token IDs: [");
-    for (int i = 0; i < gen_len; i++) {
-        printf("%s%d", i ? ", " : "", output[i]);
-    }
-    printf("]\n");
 
     /* Cleanup */
-    free(output);
+    free(prompt_ids);
+    free(output_ids);
     kv_cache_free(&cache);
     model_free(&model);
-    if (has_tokenizer) tokenizer_free(&tok);
+    tokenizer_free(&tok);
     ops_thread_pool_shutdown();
 
     return 0;

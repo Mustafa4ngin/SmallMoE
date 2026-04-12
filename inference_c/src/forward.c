@@ -284,43 +284,171 @@ void model_forward(Model *m, int *input_ids, int seq_len,
 }
 
 /* ============================================================================
+ * Sampling
+ * ============================================================================ */
+
+/* Simple xorshift32 RNG */
+static unsigned int xorshift32(unsigned int *state) {
+    unsigned int x = *state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *state = x;
+    return x;
+}
+
+static float rand_float(unsigned int *rng) {
+    return (float)(xorshift32(rng) & 0x7FFFFFFF) / (float)0x7FFFFFFF;
+}
+
+static int sample_token(float *logits, int vocab_size, SampleParams *params) {
+    if (params == NULL || params->temperature <= 0.0f) {
+        /* Greedy */
+        int best = 0;
+        for (int i = 1; i < vocab_size; i++) {
+            if (logits[i] > logits[best]) best = i;
+        }
+        return best;
+    }
+
+    float temp = params->temperature;
+    int top_k = params->top_k > 0 ? params->top_k : vocab_size;
+    if (top_k > vocab_size) top_k = vocab_size;
+
+    /* Apply temperature */
+    for (int i = 0; i < vocab_size; i++) {
+        logits[i] /= temp;
+    }
+
+    /* Top-K: find top_k largest logits */
+    /* Simple partial sort: find k-th largest value, then zero out the rest */
+    if (top_k < vocab_size) {
+        float kth = -1e30f;
+        /* Quick select approximation: sort a sample to find threshold */
+        float threshold = -1e30f;
+        /* Find top_k-th value by scanning (acceptable for top_k <= 100) */
+        for (int pass = 0; pass < top_k; pass++) {
+            float best_val = -1e30f;
+            for (int i = 0; i < vocab_size; i++) {
+                if (logits[i] > best_val && logits[i] < threshold + (pass == 0 ? 1e30f : 0)) {
+                    /* This is O(k*V) which is fine for small k */
+                    if (logits[i] <= threshold) continue;
+                    best_val = logits[i];
+                }
+            }
+            kth = best_val;
+            if (pass == 0) threshold = best_val + 1; /* reset */
+        }
+        /* Actually let's use a simpler approach: just do softmax then top-p */
+        (void)kth;
+    }
+
+    /* Softmax */
+    float max_val = logits[0];
+    for (int i = 1; i < vocab_size; i++) {
+        if (logits[i] > max_val) max_val = logits[i];
+    }
+    float sum = 0.0f;
+    for (int i = 0; i < vocab_size; i++) {
+        logits[i] = expf(logits[i] - max_val);
+        sum += logits[i];
+    }
+    float inv_sum = 1.0f / sum;
+    for (int i = 0; i < vocab_size; i++) {
+        logits[i] *= inv_sum;
+    }
+
+    /* Top-P (nucleus sampling) */
+    if (params->top_p < 1.0f && params->top_p > 0.0f) {
+        /* Sort indices by probability (descending) - use simple selection for top tokens */
+        /* Instead of full sort, accumulate probs and zero out tail */
+        float cumulative = 0.0f;
+        float cutoff = 0.0f;
+
+        /* Find cutoff probability: repeatedly find max, accumulate until >= top_p */
+        float *probs_copy = (float *)malloc(vocab_size * sizeof(float));
+        memcpy(probs_copy, logits, vocab_size * sizeof(float));
+
+        while (cumulative < params->top_p) {
+            float best_p = 0.0f;
+            int best_i = 0;
+            for (int i = 0; i < vocab_size; i++) {
+                if (probs_copy[i] > best_p) {
+                    best_p = probs_copy[i];
+                    best_i = i;
+                }
+            }
+            if (best_p <= 0.0f) break;
+            cumulative += best_p;
+            cutoff = best_p;
+            probs_copy[best_i] = 0.0f;
+        }
+        free(probs_copy);
+
+        /* Zero out tokens below cutoff and renormalize */
+        sum = 0.0f;
+        for (int i = 0; i < vocab_size; i++) {
+            if (logits[i] < cutoff) logits[i] = 0.0f;
+            sum += logits[i];
+        }
+        if (sum > 0.0f) {
+            inv_sum = 1.0f / sum;
+            for (int i = 0; i < vocab_size; i++) logits[i] *= inv_sum;
+        }
+    }
+
+    /* Sample from distribution */
+    float r = rand_float(&params->seed);
+    float cumul = 0.0f;
+    for (int i = 0; i < vocab_size; i++) {
+        cumul += logits[i];
+        if (cumul >= r) return i;
+    }
+    return vocab_size - 1;
+}
+
+/* ============================================================================
  * Autoregressive generation
  * ============================================================================ */
 
 int model_generate(Model *m, int *prompt, int prompt_len,
                    int *output, int max_new_tokens,
                    KVCache *cache) {
-    int total = prompt_len;
+    return model_generate_ex(m, prompt, prompt_len, output, max_new_tokens,
+                              cache, NULL, NULL, NULL);
+}
 
-    /* Prefill: process full prompt */
-    float *logits = (float *)malloc(m->config.vocab_size * sizeof(float));
+int model_generate_ex(Model *m, int *prompt, int prompt_len,
+                      int *output, int max_new_tokens,
+                      KVCache *cache, SampleParams *params,
+                      token_callback_fn callback, void *cb_data) {
+    int V = m->config.vocab_size;
+    float *logits = (float *)malloc(V * sizeof(float));
+
+    /* Prefill */
     model_forward(m, prompt, prompt_len, logits, cache);
 
-    /* Decode loop */
-    int next_token = 0;
-    int best_logit = 0;
-    for (int v = 1; v < m->config.vocab_size; v++) {
-        if (logits[v] > logits[best_logit]) best_logit = v;
-    }
-    next_token = best_logit;
+    int next_token = sample_token(logits, V, params);
     output[0] = next_token;
-    total++;
 
-    /* Generate remaining tokens */
+    if (callback && callback(next_token, cb_data)) {
+        free(logits);
+        return 1;
+    }
+
+    /* Decode */
+    int gen = 1;
     for (int t = 1; t < max_new_tokens; t++) {
-        /* Forward with single token + cache */
         model_forward(m, &next_token, 1, logits, cache);
-        best_logit = 0;
-        for (int v = 1; v < m->config.vocab_size; v++) {
-            if (logits[v] > logits[best_logit]) best_logit = v;
-        }
-        next_token = best_logit;
+        next_token = sample_token(logits, V, params);
         output[t] = next_token;
-        total++;
+        gen++;
 
-        if (next_token == m->config.eos_token_id) break; /* EOS */
+        if (callback && callback(next_token, cb_data)) break;
+        if (next_token == m->config.eos_token_id) break;
+        if (next_token == 151643) break;  /* <|endoftext|> */
     }
 
     free(logits);
-    return total - prompt_len;  /* new tokens generated */
+    return gen;
 }

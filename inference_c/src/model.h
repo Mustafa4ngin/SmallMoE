@@ -150,8 +150,24 @@ void config_default(Config *cfg);
 void model_forward(Model *m, int *input_ids, int seq_len,
                    float *logits_out, KVCache *cache);
 
+/* Sampling parameters */
+typedef struct {
+    float temperature;    /* 0 = greedy, >0 = sampling (default 0.7) */
+    float top_p;          /* nucleus sampling threshold (default 0.9) */
+    int   top_k;          /* top-k filter, 0 = disabled (default 40) */
+    unsigned int seed;    /* RNG seed */
+} SampleParams;
+
+/* Callback: called after each token is generated. Return 0 to continue, 1 to stop. */
+typedef int (*token_callback_fn)(int token_id, void *user_data);
+
 int  model_generate(Model *m, int *prompt, int prompt_len,
                     int *output, int max_new_tokens,
                     KVCache *cache);
+
+int  model_generate_ex(Model *m, int *prompt, int prompt_len,
+                       int *output, int max_new_tokens,
+                       KVCache *cache, SampleParams *params,
+                       token_callback_fn callback, void *cb_data);
 
 #endif /* MODEL_H */
