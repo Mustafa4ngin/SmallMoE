@@ -8,7 +8,97 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include "ops.h"
+
+/* ============================================================================
+ * Persistent thread pool
+ * ============================================================================
+ * Workers spin-wait on a task pointer. Main thread sets the task and
+ * waits for all workers to finish. Avoids pthread_create/join per matmul.
+ */
+
+typedef void (*pool_fn)(void *arg, int thread_id, int num_threads);
+
+static struct {
+    pthread_t *threads;
+    int        num_threads;
+    int        active;
+
+    /* Shared task state */
+    pool_fn            fn;
+    void              *fn_arg;
+    atomic_int         generation;  /* incremented when new task is posted */
+    atomic_int         done_count;  /* workers increment when done */
+    atomic_int         shutdown;
+} g_pool;
+
+static void *pool_worker(void *arg) {
+    int tid = (int)(intptr_t)arg;
+    int my_gen = 0;
+
+    while (!atomic_load(&g_pool.shutdown)) {
+        /* Spin-wait for new task */
+        int gen = atomic_load(&g_pool.generation);
+        if (gen == my_gen) {
+            /* Yield CPU briefly */
+            sched_yield();
+            continue;
+        }
+        my_gen = gen;
+
+        /* Execute task */
+        g_pool.fn(g_pool.fn_arg, tid, g_pool.num_threads);
+
+        /* Signal completion */
+        atomic_fetch_add(&g_pool.done_count, 1);
+    }
+    return NULL;
+}
+
+void ops_thread_pool_init(int num_threads) {
+    if (num_threads <= 1 || g_pool.active) return;
+    g_pool.num_threads = num_threads;
+    g_pool.threads = (pthread_t *)malloc(num_threads * sizeof(pthread_t));
+    atomic_store(&g_pool.generation, 0);
+    atomic_store(&g_pool.done_count, 0);
+    atomic_store(&g_pool.shutdown, 0);
+    g_pool.active = 1;
+
+    for (int i = 0; i < num_threads; i++) {
+        pthread_create(&g_pool.threads[i], NULL, pool_worker, (void *)(intptr_t)i);
+    }
+}
+
+void ops_thread_pool_shutdown(void) {
+    if (!g_pool.active) return;
+    atomic_store(&g_pool.shutdown, 1);
+    /* Post a dummy task to wake up spinners */
+    atomic_fetch_add(&g_pool.generation, 1);
+    for (int i = 0; i < g_pool.num_threads; i++) {
+        pthread_join(g_pool.threads[i], NULL);
+    }
+    free(g_pool.threads);
+    g_pool.active = 0;
+}
+
+/* Dispatch work to thread pool and wait for completion */
+static void pool_dispatch(pool_fn fn, void *arg) {
+    if (!g_pool.active) {
+        /* No pool: run single-threaded */
+        fn(arg, 0, 1);
+        return;
+    }
+    g_pool.fn = fn;
+    g_pool.fn_arg = arg;
+    atomic_store(&g_pool.done_count, 0);
+    atomic_fetch_add(&g_pool.generation, 1);
+
+    /* Wait for all workers to finish */
+    while (atomic_load(&g_pool.done_count) < g_pool.num_threads) {
+        sched_yield();
+    }
+}
 
 /* ============================================================================
  * RMSNorm
@@ -87,28 +177,62 @@ typedef struct {
  * Each byte contains 4 ternary values (shifts 0,2,4,6).
  * This reads input[] and weight[] each only once for 4 outputs.
  *
- * For ternary {-1,0,+1}: use conditional add/subtract instead of multiply.
+ * Uses branchless arithmetic: ternary * input = (ternary_bits - 1) * input
+ * But since ternary is {-1,0,+1}, we use a lookup approach:
+ *   val=0 -> -1 -> subtract
+ *   val=1 ->  0 -> nothing
+ *   val=2 -> +1 -> add
+ * Branchless: acc += (val - 1) * x  (single multiply, no branch)
  */
-static void matmul_4neurons(const int8_t *input_q, const uint8_t *packed_row,
-                             int K, float dequant_scale, float *out4) {
+static inline void matmul_4neurons(const int8_t *input_q, const uint8_t *packed_row,
+                                    int K, float dequant_scale, float *out4) {
     int32_t acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0;
+    int k = 0;
 
-    for (int k = 0; k < K; k++) {
-        uint8_t byte = packed_row[k];
-        int32_t x = (int32_t)input_q[k];
+    /* Process 4 elements at a time (unrolled) */
+    int K4 = K & ~3;
+    for (; k < K4; k += 4) {
+        uint8_t b0 = packed_row[k];
+        uint8_t b1 = packed_row[k+1];
+        uint8_t b2 = packed_row[k+2];
+        uint8_t b3 = packed_row[k+3];
+        int32_t x0 = input_q[k];
+        int32_t x1 = input_q[k+1];
+        int32_t x2 = input_q[k+2];
+        int32_t x3 = input_q[k+3];
 
-        /* Ternary: (bits & 3) - 1 gives {-1, 0, +1} */
-        /* Instead of multiply: branch on ternary value */
-        int8_t w0 = (byte & 0x03) - 1;
-        int8_t w1 = ((byte >> 2) & 0x03) - 1;
-        int8_t w2 = ((byte >> 4) & 0x03) - 1;
-        int8_t w3 = ((byte >> 6) & 0x03) - 1;
+        /* Neuron 0 (shift 0): branchless multiply */
+        acc0 += x0 * (int32_t)((int8_t)((b0      ) & 3) - 1);
+        acc0 += x1 * (int32_t)((int8_t)((b1      ) & 3) - 1);
+        acc0 += x2 * (int32_t)((int8_t)((b2      ) & 3) - 1);
+        acc0 += x3 * (int32_t)((int8_t)((b3      ) & 3) - 1);
 
-        /* Conditional add/subtract (compiler optimizes well) */
-        if (w0 == 1) acc0 += x; else if (w0 == -1) acc0 -= x;
-        if (w1 == 1) acc1 += x; else if (w1 == -1) acc1 -= x;
-        if (w2 == 1) acc2 += x; else if (w2 == -1) acc2 -= x;
-        if (w3 == 1) acc3 += x; else if (w3 == -1) acc3 -= x;
+        /* Neuron 1 (shift 2) */
+        acc1 += x0 * (int32_t)((int8_t)((b0 >> 2) & 3) - 1);
+        acc1 += x1 * (int32_t)((int8_t)((b1 >> 2) & 3) - 1);
+        acc1 += x2 * (int32_t)((int8_t)((b2 >> 2) & 3) - 1);
+        acc1 += x3 * (int32_t)((int8_t)((b3 >> 2) & 3) - 1);
+
+        /* Neuron 2 (shift 4) */
+        acc2 += x0 * (int32_t)((int8_t)((b0 >> 4) & 3) - 1);
+        acc2 += x1 * (int32_t)((int8_t)((b1 >> 4) & 3) - 1);
+        acc2 += x2 * (int32_t)((int8_t)((b2 >> 4) & 3) - 1);
+        acc2 += x3 * (int32_t)((int8_t)((b3 >> 4) & 3) - 1);
+
+        /* Neuron 3 (shift 6) */
+        acc3 += x0 * (int32_t)((int8_t)((b0 >> 6)    ) - 1);
+        acc3 += x1 * (int32_t)((int8_t)((b1 >> 6)    ) - 1);
+        acc3 += x2 * (int32_t)((int8_t)((b2 >> 6)    ) - 1);
+        acc3 += x3 * (int32_t)((int8_t)((b3 >> 6)    ) - 1);
+    }
+    /* Remainder */
+    for (; k < K; k++) {
+        uint8_t b = packed_row[k];
+        int32_t x = input_q[k];
+        acc0 += x * (int32_t)((int8_t)((b      ) & 3) - 1);
+        acc1 += x * (int32_t)((int8_t)((b >> 2) & 3) - 1);
+        acc2 += x * (int32_t)((int8_t)((b >> 4) & 3) - 1);
+        acc3 += x * (int32_t)((int8_t)((b >> 6)    ) - 1);
     }
 
     out4[0] = to_bf16((float)acc0 * dequant_scale);
@@ -117,13 +241,15 @@ static void matmul_4neurons(const int8_t *input_q, const uint8_t *packed_row,
     out4[3] = to_bf16((float)acc3 * dequant_scale);
 }
 
-static void *matmul_worker(void *arg) {
+/* Pool-compatible matmul worker: each thread processes a range of packed rows */
+static void matmul_pool_fn(void *arg, int thread_id, int num_threads) {
     MatmulTask *t = (MatmulTask *)arg;
     int quarter = t->N / 4;
 
-    /* Process packed rows: each packed row produces 4 output neurons */
-    int pr_start = t->n_start / 4;  /* packed row range */
-    int pr_end   = (t->n_end + 3) / 4;
+    /* Divide packed rows among threads */
+    int pr_per_thread = (quarter + num_threads - 1) / num_threads;
+    int pr_start = thread_id * pr_per_thread;
+    int pr_end   = pr_start + pr_per_thread;
     if (pr_end > quarter) pr_end = quarter;
 
     for (int pr = pr_start; pr < pr_end; pr++) {
@@ -131,19 +257,11 @@ static void *matmul_worker(void *arg) {
         float out4[4];
         matmul_4neurons(t->input_q, w_row, t->K, t->dequant_scale, out4);
 
-        /* Map packed row -> 4 output neuron indices */
-        /* n = pr + quarter * bit_pair, for bit_pair in {0,1,2,3} */
-        int n0 = pr;
-        int n1 = pr + quarter;
-        int n2 = pr + quarter * 2;
-        int n3 = pr + quarter * 3;
-
-        if (n0 >= t->n_start && n0 < t->n_end) t->output[n0] = out4[0];
-        if (n1 >= t->n_start && n1 < t->n_end) t->output[n1] = out4[1];
-        if (n2 >= t->n_start && n2 < t->n_end) t->output[n2] = out4[2];
-        if (n3 >= t->n_start && n3 < t->n_end) t->output[n3] = out4[3];
+        t->output[pr]               = out4[0];
+        t->output[pr + quarter]     = out4[1];
+        t->output[pr + quarter * 2] = out4[2];
+        t->output[pr + quarter * 3] = out4[3];
     }
-    return NULL;
 }
 
 void ternary_matmul(
@@ -187,45 +305,17 @@ void ternary_matmul(
         float dequant_scale = 1.0f / (input_scale * scale);
         float *out_row = output + m * N;
 
-        /* Multi-threaded matmul across output neurons */
-        int num_threads = NUM_THREADS;
-        if (N < num_threads * 64) num_threads = 1;  /* not worth threading for small N */
-
-        if (num_threads <= 1) {
-            /* Single-threaded fast path: process 4 neurons per packed row */
-            int quarter = N / 4;
-            for (int pr = 0; pr < quarter; pr++) {
-                const uint8_t *w_row = weight_packed + (size_t)pr * K;
-                float out4[4];
-                matmul_4neurons(input_q, w_row, K, dequant_scale, out4);
-                out_row[pr]               = out4[0];
-                out_row[pr + quarter]     = out4[1];
-                out_row[pr + quarter * 2] = out4[2];
-                out_row[pr + quarter * 3] = out4[3];
-            }
-        } else {
-            /* Split by packed rows for clean 4-neuron boundaries */
-            int quarter = N / 4;
-            pthread_t threads[NUM_THREADS];
-            MatmulTask tasks[NUM_THREADS];
-            int pr_chunk = (quarter + num_threads - 1) / num_threads;
-
-            for (int t = 0; t < num_threads; t++) {
-                tasks[t].input_q = input_q;
-                tasks[t].weight_packed = weight_packed;
-                tasks[t].output = out_row;
-                tasks[t].dequant_scale = dequant_scale;
-                tasks[t].K = K;
-                tasks[t].N = N;
-                tasks[t].n_start = t * pr_chunk * 4;
-                tasks[t].n_end = (t + 1) * pr_chunk * 4;
-                if (tasks[t].n_end > N) tasks[t].n_end = N;
-                pthread_create(&threads[t], NULL, matmul_worker, &tasks[t]);
-            }
-            for (int t = 0; t < num_threads; t++) {
-                pthread_join(threads[t], NULL);
-            }
-        }
+        /* Dispatch to thread pool (falls back to single-threaded if no pool) */
+        MatmulTask task;
+        task.input_q = input_q;
+        task.weight_packed = weight_packed;
+        task.output = out_row;
+        task.dequant_scale = dequant_scale;
+        task.K = K;
+        task.N = N;
+        task.n_start = 0;
+        task.n_end = N;
+        pool_dispatch(matmul_pool_fn, &task);
     }
 
     free(input_q);

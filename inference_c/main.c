@@ -12,6 +12,11 @@
 #include "src/kv_cache.h"
 #include "src/safetensors.h"
 #include "src/tokenizer.h"
+#include "src/ops.h"
+
+#ifndef NUM_THREADS
+#define NUM_THREADS 4
+#endif
 
 static void usage(const char *prog) {
     fprintf(stderr,
@@ -70,6 +75,10 @@ int main(int argc, char **argv) {
     /* Config */
     Config cfg;
     config_default(&cfg);
+
+    /* Thread pool */
+    ops_thread_pool_init(NUM_THREADS);
+    printf("Thread pool: %d threads\n", NUM_THREADS);
 
     /* Model */
     printf("Loading model from %s...\n", model_path);
@@ -166,6 +175,7 @@ int main(int argc, char **argv) {
     kv_cache_free(&cache);
     model_free(&model);
     if (has_tokenizer) tokenizer_free(&tok);
+    ops_thread_pool_shutdown();
 
     return 0;
 }

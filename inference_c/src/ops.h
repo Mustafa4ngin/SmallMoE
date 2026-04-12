@@ -12,6 +12,10 @@
 #include <stddef.h>
 #include <string.h>
 
+/* Thread pool init/shutdown (call once at program start/end) */
+void ops_thread_pool_init(int num_threads);
+void ops_thread_pool_shutdown(void);
+
 /* BF16 truncation: match Transformers bf16 precision */
 static inline float to_bf16(float f) {
     uint32_t u;
