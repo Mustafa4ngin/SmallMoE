@@ -19,11 +19,11 @@ from pathlib import Path
 
 def patch(path: Path, old: str, new: str, label: str):
     t = path.read_text()
-    if new.strip().split('\n')[0].strip() in t:
-        print(f"  SKIP {label}: already applied")
-        return
     if old not in t:
-        print(f"  FAIL {label}: anchor not found")
+        if new in t:
+            print(f"  SKIP {label}: already applied")
+        else:
+            print(f"  FAIL {label}: anchor not found")
         return
     path.write_text(t.replace(old, new, 1))
     print(f"  OK   {label}")
