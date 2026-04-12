@@ -1,7 +1,7 @@
 # Makefile -- Qwen3-8B-BitNet C inference engine
 
 CC = gcc
-CFLAGS = -Wall -O2 -I. -pthread
+CFLAGS = -Wall -O2 -I. -pthread -march=native
 LDFLAGS = -lm -lpthread
 
 # Override thread count: make NUM_THREADS=8

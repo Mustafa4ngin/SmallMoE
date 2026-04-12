@@ -11,6 +11,15 @@
 #include <stdatomic.h>
 #include "ops.h"
 
+/* SIMD detection */
+#if defined(__AVX2__)
+#include <immintrin.h>
+#define USE_AVX2 1
+#elif defined(__SSE2__)
+#include <emmintrin.h>
+#define USE_SSE2 1
+#endif
+
 /* ============================================================================
  * Persistent thread pool
  * ============================================================================
@@ -184,55 +193,172 @@ typedef struct {
  *   val=2 -> +1 -> add
  * Branchless: acc += (val - 1) * x  (single multiply, no branch)
  */
+#ifdef USE_AVX2
+/*
+ * AVX2 version: process 32 packed bytes (= 32 K elements) per iteration.
+ * For each of 4 neurons, extract ternary from packed bytes, multiply with
+ * input, accumulate as int16 then int32.
+ *
+ * Key trick: ternary values are {-1, 0, +1} encoded as {0, 1, 2}.
+ * We compute: acc += input * (ternary - 1)
+ * Using _mm256_sign_epi8: sign(input, ternary-1) gives:
+ *   ternary=0 (-1): -input
+ *   ternary=1 ( 0): 0
+ *   ternary=2 (+1): +input
+ * Then horizontal sum with _mm256_maddubs_epi16 + _mm256_madd_epi16.
+ */
+
+static inline int32_t hsum_avx2(__m256i v) {
+    __m128i lo = _mm256_castsi256_si128(v);
+    __m128i hi = _mm256_extracti128_si256(v, 1);
+    __m128i sum = _mm_add_epi32(lo, hi);
+    sum = _mm_add_epi32(sum, _mm_srli_si128(sum, 8));
+    sum = _mm_add_epi32(sum, _mm_srli_si128(sum, 4));
+    return _mm_cvtsi128_si32(sum);
+}
+
+static inline void matmul_4neurons(const int8_t *input_q, const uint8_t *packed_row,
+                                    int K, float dequant_scale, float *out4) {
+    __m256i acc0 = _mm256_setzero_si256();
+    __m256i acc1 = _mm256_setzero_si256();
+    __m256i acc2 = _mm256_setzero_si256();
+    __m256i acc3 = _mm256_setzero_si256();
+    __m256i mask2 = _mm256_set1_epi8(0x03);
+    __m256i ones = _mm256_set1_epi8(1);
+    __m256i ones16 = _mm256_set1_epi16(1);
+
+    int k = 0;
+    int K32 = K & ~31;
+    for (; k < K32; k += 32) {
+        __m256i packed = _mm256_loadu_si256((const __m256i *)(packed_row + k));
+        __m256i inp = _mm256_loadu_si256((const __m256i *)(input_q + k));
+
+        /* Extract 4 ternary planes and subtract 1 to get {-1, 0, +1} as signed */
+        __m256i t0 = _mm256_sub_epi8(_mm256_and_si256(packed, mask2), ones);
+        __m256i t1 = _mm256_sub_epi8(_mm256_and_si256(_mm256_srli_epi16(packed, 2), mask2), ones);
+        __m256i t2 = _mm256_sub_epi8(_mm256_and_si256(_mm256_srli_epi16(packed, 4), mask2), ones);
+        __m256i t3 = _mm256_sub_epi8(_mm256_srli_epi16(packed, 6), ones);  /* top 2 bits, no mask needed after shift */
+
+        /* Fix t3: after srli_epi16 by 6, high bytes may have garbage from adjacent 16-bit lanes */
+        t3 = _mm256_sub_epi8(_mm256_and_si256(_mm256_srli_epi16(packed, 6), mask2), ones);
+
+        /* Multiply input * ternary using sign trick:
+         * _mm256_sign_epi8(abs_input, ternary) gives: |input| * sign(ternary)
+         * But we need signed input * signed ternary.
+         * Instead: use _mm256_maddubs_epi16(unsigned, signed) which computes
+         * u[i]*s[i] + u[i+1]*s[i+1] as int16.
+         * We need unsigned input and signed ternary, but input is signed.
+         * Trick: compute using sign manipulation.
+         *
+         * Simpler approach: use _mm256_sign_epi8 to conditionally negate input,
+         * then sum with _mm256_maddubs_epi16 using ones as the unsigned operand.
+         *
+         * Actually simplest correct approach:
+         * signed_product = input * ternary (both int8, result fits int16)
+         * Use manual multiply: split into positive/negative parts.
+         *
+         * Fastest correct: _mm256_sign_epi8(input, ternary) gives:
+         *   ternary > 0: +input, ternary == 0: 0, ternary < 0: -input
+         * This is exactly what we want! Then horizontal sum.
+         */
+        __m256i p0 = _mm256_sign_epi8(inp, t0);
+        __m256i p1 = _mm256_sign_epi8(inp, t1);
+        __m256i p2 = _mm256_sign_epi8(inp, t2);
+        __m256i p3 = _mm256_sign_epi8(inp, t3);
+
+        /* Horizontal sum: int8 -> int16 -> int32
+         * _mm256_maddubs_epi16(ones_unsigned, signed_vals) sums pairs as uint8*int8
+         * But we have signed values. Use abs + sign trick:
+         * sum_pairs = _mm256_maddubs_epi16(1, abs(p)) * sign_correction
+         * Actually simpler: manual widen and add.
+         *
+         * Correct approach: extend int8 to int16, then to int32.
+         * _mm256_cvtepi8_epi16 only works on 128-bit, so split.
+         *
+         * Fastest: use _mm256_maddubs_epi16 with a trick.
+         * If all p values are in [-127, 127], we can add 128 to make unsigned,
+         * use maddubs, then subtract the bias.
+         *
+         * Even simpler: _mm256_madd_epi16(_mm256_maddubs_epi16(ones, p_abs), ones16)
+         * where we track signs separately. But this gets complicated.
+         *
+         * Let's use the straightforward approach:
+         * Widen to int16 with unpack, sum pairs, then widen to int32.
+         */
+
+        /* p0: 32 x int8. Widen to int16 by sign-extending, sum adjacent pairs */
+        __m256i p0_lo = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(p0));
+        __m256i p0_hi = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(p0, 1));
+        /* Sum pairs: use madd with ones16 to sum adjacent int16 -> int32 */
+        acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(p0_lo, ones16));
+        acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(p0_hi, ones16));
+
+        __m256i p1_lo = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(p1));
+        __m256i p1_hi = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(p1, 1));
+        acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(p1_lo, ones16));
+        acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(p1_hi, ones16));
+
+        __m256i p2_lo = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(p2));
+        __m256i p2_hi = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(p2, 1));
+        acc2 = _mm256_add_epi32(acc2, _mm256_madd_epi16(p2_lo, ones16));
+        acc2 = _mm256_add_epi32(acc2, _mm256_madd_epi16(p2_hi, ones16));
+
+        __m256i p3_lo = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(p3));
+        __m256i p3_hi = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(p3, 1));
+        acc3 = _mm256_add_epi32(acc3, _mm256_madd_epi16(p3_lo, ones16));
+        acc3 = _mm256_add_epi32(acc3, _mm256_madd_epi16(p3_hi, ones16));
+    }
+
+    int32_t s0 = hsum_avx2(acc0);
+    int32_t s1 = hsum_avx2(acc1);
+    int32_t s2 = hsum_avx2(acc2);
+    int32_t s3 = hsum_avx2(acc3);
+
+    /* Scalar remainder */
+    for (; k < K; k++) {
+        uint8_t b = packed_row[k];
+        int32_t x = input_q[k];
+        s0 += x * (int32_t)((int8_t)((b      ) & 3) - 1);
+        s1 += x * (int32_t)((int8_t)((b >> 2) & 3) - 1);
+        s2 += x * (int32_t)((int8_t)((b >> 4) & 3) - 1);
+        s3 += x * (int32_t)((int8_t)((b >> 6) & 3) - 1);
+    }
+
+    out4[0] = to_bf16((float)s0 * dequant_scale);
+    out4[1] = to_bf16((float)s1 * dequant_scale);
+    out4[2] = to_bf16((float)s2 * dequant_scale);
+    out4[3] = to_bf16((float)s3 * dequant_scale);
+}
+
+#else
+/* Scalar fallback */
 static inline void matmul_4neurons(const int8_t *input_q, const uint8_t *packed_row,
                                     int K, float dequant_scale, float *out4) {
     int32_t acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0;
     int k = 0;
 
-    /* Process 4 elements at a time (unrolled) */
     int K4 = K & ~3;
     for (; k < K4; k += 4) {
-        uint8_t b0 = packed_row[k];
-        uint8_t b1 = packed_row[k+1];
-        uint8_t b2 = packed_row[k+2];
-        uint8_t b3 = packed_row[k+3];
-        int32_t x0 = input_q[k];
-        int32_t x1 = input_q[k+1];
-        int32_t x2 = input_q[k+2];
-        int32_t x3 = input_q[k+3];
+        uint8_t b0 = packed_row[k], b1 = packed_row[k+1];
+        uint8_t b2 = packed_row[k+2], b3 = packed_row[k+3];
+        int32_t x0 = input_q[k], x1 = input_q[k+1];
+        int32_t x2 = input_q[k+2], x3 = input_q[k+3];
 
-        /* Neuron 0 (shift 0): branchless multiply */
-        acc0 += x0 * (int32_t)((int8_t)((b0      ) & 3) - 1);
-        acc0 += x1 * (int32_t)((int8_t)((b1      ) & 3) - 1);
-        acc0 += x2 * (int32_t)((int8_t)((b2      ) & 3) - 1);
-        acc0 += x3 * (int32_t)((int8_t)((b3      ) & 3) - 1);
-
-        /* Neuron 1 (shift 2) */
-        acc1 += x0 * (int32_t)((int8_t)((b0 >> 2) & 3) - 1);
-        acc1 += x1 * (int32_t)((int8_t)((b1 >> 2) & 3) - 1);
-        acc1 += x2 * (int32_t)((int8_t)((b2 >> 2) & 3) - 1);
-        acc1 += x3 * (int32_t)((int8_t)((b3 >> 2) & 3) - 1);
-
-        /* Neuron 2 (shift 4) */
-        acc2 += x0 * (int32_t)((int8_t)((b0 >> 4) & 3) - 1);
-        acc2 += x1 * (int32_t)((int8_t)((b1 >> 4) & 3) - 1);
-        acc2 += x2 * (int32_t)((int8_t)((b2 >> 4) & 3) - 1);
-        acc2 += x3 * (int32_t)((int8_t)((b3 >> 4) & 3) - 1);
-
-        /* Neuron 3 (shift 6) */
-        acc3 += x0 * (int32_t)((int8_t)((b0 >> 6)    ) - 1);
-        acc3 += x1 * (int32_t)((int8_t)((b1 >> 6)    ) - 1);
-        acc3 += x2 * (int32_t)((int8_t)((b2 >> 6)    ) - 1);
-        acc3 += x3 * (int32_t)((int8_t)((b3 >> 6)    ) - 1);
+        acc0 += x0*((int8_t)((b0   )&3)-1) + x1*((int8_t)((b1   )&3)-1)
+              + x2*((int8_t)((b2   )&3)-1) + x3*((int8_t)((b3   )&3)-1);
+        acc1 += x0*((int8_t)((b0>>2)&3)-1) + x1*((int8_t)((b1>>2)&3)-1)
+              + x2*((int8_t)((b2>>2)&3)-1) + x3*((int8_t)((b3>>2)&3)-1);
+        acc2 += x0*((int8_t)((b0>>4)&3)-1) + x1*((int8_t)((b1>>4)&3)-1)
+              + x2*((int8_t)((b2>>4)&3)-1) + x3*((int8_t)((b3>>4)&3)-1);
+        acc3 += x0*((int8_t)((b0>>6)  )-1) + x1*((int8_t)((b1>>6)  )-1)
+              + x2*((int8_t)((b2>>6)  )-1) + x3*((int8_t)((b3>>6)  )-1);
     }
-    /* Remainder */
     for (; k < K; k++) {
-        uint8_t b = packed_row[k];
-        int32_t x = input_q[k];
-        acc0 += x * (int32_t)((int8_t)((b      ) & 3) - 1);
-        acc1 += x * (int32_t)((int8_t)((b >> 2) & 3) - 1);
-        acc2 += x * (int32_t)((int8_t)((b >> 4) & 3) - 1);
-        acc3 += x * (int32_t)((int8_t)((b >> 6)    ) - 1);
+        uint8_t b = packed_row[k]; int32_t x = input_q[k];
+        acc0 += x * ((int8_t)((b   )&3)-1);
+        acc1 += x * ((int8_t)((b>>2)&3)-1);
+        acc2 += x * ((int8_t)((b>>4)&3)-1);
+        acc3 += x * ((int8_t)((b>>6)  )-1);
     }
 
     out4[0] = to_bf16((float)acc0 * dequant_scale);
@@ -240,6 +366,7 @@ static inline void matmul_4neurons(const int8_t *input_q, const uint8_t *packed_
     out4[2] = to_bf16((float)acc2 * dequant_scale);
     out4[3] = to_bf16((float)acc3 * dequant_scale);
 }
+#endif
 
 /* Pool-compatible matmul worker: each thread processes a range of packed rows */
 static void matmul_pool_fn(void *arg, int thread_id, int num_threads) {
