@@ -128,9 +128,12 @@ void rms_norm(
     }
     float inv_rms = 1.0f / sqrtf(sum_sq / (float)size + eps);
 
-    /* Normalize and apply weight (bf16 precision to match Transformers) */
+    /* Two-step bf16 to match Transformers:
+     * Python: (input_bf16 * inv_rms)_bf16 * weight_bf16
+     * Must truncate after first multiply, then multiply weight */
     for (int i = 0; i < size; i++) {
-        output[i] = to_bf16(input[i] * inv_rms * weight[i]);
+        float normed = to_bf16(input[i] * inv_rms);
+        output[i] = to_bf16(normed * weight[i]);
     }
 }
 
@@ -148,7 +151,8 @@ void rms_norm_inplace(
     float inv_rms = 1.0f / sqrtf(sum_sq / (float)size + eps);
 
     for (int i = 0; i < size; i++) {
-        data[i] = to_bf16(data[i] * inv_rms * weight[i]);
+        float normed = to_bf16(data[i] * inv_rms);
+        data[i] = to_bf16(normed * weight[i]);
     }
 }
 
@@ -335,36 +339,20 @@ static inline void matmul_4neurons(const int8_t *input_q, const uint8_t *packed_
 static inline void matmul_4neurons(const int8_t *input_q, const uint8_t *packed_row,
                                     int K, float dequant_scale, float *out4) {
     int32_t acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0;
-    int k = 0;
 
-    int K4 = K & ~3;
-    for (; k < K4; k += 4) {
-        uint8_t b0 = packed_row[k], b1 = packed_row[k+1];
-        uint8_t b2 = packed_row[k+2], b3 = packed_row[k+3];
-        int32_t x0 = input_q[k], x1 = input_q[k+1];
-        int32_t x2 = input_q[k+2], x3 = input_q[k+3];
-
-        acc0 += x0*((int8_t)((b0   )&3)-1) + x1*((int8_t)((b1   )&3)-1)
-              + x2*((int8_t)((b2   )&3)-1) + x3*((int8_t)((b3   )&3)-1);
-        acc1 += x0*((int8_t)((b0>>2)&3)-1) + x1*((int8_t)((b1>>2)&3)-1)
-              + x2*((int8_t)((b2>>2)&3)-1) + x3*((int8_t)((b3>>2)&3)-1);
-        acc2 += x0*((int8_t)((b0>>4)&3)-1) + x1*((int8_t)((b1>>4)&3)-1)
-              + x2*((int8_t)((b2>>4)&3)-1) + x3*((int8_t)((b3>>4)&3)-1);
-        acc3 += x0*((int8_t)((b0>>6)  )-1) + x1*((int8_t)((b1>>6)  )-1)
-              + x2*((int8_t)((b2>>6)  )-1) + x3*((int8_t)((b3>>6)  )-1);
-    }
-    for (; k < K; k++) {
-        uint8_t b = packed_row[k]; int32_t x = input_q[k];
-        acc0 += x * ((int8_t)((b   )&3)-1);
-        acc1 += x * ((int8_t)((b>>2)&3)-1);
-        acc2 += x * ((int8_t)((b>>4)&3)-1);
-        acc3 += x * ((int8_t)((b>>6)  )-1);
+    for (int k = 0; k < K; k++) {
+        uint8_t b = packed_row[k];
+        int32_t x = (int32_t)input_q[k];
+        acc0 += x * (int32_t)((int8_t)((b      ) & 3) - 1);
+        acc1 += x * (int32_t)((int8_t)((b >> 2) & 3) - 1);
+        acc2 += x * (int32_t)((int8_t)((b >> 4) & 3) - 1);
+        acc3 += x * (int32_t)((int8_t)((b >> 6)    ) - 1);
     }
 
-    out4[0] = to_bf16((float)acc0 * dequant_scale);
-    out4[1] = to_bf16((float)acc1 * dequant_scale);
-    out4[2] = to_bf16((float)acc2 * dequant_scale);
-    out4[3] = to_bf16((float)acc3 * dequant_scale);
+    out4[0] = (float)acc0 * dequant_scale;
+    out4[1] = (float)acc1 * dequant_scale;
+    out4[2] = (float)acc2 * dequant_scale;
+    out4[3] = (float)acc3 * dequant_scale;
 }
 #endif
 
