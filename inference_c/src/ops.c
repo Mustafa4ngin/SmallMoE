@@ -71,30 +71,49 @@ void ternary_matmul(
     int            K,
     int            N
 ) {
-    /* Weight packing layout (matches Python/HuggingFace):
+    /* BitLinear forward (matches HuggingFace Transformers):
+     *   1. Activation quant: input_scale = 127 / max(|input_row|)
+     *      input_q = round(input * input_scale).clamp(-128, 127)
+     *   2. Ternary matmul: y = input_q @ W^T  (W = {-1,0,+1})
+     *   3. Dequant: output = y / (input_scale * weight_scale)
+     *
+     * Weight packing layout:
      *   packed shape: (N/4, K)
-     *   Output neuron n uses:
-     *     packed_row = n % (N/4)
-     *     bit_pair   = n / (N/4)    (0..3)
-     *   i.e., outputs 0..N/4-1 use shift=0, N/4..2N/4-1 use shift=2, etc.
+     *   Output neuron n: packed_row = n % (N/4), bit_pair = n / (N/4)
      */
     int quarter = N / 4;
     for (int m = 0; m < M; m++) {
+        const float *inp_row = input + m * K;
+
+        /* Step 1: Activation quantization (per-token absmax) */
+        float abs_max = 0.0f;
+        for (int k = 0; k < K; k++) {
+            float a = fabsf(inp_row[k]);
+            if (a > abs_max) abs_max = a;
+        }
+        if (abs_max < 1e-5f) abs_max = 1e-5f;
+        float input_scale = 127.0f / abs_max;
+
         for (int n = 0; n < N; n++) {
             int packed_row = n % quarter;
-            int bit_pair   = n / quarter;  /* 0,1,2,3 */
+            int bit_pair   = n / quarter;
             int shift      = bit_pair * 2;
 
             float acc = 0.0f;
             const uint8_t *w_row = weight_packed + packed_row * K;
 
+            /* Step 2: quantized input @ ternary weight */
             for (int k = 0; k < K; k++) {
+                float x_q = roundf(inp_row[k] * input_scale);
+                if (x_q < -128.0f) x_q = -128.0f;
+                if (x_q > 127.0f) x_q = 127.0f;
                 uint8_t byte = w_row[k];
-                int8_t ternary = ((byte >> shift) & 0x03) - 1;  /* 0→-1, 1→0, 2→+1 */
-                acc += input[m * K + k] * (float)ternary;
+                int8_t ternary = ((byte >> shift) & 0x03) - 1;
+                acc += x_q * (float)ternary;
             }
 
-            output[m * N + n] = acc * scale;
+            /* Step 3: dequant */
+            output[m * N + n] = acc / (input_scale * scale);
         }
     }
 }
