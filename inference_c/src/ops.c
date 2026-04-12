@@ -230,6 +230,8 @@ static inline void matmul_4neurons(const int8_t *input_q, const uint8_t *packed_
     __m256i mask2 = _mm256_set1_epi8(0x03);
     __m256i ones = _mm256_set1_epi8(1);
     __m256i ones16 = _mm256_set1_epi16(1);
+    /* Bias trick: add 128 to signed input to make unsigned for maddubs */
+    __m256i bias = _mm256_set1_epi8((char)128);
 
     int k = 0;
     int K32 = K & ~31;
@@ -237,80 +239,52 @@ static inline void matmul_4neurons(const int8_t *input_q, const uint8_t *packed_
         __m256i packed = _mm256_loadu_si256((const __m256i *)(packed_row + k));
         __m256i inp = _mm256_loadu_si256((const __m256i *)(input_q + k));
 
-        /* Extract 4 ternary planes and subtract 1 to get {-1, 0, +1} as signed */
+        /* Extract 4 ternary planes: {-1, 0, +1} as signed int8 */
         __m256i t0 = _mm256_sub_epi8(_mm256_and_si256(packed, mask2), ones);
         __m256i t1 = _mm256_sub_epi8(_mm256_and_si256(_mm256_srli_epi16(packed, 2), mask2), ones);
         __m256i t2 = _mm256_sub_epi8(_mm256_and_si256(_mm256_srli_epi16(packed, 4), mask2), ones);
-        __m256i t3 = _mm256_sub_epi8(_mm256_srli_epi16(packed, 6), ones);  /* top 2 bits, no mask needed after shift */
+        __m256i t3 = _mm256_sub_epi8(_mm256_and_si256(_mm256_srli_epi16(packed, 6), mask2), ones);
 
-        /* Fix t3: after srli_epi16 by 6, high bytes may have garbage from adjacent 16-bit lanes */
-        t3 = _mm256_sub_epi8(_mm256_and_si256(_mm256_srli_epi16(packed, 6), mask2), ones);
-
-        /* Multiply input * ternary using sign trick:
-         * _mm256_sign_epi8(abs_input, ternary) gives: |input| * sign(ternary)
-         * But we need signed input * signed ternary.
-         * Instead: use _mm256_maddubs_epi16(unsigned, signed) which computes
-         * u[i]*s[i] + u[i+1]*s[i+1] as int16.
-         * We need unsigned input and signed ternary, but input is signed.
-         * Trick: compute using sign manipulation.
+        /* _mm256_maddubs_epi16(a_unsigned, b_signed):
+         * Computes a[2i]*b[2i] + a[2i+1]*b[2i+1] as int16 for each pair.
+         * We need unsigned input: inp_u = inp + 128 (reinterpret as uint8).
+         * Then: maddubs(inp_u, ternary) = sum(inp_u * ternary) per pair
+         *     = sum((inp + 128) * ternary) = sum(inp * ternary) + 128 * sum(ternary)
+         * We subtract the bias: 128 * sum(ternary_pair) afterwards.
          *
-         * Simpler approach: use _mm256_sign_epi8 to conditionally negate input,
-         * then sum with _mm256_maddubs_epi16 using ones as the unsigned operand.
+         * But tracking bias per pair is complex. Simpler:
+         * Use _mm256_sign_epi8 + _mm256_maddubs_epi16(ones, abs_product).
+         * sign_epi8(inp, t) gives signed product. Its abs is |inp * t|.
+         * maddubs(1, |product|) sums pairs as unsigned.
+         * Then we need to restore signs... still complex.
          *
-         * Actually simplest correct approach:
-         * signed_product = input * ternary (both int8, result fits int16)
-         * Use manual multiply: split into positive/negative parts.
+         * Fastest correct approach with maddubs:
+         * inp_unsigned = inp XOR 0x80 (flip sign bit -> unsigned)
+         * result = maddubs(inp_unsigned, ternary) - 128 * horizontal_sum(ternary per pair)
          *
-         * Fastest correct: _mm256_sign_epi8(input, ternary) gives:
-         *   ternary > 0: +input, ternary == 0: 0, ternary < 0: -input
-         * This is exactly what we want! Then horizontal sum.
+         * Actually even simpler: just use the sign_epi8 approach but with
+         * maddubs(ones_u8, abs(signed_product)) and track sign separately.
+         * No - maddubs needs first arg unsigned, second signed.
+         * ones(1) is unsigned, signed_product is signed. This works directly!
          */
         __m256i p0 = _mm256_sign_epi8(inp, t0);
         __m256i p1 = _mm256_sign_epi8(inp, t1);
         __m256i p2 = _mm256_sign_epi8(inp, t2);
         __m256i p3 = _mm256_sign_epi8(inp, t3);
 
-        /* Horizontal sum: int8 -> int16 -> int32
-         * _mm256_maddubs_epi16(ones_unsigned, signed_vals) sums pairs as uint8*int8
-         * But we have signed values. Use abs + sign trick:
-         * sum_pairs = _mm256_maddubs_epi16(1, abs(p)) * sign_correction
-         * Actually simpler: manual widen and add.
-         *
-         * Correct approach: extend int8 to int16, then to int32.
-         * _mm256_cvtepi8_epi16 only works on 128-bit, so split.
-         *
-         * Fastest: use _mm256_maddubs_epi16 with a trick.
-         * If all p values are in [-127, 127], we can add 128 to make unsigned,
-         * use maddubs, then subtract the bias.
-         *
-         * Even simpler: _mm256_madd_epi16(_mm256_maddubs_epi16(ones, p_abs), ones16)
-         * where we track signs separately. But this gets complicated.
-         *
-         * Let's use the straightforward approach:
-         * Widen to int16 with unpack, sum pairs, then widen to int32.
-         */
+        /* maddubs(ones_u8, signed_product):
+         * ones[2i]*p[2i] + ones[2i+1]*p[2i+1] = p[2i] + p[2i+1]
+         * This sums adjacent pairs of signed int8 -> int16. Perfect! */
+        __m256i sum0 = _mm256_maddubs_epi16(ones, p0);
+        __m256i sum1 = _mm256_maddubs_epi16(ones, p1);
+        __m256i sum2 = _mm256_maddubs_epi16(ones, p2);
+        __m256i sum3 = _mm256_maddubs_epi16(ones, p3);
 
-        /* p0: 32 x int8. Widen to int16 by sign-extending, sum adjacent pairs */
-        __m256i p0_lo = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(p0));
-        __m256i p0_hi = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(p0, 1));
-        /* Sum pairs: use madd with ones16 to sum adjacent int16 -> int32 */
-        acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(p0_lo, ones16));
-        acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(p0_hi, ones16));
-
-        __m256i p1_lo = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(p1));
-        __m256i p1_hi = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(p1, 1));
-        acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(p1_lo, ones16));
-        acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(p1_hi, ones16));
-
-        __m256i p2_lo = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(p2));
-        __m256i p2_hi = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(p2, 1));
-        acc2 = _mm256_add_epi32(acc2, _mm256_madd_epi16(p2_lo, ones16));
-        acc2 = _mm256_add_epi32(acc2, _mm256_madd_epi16(p2_hi, ones16));
-
-        __m256i p3_lo = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(p3));
-        __m256i p3_hi = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(p3, 1));
-        acc3 = _mm256_add_epi32(acc3, _mm256_madd_epi16(p3_lo, ones16));
-        acc3 = _mm256_add_epi32(acc3, _mm256_madd_epi16(p3_hi, ones16));
+        /* int16 pairs -> int32 with madd(sum, ones16) */
+        acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(sum0, ones16));
+        acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(sum1, ones16));
+        acc2 = _mm256_add_epi32(acc2, _mm256_madd_epi16(sum2, ones16));
+        acc3 = _mm256_add_epi32(acc3, _mm256_madd_epi16(sum3, ones16));
     }
 
     int32_t s0 = hsum_avx2(acc0);
@@ -328,10 +302,10 @@ static inline void matmul_4neurons(const int8_t *input_q, const uint8_t *packed_
         s3 += x * (int32_t)((int8_t)((b >> 6) & 3) - 1);
     }
 
-    out4[0] = to_bf16((float)s0 * dequant_scale);
-    out4[1] = to_bf16((float)s1 * dequant_scale);
-    out4[2] = to_bf16((float)s2 * dequant_scale);
-    out4[3] = to_bf16((float)s3 * dequant_scale);
+    out4[0] = (float)s0 * dequant_scale;
+    out4[1] = (float)s1 * dequant_scale;
+    out4[2] = (float)s2 * dequant_scale;
+    out4[3] = (float)s3 * dequant_scale;
 }
 
 #else
