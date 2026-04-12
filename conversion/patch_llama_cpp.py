@@ -64,15 +64,6 @@ def main():
         "    struct ggml_tensor * ffn_down_rms_norm = nullptr;",
         "layer struct rms_norm fields")
 
-    patch(h,
-        "    struct ggml_tensor * output          = nullptr;\n"
-        "    struct ggml_tensor * output_b        = nullptr;",
-
-        "    struct ggml_tensor * output          = nullptr;\n"
-        "    struct ggml_tensor * output_b        = nullptr;\n"
-        "    struct ggml_tensor * output_rms_norm = nullptr;",
-        "output_rms_norm field")
-
     # ── PATCH 2: llama-model.cpp — tensor loading ──
     patch(m,
         '                        layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd,   n_ff}, 0);\n'
@@ -94,17 +85,6 @@ def main():
         '                } break;\n'
         '            case LLM_ARCH_QWEN3MOE:',
         "layer rms_norm loading")
-
-    patch(m,
-        '                    cls_out = create_tensor(tn(LLM_TENSOR_CLS_OUT, "weight"), {n_embd, hparams.n_cls_out}, TENSOR_NOT_REQUIRED);\n'
-        '\n'
-        '                    for (int i = 0; i < n_layer; ++i) {',
-
-        '                    cls_out = create_tensor(tn(LLM_TENSOR_CLS_OUT, "weight"), {n_embd, hparams.n_cls_out}, TENSOR_NOT_REQUIRED);\n'
-        '                    output_rms_norm = create_tensor(tn(LLM_TENSOR_OUTPUT, "rms_norm.weight"), {n_embd}, TENSOR_NOT_REQUIRED);\n'
-        '\n'
-        '                    for (int i = 0; i < n_layer; ++i) {',
-        "output_rms_norm loading")
 
     # ── PATCH 3: qwen3.cpp — forward pass ──
     patch(q,
@@ -171,18 +151,6 @@ def main():
         "                NULL,\n"
         "                LLM_FFN_SILU, LLM_FFN_PAR, il);",
         "FFN gate/up rms_norm")
-
-    patch(q,
-        "    // lm_head\n"
-        "    cur = build_lora_mm(model.output, cur);",
-
-        "    // lm_head\n"
-        "    if (model.output_rms_norm) {\n"
-        "        cur = build_norm(cur, model.output_rms_norm, NULL, LLM_NORM_RMS, -1);\n"
-        "        cb(cur, \"output_rms_norm\", -1);\n"
-        "    }\n"
-        "    cur = build_lora_mm(model.output, cur);",
-        "lm_head rms_norm")
 
     print("\nDone! Rebuild with:")
     print(f"  cd {llama} && cmake --build build --target llama-cli llama-quantize -j$(nproc)")

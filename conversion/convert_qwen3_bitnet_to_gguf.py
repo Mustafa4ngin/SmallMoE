@@ -66,7 +66,7 @@ GLOBAL_MAP = {
     "model.embed_tokens.weight": "token_embd.weight",
     "model.norm.weight": "output_norm.weight",
     "lm_head.weight": "output.weight",
-    "lm_head.rms_norm.weight": "output.rms_norm.weight",
+    "lm_head.rms_norm.weight": None,  # skip — llama.cpp doesn't support global rms_norm
 }
 
 LAYER_MAP = {
