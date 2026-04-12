@@ -1,0 +1,204 @@
+/*
+ * bench.c -- GwenBitNet benchmark: speed + resource usage
+ *
+ * Build: make bench
+ * Run:   ./bench --model PATH --tokenizer PATH [--tokens N] [--threads N]
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <sys/resource.h>
+#include "src/model.h"
+#include "src/kv_cache.h"
+#include "src/tokenizer.h"
+#include "src/ops.h"
+
+#ifndef NUM_THREADS
+#define NUM_THREADS 4
+#endif
+
+int main(int argc, char **argv) {
+    const char *model_path = NULL;
+    const char *tokenizer_path = NULL;
+    int num_tokens = 50;
+    int num_threads = NUM_THREADS;
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--model") == 0 && i+1 < argc) model_path = argv[++i];
+        else if (strcmp(argv[i], "--tokenizer") == 0 && i+1 < argc) tokenizer_path = argv[++i];
+        else if (strcmp(argv[i], "--tokens") == 0 && i+1 < argc) num_tokens = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--threads") == 0 && i+1 < argc) num_threads = atoi(argv[++i]);
+    }
+    if (!model_path || !tokenizer_path) {
+        fprintf(stderr, "Usage: %s --model PATH --tokenizer PATH [--tokens N] [--threads N]\n", argv[0]);
+        return 1;
+    }
+
+    printf("========================================\n");
+    printf("  GwenBitNet Benchmark\n");
+    printf("========================================\n\n");
+
+    /* CPU info */
+    printf("[CPU]\n");
+    FILE *fp = fopen("/proc/cpuinfo", "r");
+    if (fp) {
+        char line[256];
+        while (fgets(line, sizeof(line), fp)) {
+            if (strncmp(line, "model name", 10) == 0) {
+                char *p = strchr(line, ':');
+                if (p) printf("  Model:   %s", p + 2);
+                break;
+            }
+        }
+        fclose(fp);
+    }
+    fp = fopen("/proc/cpuinfo", "r");
+    if (fp) {
+        int cores = 0;
+        char line[256];
+        while (fgets(line, sizeof(line), fp)) {
+            if (strncmp(line, "processor", 9) == 0) cores++;
+        }
+        fclose(fp);
+        printf("  Cores:    %d\n", cores);
+    }
+    printf("  Threads:  %d (used)\n", num_threads);
+    /* Check SIMD */
+    #if defined(__AVX2__)
+    printf("  SIMD:     AVX2 (256-bit)\n");
+    #elif defined(__SSE2__)
+    printf("  SIMD:     SSE2 (128-bit)\n");
+    #else
+    printf("  SIMD:     None (scalar)\n");
+    #endif
+
+    /* Memory info */
+    printf("\n[Memory]\n");
+    fp = fopen("/proc/meminfo", "r");
+    if (fp) {
+        char line[256];
+        while (fgets(line, sizeof(line), fp)) {
+            if (strncmp(line, "MemTotal:", 9) == 0 || strncmp(line, "MemAvailable:", 13) == 0) {
+                printf("  %s", line);
+            }
+        }
+        fclose(fp);
+    }
+
+    /* Load tokenizer */
+    printf("\n[Loading]\n");
+    struct timespec t0, t1;
+
+    Tokenizer tok;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    tokenizer_load(&tok, tokenizer_path);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double tok_time = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
+    printf("  Tokenizer: %.2fs (vocab=%d, merges=%d)\n", tok_time, tok.vocab_size, tok.num_merges);
+
+    /* Load model */
+    Config cfg;
+    config_default(&cfg);
+    ops_thread_pool_init(num_threads);
+
+    Model model;
+    model_init(&model, &cfg);
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    model_load(&model, model_path);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double model_time = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
+    printf("  Model:     %.2fs (%d layers, %d hidden, %d vocab)\n",
+           model_time, cfg.num_layers, cfg.hidden_size, cfg.vocab_size);
+
+    /* Model size */
+    printf("\n[Model Size]\n");
+    long model_file_size = 0;
+    fp = fopen(model_path, "rb");
+    if (fp) { fseek(fp, 0, SEEK_END); model_file_size = ftell(fp); fclose(fp); }
+    printf("  Weight file:  %.1f MB\n", model_file_size / 1e6);
+    printf("  Parameters:   ~8B (ternary 1.58-bit)\n");
+    printf("  Effective:    %.1f MB (packed ternary)\n", model_file_size / 1e6);
+
+    /* KV cache */
+    KVCache cache;
+    kv_cache_init(&cache, cfg.num_layers, 2048, cfg.num_key_value_heads, cfg.head_dim);
+    size_t kv_mem = kv_cache_mem_size(cfg.num_layers, 2048, cfg.num_key_value_heads, cfg.head_dim);
+    printf("  KV cache:     %zu MB (2048 context)\n", kv_mem / (1024*1024));
+
+    /* RSS before generation */
+    struct rusage ru_before;
+    getrusage(RUSAGE_SELF, &ru_before);
+
+    /* Benchmark: prefill */
+    printf("\n[Benchmark: Prefill]\n");
+    int prompt[] = {151644, 872, 198, 3838, 374, 279, 6722, 315, 17009, 30,
+                    151645, 198, 151644, 77091, 198};
+    int prompt_len = 15;
+    float *logits = (float *)malloc(cfg.vocab_size * sizeof(float));
+
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    model_forward(&model, prompt, prompt_len, logits, &cache);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double prefill_time = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
+    printf("  Prompt:       %d tokens\n", prompt_len);
+    printf("  Prefill time: %.3fs (%.1f tok/s)\n", prefill_time, prompt_len / prefill_time);
+
+    /* Benchmark: decode */
+    printf("\n[Benchmark: Decode]\n");
+    kv_cache_reset(&cache);
+
+    int *output = (int *)malloc(num_tokens * sizeof(int));
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    int gen_len = model_generate(&model, prompt, prompt_len, output, num_tokens, &cache);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double total_time = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
+    double decode_time = total_time - prefill_time;
+    double decode_tps = gen_len > 1 ? (gen_len - 1) / decode_time : 0;
+
+    printf("  Generated:    %d tokens\n", gen_len);
+    printf("  Total time:   %.2fs\n", total_time);
+    printf("  Prefill:      %.3fs\n", prefill_time);
+    printf("  Decode:       %.2fs\n", decode_time);
+    printf("  Decode speed: %.2f tok/s\n", decode_tps);
+    printf("  Overall:      %.2f tok/s\n", gen_len / total_time);
+
+    /* Decode output */
+    char decoded[4096];
+    tokenizer_decode(&tok, output, gen_len, decoded, sizeof(decoded));
+    printf("  Output:       \"%s\"\n", decoded);
+
+    /* RSS after */
+    struct rusage ru_after;
+    getrusage(RUSAGE_SELF, &ru_after);
+    printf("\n[Memory Usage]\n");
+    printf("  Peak RSS:     %ld MB\n", ru_after.ru_maxrss / 1024);
+
+    /* Summary */
+    printf("\n========================================\n");
+    printf("  SUMMARY\n");
+    printf("========================================\n");
+    printf("  Model:        Qwen3-8B-BitNet (ternary)\n");
+    printf("  Size:         %.1f MB\n", model_file_size / 1e6);
+    printf("  Peak RAM:     %ld MB\n", ru_after.ru_maxrss / 1024);
+    printf("  Threads:      %d\n", num_threads);
+    #if defined(__AVX2__)
+    printf("  SIMD:         AVX2\n");
+    #elif defined(__SSE2__)
+    printf("  SIMD:         SSE2\n");
+    #else
+    printf("  SIMD:         Scalar\n");
+    #endif
+    printf("  Decode speed: %.2f tok/s\n", decode_tps);
+    printf("  Prefill:      %.3fs (%d tokens)\n", prefill_time, prompt_len);
+    printf("========================================\n");
+
+    free(logits);
+    free(output);
+    kv_cache_free(&cache);
+    model_free(&model);
+    tokenizer_free(&tok);
+    ops_thread_pool_shutdown();
+    return 0;
+}

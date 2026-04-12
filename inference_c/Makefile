@@ -30,6 +30,9 @@ clean:
 test_tok: test_tokenizer.c src/tokenizer.o
 	$(CC) $(CFLAGS) -o $@ test_tokenizer.c src/tokenizer.o $(LDFLAGS)
 
+bench: bench.c $(OBJ)
+	$(CC) $(CFLAGS) -o $@ bench.c $(OBJ) $(LDFLAGS)
+
 run: $(TARGET)
 	./$(TARGET) --help
 
