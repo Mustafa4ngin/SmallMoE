@@ -147,19 +147,21 @@ static void layer_forward(Layer *layer, const Config *cfg,
     ternary_matmul(proj_in, layer->ffn.gate_proj.weight, layer->ffn.gate_proj.scale,
                    ffn_buf, seq_len, h, i);
 
-    /* Up projection: ffn_input → up_proj_norm → ternary_matmul → tmp */
+    /* Up projection: ffn_input → up_proj_norm → ternary_matmul → up_buf */
+    float *up_buf = (float *)malloc((size_t)seq_len * i * sizeof(float));
     for (int s = 0; s < seq_len; s++) {
         rms_norm(ffn_input + s * h, layer->ffn.up_proj_norm.weight,
                  proj_in + s * h, h, cfg->rms_norm_eps);
     }
     ternary_matmul(proj_in, layer->ffn.up_proj.weight, layer->ffn.up_proj.scale,
-                   proj_in, seq_len, h, i);  /* reuse proj_in for up */
+                   up_buf, seq_len, h, i);
 
     /* SiLU(gate) * up */
     for (int s = 0; s < seq_len; s++) {
         silu(ffn_buf + s * i, ffn_buf + s * i, i);
-        elemwise_mul(ffn_buf + s * i, proj_in + s * i, ffn_buf + s * i, i);
+        elemwise_mul(ffn_buf + s * i, up_buf + s * i, ffn_buf + s * i, i);
     }
+    free(up_buf);
 
     /* Down projection: ffn_buf → down_proj_norm → ternary_matmul → proj_in */
     for (int s = 0; s < seq_len; s++) {
