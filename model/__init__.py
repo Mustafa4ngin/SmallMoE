@@ -9,6 +9,13 @@ from .turboquant import (
     TurboQuantProd,
     TurboQuantKVCache,
 )
+from .lora import (
+    LoRABitLinear,
+    apply_lora,
+    merge_lora,
+    save_lora_only,
+    load_lora_only,
+)
 
 __all__ = [
     "GwenBitNetConfig",
@@ -18,4 +25,9 @@ __all__ = [
     "TurboQuantMSE",
     "TurboQuantProd",
     "TurboQuantKVCache",
+    "LoRABitLinear",
+    "apply_lora",
+    "merge_lora",
+    "save_lora_only",
+    "load_lora_only",
 ]

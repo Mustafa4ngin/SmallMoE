@@ -1,0 +1,147 @@
+"""Re-quantize GwenBitNet merged weights to packed ternary safetensors.
+
+After LoRA training + merge, weights are float32. This script:
+1. Loads the merged model.pt
+2. Quantizes linear weights to ternary {-1, 0, +1}
+3. Packs 4 ternary values per uint8 byte
+4. Saves as safetensors (compatible with C inference engine)
+
+Usage:
+    python conversion/requantize_to_safetensors.py \
+        --input checkpoints/8b_lora/final/model.pt \
+        --config configs/gwen_bitnet_8b_config.json \
+        --output checkpoints/8b_lora/final/model.safetensors
+"""
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+import torch
+from safetensors.torch import save_file
+
+
+# Weight names that should be packed as ternary
+TERNARY_SUFFIXES = (
+    "q_proj.weight", "k_proj.weight", "v_proj.weight", "o_proj.weight",
+    "gate_proj.weight", "up_proj.weight", "down_proj.weight",
+    "lm_head.weight",
+)
+
+# Weight names that are per-linear RMSNorm (keep as bf16)
+NORM_KEYWORDS = ("norm", "layernorm")
+
+
+def quantize_ternary(weight: torch.Tensor) -> tuple[torch.Tensor, float]:
+    """Quantize float weight to ternary {-1, 0, +1} and compute scale.
+
+    Returns:
+        ternary: int8 tensor with values in {-1, 0, +1}
+        scale: float, mean(|W|)
+    """
+    scale = weight.abs().mean().item()
+    if scale < 1e-8:
+        scale = 1e-8
+    ternary = (weight / scale).round().clamp(-1, 1).to(torch.int8)
+    return ternary, scale
+
+
+def pack_ternary(ternary: torch.Tensor) -> torch.Tensor:
+    """Pack ternary int8 (out_features, in_features) to uint8 (out_features/4, in_features).
+
+    Matches codys12 format: output rows are split into 4 equal chunks,
+    each chunk stored at a different 2-bit shift within the packed byte.
+
+    shift 0 (bits 0-1): rows [0, N/4)
+    shift 1 (bits 2-3): rows [N/4, N/2)
+    shift 2 (bits 4-5): rows [N/2, 3N/4)
+    shift 3 (bits 6-7): rows [3N/4, N)
+
+    Unpack: for shift in range(4): vals.append(((packed >> 2*shift) & 3) - 1)
+            result = torch.cat(vals, dim=0)  # (N, K)
+    """
+    out_f, in_f = ternary.shape
+    assert out_f % 4 == 0, f"out_features must be divisible by 4, got {out_f}"
+
+    quarter = out_f // 4
+    # Map {-1, 0, +1} -> {0, 1, 2}
+    mapped = (ternary + 1).to(torch.uint8)
+
+    # Split into 4 chunks of (N/4, K) and pack into shifts
+    packed = (mapped[0*quarter:1*quarter, :] |
+              (mapped[1*quarter:2*quarter, :] << 2) |
+              (mapped[2*quarter:3*quarter, :] << 4) |
+              (mapped[3*quarter:4*quarter, :] << 6))
+
+    return packed
+
+
+def convert(args):
+    print(f"Loading {args.input}...")
+    state_dict = torch.load(args.input, map_location="cpu", weights_only=True)
+    print(f"  {len(state_dict)} tensors")
+
+    output_tensors = {}
+    stats = {"packed": 0, "norm": 0, "other": 0}
+
+    for name, tensor in state_dict.items():
+        # Skip LoRA artifacts if any remain
+        if "lora_A" in name or "lora_B" in name or "lora_dropout" in name:
+            continue
+
+        # Determine if this is a ternary weight
+        is_ternary = name.endswith(TERNARY_SUFFIXES)
+        is_norm = any(kw in name for kw in NORM_KEYWORDS)
+
+        if is_ternary:
+            # Quantize + pack
+            ternary, scale = quantize_ternary(tensor.float())
+            packed = pack_ternary(ternary)
+            output_tensors[name] = packed
+            output_tensors[name.replace(".weight", ".weight_scale")] = torch.tensor([scale], dtype=torch.float32)
+            stats["packed"] += 1
+            print(f"  PACK {name}: {tensor.shape} -> {packed.shape}, scale={scale:.4f}")
+        elif is_norm or tensor.dim() == 1:
+            # Keep norms as bf16
+            output_tensors[name] = tensor.to(torch.bfloat16)
+            stats["norm"] += 1
+        else:
+            # Embeddings etc. — keep as bf16
+            output_tensors[name] = tensor.to(torch.bfloat16)
+            stats["other"] += 1
+
+    print(f"\nPacked: {stats['packed']}, Norms: {stats['norm']}, Other: {stats['other']}")
+
+    # Save
+    output_path = Path(args.output)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    print(f"Saving to {output_path}...")
+    save_file(output_tensors, str(output_path))
+
+    size_mb = output_path.stat().st_size / 1e6
+    print(f"Done! {output_path} ({size_mb:.1f} MB)")
+
+    # Copy config
+    if args.config:
+        import shutil
+        config_dest = output_path.parent / "config.json"
+        if not config_dest.exists():
+            shutil.copy(args.config, config_dest)
+            print(f"Config copied to {config_dest}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Re-quantize merged weights to packed ternary safetensors")
+    parser.add_argument("--input", type=str, required=True,
+                        help="Path to merged model.pt (float32)")
+    parser.add_argument("--config", type=str, default="configs/gwen_bitnet_8b_config.json",
+                        help="Model config JSON")
+    parser.add_argument("--output", type=str, required=True,
+                        help="Output safetensors path")
+    args = parser.parse_args()
+    convert(args)
+
+
+if __name__ == "__main__":
+    main()

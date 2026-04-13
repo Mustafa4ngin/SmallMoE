@@ -73,7 +73,7 @@ def train(args):
     run_name = train_cfg.get("run_name", f"gwenbitnet-{stage}")
     resume_from = train_cfg.get("resume_from", None)
 
-    tokenizer_name = train_cfg.get("tokenizer_name", "Qwen/Qwen3-4B")
+    tokenizer_name = train_cfg.get("tokenizer_name", "Qwen/Qwen3-8B")
 
     print(f"\n{'='*60}")
     print(f"GwenBitNet Training — Stage: {stage.upper()}")
@@ -404,7 +404,7 @@ def train(args):
 def main():
     parser = argparse.ArgumentParser(description="Train GwenBitNet")
     parser.add_argument("--training-config", type=str, default=None)
-    parser.add_argument("--config", type=str, default="configs/gwen_bitnet_4b_config.json")
+    parser.add_argument("--config", type=str, default="configs/gwen_bitnet_8b_config.json")
     parser.add_argument("--resume-checkpoint", type=str, default=None)
     parser.add_argument("--wandb", action="store_true", default=False)
 
@@ -422,7 +422,7 @@ def _create_legacy_config(model_config: str) -> str:
 
     legacy_cfg = {
         "model_config": model_config,
-        "tokenizer_name": "Qwen/Qwen3-4B",
+        "tokenizer_name": "Qwen/Qwen3-8B",
         "stage": "pretrain",
         "seq_len": 2048,
         "batch_size": 4,

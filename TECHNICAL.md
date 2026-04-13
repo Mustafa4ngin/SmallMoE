@@ -4,20 +4,22 @@
 
 Qwen3-8B, Alibaba'nin gelistirdigi 8.2 milyar parametreli bir dil modelidir.
 
-| Ozellik | Deger |
-|---------|-------|
-| Parametre | 8.2B (6.95B non-embedding) |
-| Katman | 36 |
-| Hidden size | 4096 |
+
+| Ozellik         | Deger                                     |
+| --------------- | ----------------------------------------- |
+| Parametre       | 8.2B (6.95B non-embedding)                |
+| Katman          | 36                                        |
+| Hidden size     | 4096                                      |
 | Attention heads | 32 (Q) / 8 (KV) - Grouped Query Attention |
-| Head dim | 128 |
-| FFN size | 12288 (SwiGLU) |
-| Vocab | 151,936 (BPE) |
-| Context | 32K (YaRN ile 131K) |
-| Egitim verisi | ~4 Trilyon token |
-| Agirlik formati | BFloat16 (16-bit) |
-| Model boyutu | ~16.4 GB |
-| RAM gereksinimi | ~20 GB |
+| Head dim        | 128                                       |
+| FFN size        | 12288 (SwiGLU)                            |
+| Vocab           | 151,936 (BPE)                             |
+| Context         | 32K (YaRN ile 131K)                       |
+| Egitim verisi   | ~4 Trilyon token                          |
+| Agirlik formati | BFloat16 (16-bit)                         |
+| Model boyutu    | ~16.4 GB                                  |
+| RAM gereksinimi | ~20 GB                                    |
+
 
 Her parametre 16 bit (bfloat16) ile saklanir. Bu, modelin calistirilmasi icin en az 16 GB GPU bellek gerektirir. Telefonda veya GPU'suz bilgisayarda calistirmak pratik olarak mumkun degildir.
 
@@ -95,13 +97,15 @@ Packed shape: `(out_features / 4, in_features)` uint8.
 
 ### Sonuc: Boyut Karsilastirmasi
 
-| Metrik | Qwen3-8B (orijinal) | Qwen3-8B-BitNet |
-|--------|--------------------:|----------------:|
-| Agirlik formati | BFloat16 (16-bit) | Ternary (1.58-bit) |
-| Model boyutu | ~16.4 GB | **~1.6 GB** |
-| RAM gereksinimi | ~20 GB | **~2.4 GB** |
-| GPU gerekli mi? | Evet | **Hayir** |
-| Telefonda calisir mi? | Hayir | **Evet** |
+
+| Metrik                | Qwen3-8B (orijinal) | Qwen3-8B-BitNet    |
+| --------------------- | ------------------- | ------------------ |
+| Agirlik formati       | BFloat16 (16-bit)   | Ternary (1.58-bit) |
+| Model boyutu          | ~16.4 GB            | **~1.6 GB**        |
+| RAM gereksinimi       | ~20 GB              | **~2.4 GB**        |
+| GPU gerekli mi?       | Evet                | **Hayir**          |
+| Telefonda calisir mi? | Hayir               | **Evet**           |
+
 
 ---
 
@@ -272,10 +276,12 @@ C implementasyonu hazir (`kv_cache.c`), forward.c'ye henuz entegre edilmedi.
 ## Egitim Plani
 
 ### Mevcut Durum
+
 - codys12 modeli: ~1B token ile fine-tune, kalite dusuk
 - Hedef: 75-100B token ile LoRA fine-tune, kaliteyi onemli olcude artirmak
 
 ### Yaklasim: LoRA + Re-quantize
+
 1. codys12 weight'lerini float32'ye unpack et
 2. LoRA adapter ekle (trainable params ~%1-2)
 3. PRETRAIN_SOURCES ile fine-tune (FineWeb-Edu + Turkce + multilingual + kod)
@@ -284,6 +290,7 @@ C implementasyonu hazir (`kv_cache.c`), forward.c'ye henuz entegre edilmedi.
 6. Pack: uint8 packed format -> C engine ile calisir
 
 ### TPU Config
+
 - v4-32 (32 chip, 1 TB HBM)
 - batch_size=4, grad_accum=2
 - ~75-100B token, ~25 gun
@@ -304,7 +311,7 @@ C implementasyonu hazir (`kv_cache.c`), forward.c'ye henuz entegre edilmedi.
   Peak RAM:     5413 MB
   Threads:      8
   SIMD:         AVX2
-  Decode speed: 10.63 tok/s
+  Decode speed: 10-12 tok/s
   Prefill:      1.052s (15 tokens)
 ========================================
 ```
@@ -318,9 +325,12 @@ C implementasyonu hazir (`kv_cache.c`), forward.c'ye henuz entegre edilmedi.
 
 ### Karsilastirma
 
-| Platform | Decode Hizi | Not |
-|----------|------------|-----|
-| i9-13900H (8 thread) | 10.7 tok/s | Lokal PC |
-| Xeon 2.2GHz (2 thread) | 1.1 tok/s | Colab ucretsiz |
-| Telefon flagship (tahmini) | 5-8 tok/s | ARM NEON ile |
-| Telefon orta (tahmini) | 2-4 tok/s | ARM NEON ile |
+
+| Platform                   | Decode Hizi | Not            |
+| -------------------------- | ----------- | -------------- |
+| i9-13900H (8 thread)       | 10.7 tok/s  | Lokal PC       |
+| Xeon 2.2GHz (2 thread)     | 1.1 tok/s   | Colab ucretsiz |
+| Telefon flagship (tahmini) | 5-8 tok/s   | ARM NEON ile   |
+| Telefon orta (tahmini)     | 2-4 tok/s   | ARM NEON ile   |
+
+

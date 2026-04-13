@@ -1,0 +1,48 @@
+{
+    "_stage": "lora",
+    "_description": "LoRA fine-tuning of codys12/Qwen3-8B-BitNet with 75-100B tokens",
+
+    "model_config": "configs/gwen_bitnet_8b_config.json",
+    "tokenizer_name": "Qwen/Qwen3-8B",
+    "tokenizer_path": "/home/m_engin2172/tokenizer_local",
+    "resume_from": "checkpoints/8b_init",
+
+    "stage": "lora",
+    "use_lora": true,
+    "lora_rank": 64,
+    "lora_alpha": 128,
+    "lora_dropout": 0.0,
+    "lora_train_norms": true,
+    "lora_train_embed": false,
+    "lora_train_lm_head": false,
+
+    "seq_len": 2048,
+
+    "batch_size": 4,
+    "gradient_accumulation_steps": 2,
+    "max_steps": 500000,
+
+    "_batch_note": "v4-32: global_batch = 4 * 16 = 64. effective = 64 * 2 = 128. tokens/step = 128 * 2048 = 262144. 500K steps = ~131B tokens.",
+
+    "learning_rate": 5e-4,
+    "min_lr_ratio": 0.01,
+    "beta1": 0.9,
+    "beta2": 0.95,
+    "weight_decay": 0.01,
+    "max_grad_norm": 1.0,
+    "warmup_steps": 2000,
+
+    "bf16": true,
+    "gradient_checkpointing": true,
+
+    "output_dir": "checkpoints/8b_lora",
+    "log_interval": 10,
+    "save_interval": 5000,
+    "max_checkpoints": 3,
+    "num_workers": 0,
+
+    "wandb_project": "gwen-bitnet",
+    "run_name": "8B-lora-r64-pretrain",
+
+    "_dataset_note": "FineWeb-Edu + DCLM + Lumees TR 100B + Cosmos TR + CulturaX + FineWeb-2 + code. See training/data.py PRETRAIN_SOURCES."
+}

@@ -203,6 +203,16 @@ def train(args):
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
+    # ---- LoRA config --------------------------------------------------------
+    use_lora = stage == "lora" or train_cfg.get("use_lora", False)
+    lora_rank = train_cfg.get("lora_rank", 64)
+    lora_alpha = train_cfg.get("lora_alpha", 128.0)
+    lora_dropout = train_cfg.get("lora_dropout", 0.0)
+    lora_train_norms = train_cfg.get("lora_train_norms", True)
+    lora_train_embed = train_cfg.get("lora_train_embed", False)
+    lora_train_lm_head = train_cfg.get("lora_train_lm_head", False)
+    max_checkpoints = train_cfg.get("max_checkpoints", 3)
+
     # ---- Create model on CPU in bfloat16 ----------------------------------
     log("Creating model on CPU (bfloat16)...")
     from model.modeling_gwen_bitnet import GwenBitNetForCausalLM, GwenBitNetDecoderLayer
@@ -232,6 +242,27 @@ def train(args):
             model.load_state_dict(ckpt["model_state_dict"], strict=False)
             del ckpt
             log("Checkpoint loaded")
+
+    # ---- Apply LoRA (on CPU, before FSDP) ---------------------------------
+    lora_trainable = None
+    if use_lora:
+        from model.lora import apply_lora
+        lora_trainable = apply_lora(
+            model, rank=lora_rank, alpha=lora_alpha, dropout=lora_dropout,
+            train_norms=lora_train_norms, train_embed=lora_train_embed,
+            train_lm_head=lora_train_lm_head,
+        )
+        trainable_count = sum(p.numel() for p in lora_trainable)
+        log(f"[LoRA] Trainable params: {trainable_count:,}")
+
+        # Load LoRA checkpoint if it exists
+        lora_ckpt = train_cfg.get("lora_resume_from", None)
+        if lora_ckpt:
+            lora_path = Path(lora_ckpt)
+            if (lora_path / "lora_adapter.pt").exists():
+                from model.lora import load_lora_only
+                load_lora_only(model, str(lora_path / "lora_adapter.pt"))
+                log(f"[LoRA] Resumed adapter from {lora_path}")
 
     # ---- Gradient checkpointing -------------------------------------------
     if use_grad_ckpt:
@@ -314,8 +345,15 @@ def train(args):
     )
 
     # ---- Optimizer & scheduler ---------------------------------------------
+    if use_lora:
+        # Only optimize trainable (LoRA + unfrozen) parameters
+        opt_params = [p for p in model.parameters() if p.requires_grad]
+        log(f"[LoRA] Optimizer: {len(opt_params)} parameter groups")
+    else:
+        opt_params = model.parameters()
+
     optimizer = torch.optim.AdamW(
-        model.parameters(),
+        opt_params,
         lr=lr,
         betas=(beta1, beta2),
         weight_decay=weight_decay,
@@ -479,10 +517,17 @@ def train(args):
                     tokens_processed=tokens_processed,
                     output_dir=output_dir,
                     is_main=is_main,
+                    max_checkpoints=max_checkpoints,
                 )
 
             if global_step >= max_steps:
                 break
+
+    # ---- LoRA merge (before final save) -------------------------------------
+    if use_lora:
+        log("[LoRA] Merging adapters into base weights for final save...")
+        from model.lora import merge_lora
+        merge_lora(model)
 
     # ---- Final save --------------------------------------------------------
     _save_checkpoint(
@@ -498,6 +543,7 @@ def train(args):
         output_dir=output_dir,
         is_main=is_main,
         is_final=True,
+        max_checkpoints=max_checkpoints,
     )
 
     total_time = time.time() - start_time
@@ -520,8 +566,13 @@ def _save_checkpoint(
     config_dict, train_cfg, stage,
     global_step, tokens_processed,
     output_dir, is_main, is_final=False,
+    max_checkpoints=3,
 ):
-    """Save checkpoint via xm.save (handles SPMD consolidation)."""
+    """Save checkpoint via xm.save (handles SPMD consolidation).
+
+    In LoRA mode, saves only the adapter weights (small file).
+    Automatically cleans up old checkpoints to prevent disk overflow.
+    """
     import torch_xla.core.xla_model as xm
 
     tag = "final" if is_final else f"checkpoint-{global_step}"
@@ -530,12 +581,19 @@ def _save_checkpoint(
     if is_main:
         save_dir.mkdir(parents=True, exist_ok=True)
 
-    # xm.save handles SPMD consolidation — only writes on ordinal 0
-    try:
-        model_state = model.state_dict()
-        xm.save(model_state, str(save_dir / "model.pt"))
+    use_lora = stage == "lora" or train_cfg.get("use_lora", False)
 
-        # Save training metadata as simple JSON (no xm.save — avoids multi-host sync)
+    try:
+        if use_lora and not is_final:
+            # LoRA mode: save only trainable parameters (small)
+            if is_main:
+                from model.lora import save_lora_only
+                save_lora_only(model, str(save_dir / "lora_adapter.pt"))
+        else:
+            # Full save (final checkpoint or non-LoRA mode)
+            model_state = model.state_dict()
+            xm.save(model_state, str(save_dir / "model.pt"))
+
         if is_main:
             meta = {
                 "global_step": global_step,
@@ -543,23 +601,54 @@ def _save_checkpoint(
                 "config": config_dict,
                 "train_config": train_cfg,
                 "stage": stage,
+                "lora": use_lora,
             }
             with open(save_dir / "training_meta.json", "w") as f:
                 json.dump(meta, f, indent=2)
             with open(save_dir / "config.json", "w") as f:
                 json.dump(config_dict, f, indent=2)
             tokenizer.save_pretrained(save_dir)
-            print(f"  ✓ Checkpoint saved: {save_dir}", flush=True)
+            print(f"  Checkpoint saved: {save_dir}", flush=True)
+
+            # Clean up old checkpoints (keep only max_checkpoints + final)
+            if not is_final and max_checkpoints > 0:
+                _cleanup_old_checkpoints(output_dir, max_checkpoints)
+
     except Exception as e:
         if is_main:
-            print(f"  ⚠ Checkpoint save error: {e}", flush=True)
+            print(f"  Checkpoint save error: {e}", flush=True)
+
+
+def _cleanup_old_checkpoints(output_dir: str, max_keep: int):
+    """Remove old checkpoint directories, keeping only the most recent ones."""
+    import shutil
+
+    ckpt_dirs = []
+    base = Path(output_dir)
+    for d in base.iterdir():
+        if d.is_dir() and d.name.startswith("checkpoint-"):
+            try:
+                step = int(d.name.split("-")[1])
+                ckpt_dirs.append((step, d))
+            except (ValueError, IndexError):
+                pass
+
+    ckpt_dirs.sort(key=lambda x: x[0])
+
+    while len(ckpt_dirs) > max_keep:
+        step, old_dir = ckpt_dirs.pop(0)
+        try:
+            shutil.rmtree(old_dir)
+            print(f"  Cleaned up old checkpoint: {old_dir}", flush=True)
+        except Exception as e:
+            print(f"  Warning: Could not remove {old_dir}: {e}", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description="Train GwenBitNet on TPU (SPMD + FSDPv2)")
     parser.add_argument("--training-config", type=str, required=True,
                         help="Path to training config JSON")
-    parser.add_argument("--config", type=str, default="configs/gwen_bitnet_4b_config.json",
+    parser.add_argument("--config", type=str, default="configs/gwen_bitnet_8b_config.json",
                         help="Path to model config JSON (fallback)")
     parser.add_argument("--resume-checkpoint", type=str, default=None,
                         help="Path to checkpoint directory to resume from")
