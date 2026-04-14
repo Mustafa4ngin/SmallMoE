@@ -28,8 +28,10 @@
     "gradient_checkpointing": true,
 
     "output_dir": "checkpoints/8b_pretrain",
+    "checkpoint_gcs": "gs://gwenbitnet-ckpt/8b_pretrain",
     "log_interval": 10,
     "save_interval": 5000,
+    "max_checkpoints": 2,
     "num_workers": 0,
 
     "wandb_project": "gwen-bitnet",

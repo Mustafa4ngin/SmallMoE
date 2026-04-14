@@ -650,7 +650,24 @@ def _save_checkpoint(
             tokenizer.save_pretrained(save_dir)
             print(f"  Checkpoint saved: {save_dir}", flush=True)
 
-            # Clean up old checkpoints (keep only max_checkpoints + final)
+            # Upload to GCS if configured, then delete local to save disk
+            gcs_bucket = train_cfg.get("checkpoint_gcs", None)
+            if gcs_bucket:
+                import subprocess
+                gcs_dest = f"{gcs_bucket.rstrip('/')}/{tag}"
+                print(f"  Uploading to {gcs_dest}...", flush=True)
+                ret = subprocess.run(
+                    ["gsutil", "-m", "cp", "-r", str(save_dir), gcs_dest],
+                    capture_output=True, text=True,
+                )
+                if ret.returncode == 0:
+                    import shutil
+                    shutil.rmtree(save_dir)
+                    print(f"  Uploaded & cleaned local: {gcs_dest}", flush=True)
+                else:
+                    print(f"  GCS upload failed (keeping local): {ret.stderr[:200]}", flush=True)
+
+            # Clean up old local checkpoints (keep only max_checkpoints + final)
             if not is_final and max_checkpoints > 0:
                 _cleanup_old_checkpoints(output_dir, max_checkpoints)
 
