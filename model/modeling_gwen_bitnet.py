@@ -282,14 +282,11 @@ class GwenBitNetForCausalLM(nn.Module):
 
         if config.tie_word_embeddings:
             self.lm_head = None
-            self.lm_head_norm = None
         elif config.use_per_linear_rms_norm:
             self.lm_head = BitLinear(config.hidden_size, config.vocab_size, bias=False,
                                      use_rms_norm=True, rms_norm_eps=config.rms_norm_eps)
-            self.lm_head_norm = None  # RMSNorm is inside BitLinear
         else:
             self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
-            self.lm_head_norm = None
 
         self.apply(self._init_weights)
 
