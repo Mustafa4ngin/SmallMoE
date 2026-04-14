@@ -171,7 +171,7 @@ def train(args):
     wandb_project = train_cfg.get("wandb_project", "gwen-bitnet")
     run_name = train_cfg.get("run_name", f"gwenbitnet-{stage}")
     resume_from = train_cfg.get("resume_from", None)
-    tokenizer_name = train_cfg.get("tokenizer_name", "Qwen/Qwen3-4B")
+    tokenizer_name = train_cfg.get("tokenizer_name", "Qwen/Qwen3-8B")
 
     # In SPMD mode, the single process feeds ALL devices.
     # Global batch = per_device_batch * num_devices (sharded on 'fsdp' axis).
@@ -434,7 +434,8 @@ def train(args):
 
     model.train()
     global_step = start_step
-    running_loss = 0.0
+    log_loss_accum = 0.0
+    log_loss_count = 0
     start_time = time.time()
 
     optimizer.zero_grad()
@@ -475,9 +476,15 @@ def train(args):
             global_step += 1
             tokens_processed += tokens_per_step
 
+            # Accumulate loss (no .item() — stays on device, no sync)
+            log_loss_accum = log_loss_accum + raw_loss
+            log_loss_count += 1
+
             if global_step % log_interval == 0:
                 # .item() triggers XLA sync — only at log intervals
-                running_loss = raw_loss.item()
+                avg_loss = (log_loss_accum / log_loss_count).item()
+                log_loss_accum = 0.0
+                log_loss_count = 0
 
                 if is_main:
                     elapsed = time.time() - start_time
@@ -487,7 +494,7 @@ def train(args):
                     log_line = (
                         f"[{stage.upper()}] "
                         f"Step {global_step:>7d}/{max_steps} | "
-                        f"Loss: {running_loss:.4f} | "
+                        f"Loss: {avg_loss:.4f} | "
                         f"LR: {current_lr:.2e} | "
                         f"Tok/s: {tps:,.0f} | "
                         f"Tokens: {tokens_processed/1e9:.3f}B"
@@ -496,7 +503,7 @@ def train(args):
 
                     if wandb_run is not None:
                         wandb_run.log({
-                            "loss": running_loss,
+                            "loss": avg_loss,
                             "learning_rate": current_lr,
                             "tokens_per_second": tps,
                             "tokens_processed": tokens_processed,
@@ -523,28 +530,58 @@ def train(args):
             if global_step >= max_steps:
                 break
 
-    # ---- LoRA merge (before final save) -------------------------------------
+    # ---- LoRA merge (via consolidated state_dict, not in-place on sharded model)
     if use_lora:
-        log("[LoRA] Merging adapters into base weights for final save...")
-        from model.lora import merge_lora
-        merge_lora(model)
+        log("[LoRA] Extracting consolidated state_dict for merge...")
+        import torch_xla.core.xla_model as xm
+        full_state = model.state_dict()  # FSDPv2 consolidates automatically
 
-    # ---- Final save --------------------------------------------------------
-    _save_checkpoint(
-        model=model,
-        optimizer=optimizer,
-        scheduler=scheduler,
-        tokenizer=tokenizer,
-        config_dict=config_dict,
-        train_cfg=train_cfg,
-        stage=stage,
-        global_step=global_step,
-        tokens_processed=tokens_processed,
-        output_dir=output_dir,
-        is_main=is_main,
-        is_final=True,
-        max_checkpoints=max_checkpoints,
-    )
+        # Merge on CPU: reconstruct model, apply LoRA, load state, merge
+        from model.lora import apply_lora as _apply, merge_lora as _merge
+        merge_model = GwenBitNetForCausalLM(config).to(dtype=torch.bfloat16)
+        _apply(merge_model, rank=lora_rank, alpha=lora_alpha)
+        merge_model.load_state_dict(full_state, strict=False)
+        _merge(merge_model)
+
+        # Save merged model
+        tag_final = Path(output_dir) / "final"
+        if is_main:
+            tag_final.mkdir(parents=True, exist_ok=True)
+        xm.save(merge_model.state_dict(), str(tag_final / "model.pt"))
+        if is_main:
+            meta = {
+                "global_step": global_step,
+                "tokens_processed": tokens_processed,
+                "config": config_dict,
+                "train_config": train_cfg,
+                "stage": stage,
+                "lora_merged": True,
+            }
+            with open(tag_final / "training_meta.json", "w") as f:
+                json.dump(meta, f, indent=2)
+            with open(tag_final / "config.json", "w") as f:
+                json.dump(config_dict, f, indent=2)
+            tokenizer.save_pretrained(tag_final)
+            log(f"[LoRA] Merged model saved: {tag_final}")
+        del merge_model, full_state
+
+    # ---- Final save (non-LoRA only; LoRA already saved merged above) --------
+    if not use_lora:
+        _save_checkpoint(
+            model=model,
+            optimizer=optimizer,
+            scheduler=scheduler,
+            tokenizer=tokenizer,
+            config_dict=config_dict,
+            train_cfg=train_cfg,
+            stage=stage,
+            global_step=global_step,
+            tokens_processed=tokens_processed,
+            output_dir=output_dir,
+            is_main=is_main,
+            is_final=True,
+            max_checkpoints=max_checkpoints,
+        )
 
     total_time = time.time() - start_time
     log(f"\n{'='*60}")
@@ -585,10 +622,13 @@ def _save_checkpoint(
 
     try:
         if use_lora and not is_final:
-            # LoRA mode: save only trainable parameters (small)
-            if is_main:
-                from model.lora import save_lora_only
-                save_lora_only(model, str(save_dir / "lora_adapter.pt"))
+            # LoRA mode: save only trainable parameters via xm.save
+            # (model.state_dict() under FSDPv2 returns consolidated params)
+            lora_state = {
+                k: v for k, v in model.state_dict().items()
+                if "lora_A" in k or "lora_B" in k or "norm" in k
+            }
+            xm.save(lora_state, str(save_dir / "lora_adapter.pt"))
         else:
             # Full save (final checkpoint or non-LoRA mode)
             model_state = model.state_dict()

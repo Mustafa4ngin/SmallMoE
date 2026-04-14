@@ -387,9 +387,26 @@ class SFTMixer:
             raise RuntimeError("No SFT datasets could be loaded!")
         active_weights = [w / w_sum for w in active_weights]
 
+        import time as _time
+        last_reconnect = [0.0] * len(iterators)
+
         while True:
             idx = rng.choices(range(len(iterators)), weights=active_weights, k=1)[0]
             if iterators[idx] is None:
+                # Throttled reconnect — at most once per 60 seconds per source
+                now = _time.monotonic()
+                if now - last_reconnect[idx] < 60:
+                    continue
+                last_reconnect[idx] = now
+                try:
+                    kwargs = {"split": self.sources[idx].split, "streaming": True,
+                              "trust_remote_code": self.sources[idx].trust_remote_code}
+                    ds = _load_dataset_compat(self.sources[idx].name,
+                                              config=self.sources[idx].config, **kwargs)
+                    iterators[idx] = iter(ds)
+                    print(f"  [SFT Mixer] Reconnected: {self.sources[idx].name}")
+                except Exception:
+                    pass
                 continue
             try:
                 example = next(iterators[idx])
@@ -403,6 +420,10 @@ class SFTMixer:
                 if w_sum == 0:
                     break
                 active_weights = [w / w_sum for w in active_weights]
+            except Exception as e:
+                print(f"  [SFT Mixer] ERROR {self.sources[idx].name}: {e}")
+                iterators[idx] = None
+                last_reconnect[idx] = _time.monotonic()
 
 
 class PretrainDataset(IterableDataset):

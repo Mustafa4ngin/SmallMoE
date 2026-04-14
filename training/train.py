@@ -81,6 +81,7 @@ def train(args):
     resume_from = train_cfg.get("resume_from", None)
 
     tokenizer_name = train_cfg.get("tokenizer_name", "Qwen/Qwen3-8B")
+    max_checkpoints = train_cfg.get("max_checkpoints", 3)
 
     print(f"\n{'='*60}")
     print(f"GwenBitNet Training — Stage: {stage.upper()}")
@@ -98,9 +99,13 @@ def train(args):
     print(f"{'='*60}\n")
 
     from transformers import AutoTokenizer
-    tokenizer = AutoTokenizer.from_pretrained(
-        tokenizer_name, trust_remote_code=True
-    )
+    tokenizer_path = train_cfg.get("tokenizer_path", None)
+    if tokenizer_path and Path(tokenizer_path).exists():
+        print(f"Loading tokenizer from local: {tokenizer_path}")
+        tokenizer = AutoTokenizer.from_pretrained(tokenizer_path, trust_remote_code=True)
+    else:
+        print(f"Loading tokenizer from hub: {tokenizer_name}")
+        tokenizer = AutoTokenizer.from_pretrained(tokenizer_name, trust_remote_code=True)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
@@ -248,11 +253,11 @@ def train(args):
             print(f"Resumed from step {start_step}")
             model = model.to(device)
 
-    wandb = None
+    wandb_run = None
     if args.wandb:
         import wandb
 
-        wandb.init(
+        wandb_run = wandb.init(
             project=wandb_project,
             name=run_name,
             config={**config_dict, **train_cfg},
@@ -367,8 +372,8 @@ def train(args):
                     except Exception:
                         pass
 
-                if wandb is not None:
-                    wandb.log(wandb_metrics)
+                if wandb_run is not None:
+                    wandb_run.log(wandb_metrics)
 
                 log_interval_loss = 0.0
 
@@ -392,6 +397,10 @@ def train(args):
                     json.dump(config_dict, f, indent=2)
                 tokenizer.save_pretrained(save_dir)
                 print(f"  Checkpoint saved: {save_dir}")
+
+                # Clean up old checkpoints
+                if max_checkpoints > 0:
+                    _cleanup_old_checkpoints(output_dir, max_checkpoints)
 
             if global_step >= max_steps:
                 break
@@ -426,8 +435,33 @@ def train(args):
         print(f"\nNext step: Run SFT")
         print(f"  python training/train.py --training-config configs/sft_config.json")
 
-    if wandb is not None:
-        wandb.finish()
+    if wandb_run is not None:
+        wandb_run.finish()
+
+
+def _cleanup_old_checkpoints(output_dir: str, max_keep: int):
+    """Remove old checkpoint directories, keeping only the most recent ones."""
+    import shutil
+
+    ckpt_dirs = []
+    base = Path(output_dir)
+    for d in base.iterdir():
+        if d.is_dir() and d.name.startswith("checkpoint-"):
+            try:
+                step = int(d.name.split("-")[1])
+                ckpt_dirs.append((step, d))
+            except (ValueError, IndexError):
+                pass
+
+    ckpt_dirs.sort(key=lambda x: x[0])
+
+    while len(ckpt_dirs) > max_keep:
+        step, old_dir = ckpt_dirs.pop(0)
+        try:
+            shutil.rmtree(old_dir)
+            print(f"  Cleaned up old checkpoint: {old_dir}")
+        except Exception as e:
+            print(f"  Warning: Could not remove {old_dir}: {e}")
 
 
 def main():
