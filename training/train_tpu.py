@@ -11,8 +11,8 @@ Architecture (v4-32 = 4 hosts × 8 chips = 32 chips total):
   - Data is sharded across 'fsdp' axis (each chip gets a slice)
   - No xmp.spawn needed — avoids host RAM OOM from multiple model copies
 
-Launch (run on ALL workers simultaneously):
-    gcloud compute tpus tpu-vm ssh $TPU_NAME --worker=all --zone=$ZONE \\
+Launch (run on worker 0 only — SPMD manages all chips from single process):
+    gcloud compute tpus tpu-vm ssh $TPU_NAME --worker=0 --zone=$ZONE \\
         --command="cd ~/gwentobitnet && PJRT_DEVICE=TPU python3 training/train_tpu.py \\
         --training-config configs/pretrain_config.json --wandb"
 """
