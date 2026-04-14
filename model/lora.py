@@ -64,11 +64,13 @@ class LoRABitLinear(nn.Module):
         base_out = self.base(x)
 
         # LoRA path: full-precision low-rank update
-        # Apply RMSNorm from base if it exists (same input transform)
+        # Must apply same RMSNorm as base so merge (W += A@B) is consistent.
+        # base.forward does: rms_norm(x) -> quant -> matmul
+        # LoRA does:         rms_norm(x) -> matmul(A) -> matmul(B)
+        # After merge: base.forward does rms_norm(x) -> quant -> matmul(W + A@B)
         lora_input = x
         if self.base.rms_norm is not None:
             lora_input = self.base.rms_norm(lora_input)
-
         lora_input = self.lora_dropout(lora_input)
         lora_out = (lora_input @ self.lora_A) @ self.lora_B * self.scaling
 

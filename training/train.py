@@ -44,6 +44,13 @@ def train(args):
         train_cfg = json.load(f)
 
     stage = train_cfg.get("stage", "pretrain")
+    use_lora = stage == "lora" or train_cfg.get("use_lora", False)
+    lora_rank = train_cfg.get("lora_rank", 64)
+    lora_alpha = train_cfg.get("lora_alpha", 128.0)
+    lora_dropout = train_cfg.get("lora_dropout", 0.0)
+    lora_train_norms = train_cfg.get("lora_train_norms", True)
+    lora_train_embed = train_cfg.get("lora_train_embed", False)
+    lora_train_lm_head = train_cfg.get("lora_train_lm_head", False)
 
     model_config_path = train_cfg.get("model_config", args.config)
     with open(model_config_path) as f:
@@ -121,6 +128,18 @@ def train(args):
         else:
             print(f"WARNING: No weights found at {resume_from}, training from scratch")
 
+    # Apply LoRA (on CPU, before moving to device)
+    lora_trainable = None
+    if use_lora:
+        from model.lora import apply_lora
+        lora_trainable = apply_lora(
+            model, rank=lora_rank, alpha=lora_alpha, dropout=lora_dropout,
+            train_norms=lora_train_norms, train_embed=lora_train_embed,
+            train_lm_head=lora_train_lm_head,
+        )
+        trainable_count = sum(p.numel() for p in lora_trainable)
+        print(f"[LoRA] Trainable params: {trainable_count:,}")
+
     model = model.to(device)
 
     if use_grad_ckpt:
@@ -195,8 +214,12 @@ def train(args):
         pin_memory=True,
     )
 
+    # Use LoRA trainable params if available, else all params
+    opt_params = lora_trainable if lora_trainable is not None else model.parameters()
+    if use_lora:
+        print(f"[LoRA] Optimizer: {len(opt_params)} parameter groups")
     optimizer = torch.optim.AdamW(
-        model.parameters(),
+        opt_params,
         lr=lr,
         betas=(beta1, beta2),
         weight_decay=weight_decay,
@@ -372,6 +395,12 @@ def train(args):
 
             if global_step >= max_steps:
                 break
+
+    # Merge LoRA before final save
+    if use_lora:
+        print("[LoRA] Merging adapters into base weights for final save...")
+        from model.lora import merge_lora
+        merge_lora(model)
 
     save_dir = Path(output_dir) / "final"
     save_dir.mkdir(parents=True, exist_ok=True)
