@@ -420,9 +420,10 @@ static PreToken *pre_tokenize(const char *text, int text_len, int *out_count) {
          */
         if (is_whitespace(text[i])) {
             while (i < text_len && is_whitespace(text[i])) i++;
-            /* If followed by letter, leave last space for next token */
-            if (i < text_len && (is_letter_start(text + i) || is_digit(text[i]))) {
-                i--;  /* give back last space */
+            /* If followed by letter/digit, leave last whitespace for next token
+             * (only when there's at least one whitespace char to emit before it) */
+            if (i < text_len && (is_letter_start(text + i) || is_digit(text[i])) && i - 1 > start) {
+                i--;  /* give back last whitespace */
             }
             if (i > start) {
                 EMIT(start, i - start);
