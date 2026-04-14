@@ -16,18 +16,7 @@
 void ops_thread_pool_init(int num_threads);
 void ops_thread_pool_shutdown(void);
 
-/* BF16 truncation — only used in ternary_matmul input quantization.
- * All other ops run in full f32 for accuracy. */
-static inline float to_bf16(float f) {
-    uint32_t u;
-    memcpy(&u, &f, 4);
-    u &= 0xFFFF0000u;
-    memcpy(&f, &u, 4);
-    return f;
-}
-
-/* Identity — used everywhere except matmul input quant */
-#define TO_F32(x) (x)
+/* All ops run in full f32 precision. No bf16 truncation in inference. */
 
 /* ============================================================================
  * RMSNorm

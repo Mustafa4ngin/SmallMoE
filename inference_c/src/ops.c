@@ -214,12 +214,9 @@ void rms_norm(
     }
     float inv_rms = 1.0f / sqrtf(sum_sq / (float)size + eps);
 
-    /* Two-step bf16 to match Transformers:
-     * Python: (input_bf16 * inv_rms)_bf16 * weight_bf16
-     * Must truncate after first multiply, then multiply weight */
+    /* Full f32 precision — no bf16 truncation in inference */
     for (int i = 0; i < size; i++) {
-        float normed = to_bf16(input[i] * inv_rms);
-        output[i] = to_bf16(normed * weight[i]);
+        output[i] = input[i] * inv_rms * weight[i];
     }
 }
 
@@ -237,8 +234,7 @@ void rms_norm_inplace(
     float inv_rms = 1.0f / sqrtf(sum_sq / (float)size + eps);
 
     for (int i = 0; i < size; i++) {
-        float normed = to_bf16(data[i] * inv_rms);
-        data[i] = to_bf16(normed * weight[i]);
+        data[i] = data[i] * inv_rms * weight[i];
     }
 }
 
@@ -437,7 +433,7 @@ void ternary_matmul(
             float x_q = rintf(inp_row[k] * input_scale);
             if (x_q < -128.0f) x_q = -128.0f;
             if (x_q > 127.0f) x_q = 127.0f;
-            input_q[k] = (int8_t)to_bf16(x_q);
+            input_q[k] = (int8_t)x_q;
         }
 
         float dequant_scale = 1.0f / (input_scale * scale);
@@ -531,7 +527,7 @@ void silu(
 ) {
     for (int i = 0; i < size; i++) {
         float x = input[i];
-        output[i] = to_bf16(x / (1.0f + expf(-x)));  /* x * sigmoid(x) */
+        output[i] = x / (1.0f + expf(-x));  /* x * sigmoid(x) */
     }
 }
 
@@ -541,7 +537,7 @@ void silu_inplace(
 ) {
     for (int i = 0; i < size; i++) {
         float x = data[i];
-        data[i] = to_bf16(x / (1.0f + expf(-x)));
+        data[i] = x / (1.0f + expf(-x));
     }
 }
 
@@ -556,7 +552,7 @@ void elemwise_mul(
     int          size
 ) {
     for (int i = 0; i < size; i++) {
-        c[i] = to_bf16(a[i] * b[i]);
+        c[i] = a[i] * b[i];
     }
 }
 
@@ -567,7 +563,7 @@ void elemwise_add(
     int          size
 ) {
     for (int i = 0; i < size; i++) {
-        c[i] = to_bf16(a[i] + b[i]);
+        c[i] = a[i] + b[i];
     }
 }
 
@@ -600,8 +596,8 @@ void rope_per_head(
 
             float x = row[2*i];
             float y = row[2*i + 1];
-            row[2*i]     = to_bf16(x * c - y * s);
-            row[2*i + 1] = to_bf16(x * s + y * c);
+            row[2*i]     = x * c - y * s;
+            row[2*i + 1] = x * s + y * c;
         }
     }
 }
