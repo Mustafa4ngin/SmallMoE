@@ -208,6 +208,7 @@ int tq_cache_init(TQKVCache *cache, int num_layers, int max_seq_len,
                   int num_kv_heads, int head_dim, int bits, int keep_recent) {
     memset(cache, 0, sizeof(*cache));
     if (bits < 1 || bits > 4) return -1;
+    if (keep_recent < 1) return -1;
     cache->num_layers = num_layers;
     cache->max_seq_len = max_seq_len;
     cache->num_kv_heads = num_kv_heads;

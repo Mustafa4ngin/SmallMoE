@@ -45,6 +45,10 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Error: --tq-bits must be 1-4 (got %d)\n", tq_bits);
         return 1;
     }
+    if (use_tq_cache && tq_recent < 1) {
+        fprintf(stderr, "Error: --tq-recent must be >= 1 (got %d)\n", tq_recent);
+        return 1;
+    }
 
     printf("========================================\n");
     printf("  GwenBitNet Benchmark\n");
