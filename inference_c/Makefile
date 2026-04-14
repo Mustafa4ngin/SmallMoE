@@ -52,4 +52,25 @@ pgo-use: CFLAGS += -fprofile-use -fprofile-correction
 pgo-use: LDFLAGS += -fprofile-use
 pgo-use: clean-obj bench
 
-.PHONY: all clean clean-obj run pgo-gen pgo-use
+# Android NDK cross-compilation
+# Usage: make android NDK=/path/to/android-ndk NUM_THREADS=4
+# Requires: NDK r21+ with aarch64-linux-android28-clang
+NDK_CC = $(NDK)/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang
+ANDROID_CFLAGS = -Wall -O3 -flto -I. -pthread -march=armv8.2-a+dotprod -fPIE
+ANDROID_LDFLAGS = -flto -lm -pie
+
+ifdef NUM_THREADS
+ANDROID_CFLAGS += -DNUM_THREADS=$(NUM_THREADS)
+endif
+
+android:
+	$(NDK_CC) $(ANDROID_CFLAGS) -o gwen-arm64 main.c $(SRC) $(ANDROID_LDFLAGS)
+
+android-bench:
+	$(NDK_CC) $(ANDROID_CFLAGS) -o bench-arm64 bench.c $(SRC) $(ANDROID_LDFLAGS)
+
+# Android without SDOT (for older phones pre-2019)
+android-compat:
+	$(NDK_CC) -Wall -O3 -flto -I. -pthread -march=armv8-a -fPIE $(if $(NUM_THREADS),-DNUM_THREADS=$(NUM_THREADS)) -o gwen-arm64 main.c $(SRC) -flto -lm -pie
+
+.PHONY: all clean clean-obj run pgo-gen pgo-use android android-bench android-compat

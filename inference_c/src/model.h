@@ -113,8 +113,10 @@ typedef struct {
 typedef struct {
     Config config;
 
-    /* Embedding */
-    float *embed_tokens;   /* (vocab_size, hidden_size) — f32 for now */
+    /* Embedding (lazy: zero-copy bf16 from mmap, convert one row at a time) */
+    float *embed_tokens;       /* f32 version (NULL when using lazy bf16) */
+    const void *embed_raw;     /* raw mmap pointer for lazy bf16/f16 */
+    int embed_dtype;           /* 0=f32 (use embed_tokens), 1=bf16, 2=f16 */
 
     /* Layers */
     Layer *layers;         /* [num_layers] */

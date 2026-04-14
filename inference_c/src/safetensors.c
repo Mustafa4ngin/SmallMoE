@@ -169,6 +169,10 @@ int safetensors_open(Safetensors *st, const char *path) {
     st->map = mmap(NULL, st->map_size, PROT_READ, MAP_PRIVATE, st->fd, 0);
     if (st->map == MAP_FAILED) { close(st->fd); return -1; }
 
+    /* Hint sequential access: layers are read in order during forward pass.
+     * Helps kernel prefetch next layer's pages while current layer runs. */
+    madvise(st->map, st->map_size, MADV_SEQUENTIAL);
+
     /* Read header length */
     uint64_t header_len;
     memcpy(&header_len, st->map, 8);

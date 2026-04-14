@@ -112,24 +112,27 @@ static int load_rmsnorm(Safetensors *st, RMSNorm *rn,
     return 0;
 }
 
-static int load_embedding(Safetensors *st, float **embed,
-                          const char *name, int vocab, int hidden) {
+static int load_embedding_lazy(Safetensors *st, Model *m,
+                               const char *name, int vocab, int hidden) {
+    (void)vocab; (void)hidden;
     StTensor t;
     if (safetensors_get_tensor(st, name, &t) != 0) return -1;
 
-    /* Allocate only if not already malloc'd by model_init */
-    if (!*embed) {
-        *embed = (float *)malloc((size_t)vocab * hidden * sizeof(float));
-        if (!*embed) return -1;
-    }
-
     void *src = safetensors_data_ptr(st, &t);
+
     if (t.dtype == ST_DTYPE_BF16) {
-        copy_bf16_to_float(src, *embed, vocab * hidden);
+        m->embed_raw = src;
+        m->embed_dtype = 1;
+        m->embed_tokens = NULL;  /* saves ~2.3 GB RAM */
     } else if (t.dtype == ST_DTYPE_F16) {
-        copy_f16_to_float(src, *embed, vocab * hidden);
+        m->embed_raw = src;
+        m->embed_dtype = 2;
+        m->embed_tokens = NULL;
     } else {
-        memcpy(*embed, src, (size_t)vocab * hidden * sizeof(float));
+        /* f32: point directly into mmap */
+        m->embed_tokens = (float *)src;
+        m->embed_raw = NULL;
+        m->embed_dtype = 0;
     }
     return 0;
 }
@@ -150,7 +153,6 @@ int model_init(Model *m, const Config *cfg) {
         Layer *layer = &m->layers[l];
         int h = cfg->hidden_size;
         int i = cfg->intermediate_size;
-        int heads = cfg->num_attention_heads;
         int hd = cfg->head_dim;
 
         /* Attention RMSNorms */
@@ -162,11 +164,9 @@ int model_init(Model *m, const Config *cfg) {
         layer->attn.q_norm.weight          = (float *)malloc(hd * sizeof(float));
         layer->attn.k_norm.weight          = (float *)malloc(hd * sizeof(float));
 
-        /* Attention PackedLinears */
-        layer->attn.q_proj.weight = (uint8_t *)malloc((size_t)(heads * hd / 4) * h);
-        layer->attn.k_proj.weight = (uint8_t *)malloc((size_t)(cfg->num_key_value_heads * hd / 4) * h);
-        layer->attn.v_proj.weight = (uint8_t *)malloc((size_t)(cfg->num_key_value_heads * hd / 4) * h);
-        layer->attn.o_proj.weight = (uint8_t *)malloc((size_t)(h / 4) * (heads * hd));
+        /* PackedLinear weights: NOT pre-allocated.
+         * load_packed_linear() sets them to zero-copy mmap pointers.
+         * Saves ~1.8 GB peak memory during loading. */
 
         /* FFN RMSNorms */
         layer->ffn.post_attention_layernorm.weight = (float *)malloc(h * sizeof(float));
@@ -174,24 +174,14 @@ int model_init(Model *m, const Config *cfg) {
         layer->ffn.up_proj_norm.weight             = (float *)malloc(h * sizeof(float));
         layer->ffn.down_proj_norm.weight           = (float *)malloc(i * sizeof(float));
 
-        /* FFN PackedLinears */
-        layer->ffn.gate_proj.weight = (uint8_t *)malloc((size_t)(i / 4) * h);
-        layer->ffn.up_proj.weight   = (uint8_t *)malloc((size_t)(i / 4) * h);
-        layer->ffn.down_proj.weight = (uint8_t *)malloc((size_t)(h / 4) * i);
-
-        /* Check allocations */
-        if (!layer->attn.q_proj.weight || !layer->ffn.gate_proj.weight) {
-            model_free(m);
-            return -1;
-        }
+        /* FFN PackedLinear weights: set by load_packed_linear (mmap) */
     }
 
     /* Final norm */
     m->output_norm.weight = (float *)malloc(cfg->hidden_size * sizeof(float));
 
-    /* LM head */
+    /* LM head (RMSNorm only; packed weight set by load_packed_linear) */
     m->lm_head_rms_norm.weight = (float *)malloc(cfg->hidden_size * sizeof(float));
-    m->lm_head.weight = (uint8_t *)malloc((size_t)(cfg->vocab_size / 4) * cfg->hidden_size);
 
     return 0;
 }
@@ -232,7 +222,7 @@ void model_free(Model *m) {
         free(m->layers);
     }
 
-    free(m->embed_tokens);
+    /* embed_tokens: NULL (lazy bf16) or points into mmap (f32) — don't free */
     free(m->output_norm.weight);
     free(m->lm_head_rms_norm.weight);
     free_packed_linear(&m->lm_head);
@@ -263,8 +253,8 @@ int model_load(Model *m, const char *path) {
     int hd = cfg->head_dim;
     int V = cfg->vocab_size;
 
-    /* Embedding */
-    load_embedding(st, &m->embed_tokens, "model.embed_tokens.weight", V, h);
+    /* Embedding (lazy: zero-copy bf16 from mmap) */
+    load_embedding_lazy(st, m, "model.embed_tokens.weight", V, h);
 
     /* Layers */
     for (int l = 0; l < cfg->num_layers; l++) {

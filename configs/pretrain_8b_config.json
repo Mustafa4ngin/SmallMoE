@@ -11,10 +11,10 @@
     "seq_len": 2048,
 
     "batch_size": 4,
-    "gradient_accumulation_steps": 1,
+    "gradient_accumulation_steps": 2,
     "max_steps": 1000000,
 
-    "_batch_note": "v4-32: global_batch = 4 * 32 = 128. tokens/step = 128 * 2048 = 262144. 1M steps = 262B tokens (will stop earlier).",
+    "_batch_note": "v4-16: global=4*16=64, eff=64*2=128, tok/step=128*2048=262144. 1M steps=262B tokens.",
 
     "learning_rate": 5e-4,
     "min_lr_ratio": 0.01,

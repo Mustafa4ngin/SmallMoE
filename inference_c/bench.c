@@ -85,7 +85,11 @@ int main(int argc, char **argv) {
     #elif defined(__SSE2__)
     printf("  SIMD:     SSE2 (128-bit)\n");
     #elif defined(__aarch64__) || defined(__ARM_NEON)
+    #if defined(__ARM_FEATURE_DOTPROD)
+    printf("  SIMD:     NEON+SDOT (128-bit, dotprod)\n");
+    #else
     printf("  SIMD:     NEON (128-bit)\n");
+    #endif
     #else
     printf("  SIMD:     None (scalar)\n");
     #endif
@@ -146,26 +150,33 @@ int main(int argc, char **argv) {
     printf("  Parameters:   ~8B (ternary 1.58-bit)\n");
     printf("  Effective:    %.1f MB (packed ternary)\n", model_file_size / 1e6);
 
+    /* Prompt (defined early so KV cache can be sized tightly) */
+    int prompt[] = {151644, 872, 198, 3838, 374, 279, 6722, 315, 17009, 30,
+                    151645, 198, 151644, 77091, 198};
+    int prompt_len = 15;
+
     /* KV cache */
     KVCache cache;
     KVCache *cache_ptr = NULL;
     TQKVCache tq_cache;
     TQKVCache *tq_cache_ptr = NULL;
 
+    int max_ctx = prompt_len + num_tokens + 16;  /* tight fit, saves ~560 MB */
+
     if (use_tq_cache) {
-        tq_cache_init(&tq_cache, cfg.num_layers, 2048,
+        tq_cache_init(&tq_cache, cfg.num_layers, max_ctx,
                       cfg.num_key_value_heads, cfg.head_dim, tq_bits, tq_recent);
         tq_cache_ptr = &tq_cache;
-        size_t kv_mem = tq_cache_mem_size(cfg.num_layers, 2048,
+        size_t kv_mem = tq_cache_mem_size(cfg.num_layers, max_ctx,
                                            cfg.num_key_value_heads, cfg.head_dim,
                                            tq_bits, tq_recent);
-        printf("  KV cache:     TQ %d-bit, recent=%d, %zu MB (2048 ctx)\n",
-               tq_bits, tq_recent, kv_mem / (1024*1024));
+        printf("  KV cache:     TQ %d-bit, recent=%d, %zu MB (%d ctx)\n",
+               tq_bits, tq_recent, kv_mem / (1024*1024), max_ctx);
     } else {
-        kv_cache_init(&cache, cfg.num_layers, 2048, cfg.num_key_value_heads, cfg.head_dim);
+        kv_cache_init(&cache, cfg.num_layers, max_ctx, cfg.num_key_value_heads, cfg.head_dim);
         cache_ptr = &cache;
-        size_t kv_mem = kv_cache_mem_size(cfg.num_layers, 2048, cfg.num_key_value_heads, cfg.head_dim);
-        printf("  KV cache:     f32, %zu MB (2048 context)\n", kv_mem / (1024*1024));
+        size_t kv_mem = kv_cache_mem_size(cfg.num_layers, max_ctx, cfg.num_key_value_heads, cfg.head_dim);
+        printf("  KV cache:     f32, %zu MB (%d context)\n", kv_mem / (1024*1024), max_ctx);
     }
 
     /* RSS before generation */
@@ -174,9 +185,6 @@ int main(int argc, char **argv) {
 
     /* Benchmark: prefill */
     printf("\n[Benchmark: Prefill]\n");
-    int prompt[] = {151644, 872, 198, 3838, 374, 279, 6722, 315, 17009, 30,
-                    151645, 198, 151644, 77091, 198};
-    int prompt_len = 15;
     float *logits = (float *)malloc(cfg.vocab_size * sizeof(float));
 
     clock_gettime(CLOCK_MONOTONIC, &t0);

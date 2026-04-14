@@ -30,6 +30,8 @@ typedef struct {
     float *ffn_buf;      /* (max_seq, ffn) */
     float *up_buf;       /* (max_seq, ffn) */
     int   *pos_ids;      /* (max_seq) */
+    float *hidden;       /* (max_seq, hidden) — persistent, no malloc per forward */
+    float *layer_out;    /* (max_seq, hidden) — persistent */
 } ForwardBufs;
 
 static ForwardBufs *bufs_alloc(const Config *cfg, int max_seq) {
@@ -51,6 +53,8 @@ static ForwardBufs *bufs_alloc(const Config *cfg, int max_seq) {
     b->ffn_buf    = (float *)malloc((size_t)max_seq * i * sizeof(float));
     b->up_buf     = (float *)malloc((size_t)max_seq * i * sizeof(float));
     b->pos_ids    = (int *)malloc((size_t)max_seq * sizeof(int));
+    b->hidden     = (float *)malloc((size_t)max_seq * h * sizeof(float));
+    b->layer_out  = (float *)malloc((size_t)max_seq * h * sizeof(float));
     return b;
 }
 
@@ -61,6 +65,7 @@ static void bufs_free(ForwardBufs *b) {
     free(b->attn_out); free(b->ffn_input);
     free(b->ffn_buf); free(b->up_buf);
     free(b->pos_ids);
+    free(b->hidden); free(b->layer_out);
     free(b);
 }
 
@@ -256,18 +261,28 @@ void model_forward(Model *m, int *input_ids, int seq_len,
     }
     ForwardBufs *bufs = g_bufs;
 
-    /* Embedding lookup */
-    float *hidden = (float *)malloc((size_t)seq_len * h * sizeof(float));
+    /* Embedding lookup (lazy bf16: one row on the fly, saves 2.3 GB) */
+    float *hidden = bufs->hidden;
     for (int s = 0; s < seq_len; s++) {
         int id = input_ids[s];
         if (id >= 0 && id < V) {
-            memcpy(hidden + s * h, m->embed_tokens + id * h,
-                   (size_t)h * sizeof(float));
+            float *dst = hidden + s * h;
+            if (m->embed_tokens) {
+                memcpy(dst, m->embed_tokens + (size_t)id * h,
+                       (size_t)h * sizeof(float));
+            } else {
+                const uint16_t *src = (const uint16_t *)m->embed_raw
+                                      + (size_t)id * h;
+                for (int d = 0; d < h; d++) {
+                    uint32_t f32 = (uint32_t)src[d] << 16;  /* bf16 -> f32 */
+                    memcpy(&dst[d], &f32, 4);
+                }
+            }
         }
     }
 
-    /* 36 layers */
-    float *layer_out = (float *)malloc((size_t)seq_len * h * sizeof(float));
+    /* 36 layers (persistent buffers, no malloc per forward) */
+    float *layer_out = bufs->layer_out;
     for (int l = 0; l < cfg->num_layers; l++) {
         layer_forward(&m->layers[l], cfg, hidden, layer_out,
                       seq_len, cache, tq_cache, l, bufs);
@@ -292,9 +307,7 @@ void model_forward(Model *m, int *input_ids, int seq_len,
     ternary_matmul(last_hidden, m->lm_head.weight, m->lm_head.scale,
                    logits_out, 1, h, V);
 
-    free(hidden);
-    free(layer_out);
-    /* bufs persists in g_bufs for reuse across decode steps */
+    /* hidden/layer_out persist in g_bufs — no free */
 }
 
 /* ============================================================================
@@ -339,7 +352,7 @@ static int sample_token(float *logits, int vocab_size, SampleParams *params) {
     /* Apply temperature and find top-K candidates in one pass.
      * Use a min-heap of size K for O(V*log(K)) instead of O(V*K). 
      * For simplicity, use partial insertion sort into small array. */
-    IdxVal *candidates = (IdxVal *)malloc(top_k * sizeof(IdxVal));
+    IdxVal candidates[top_k];  /* stack — top_k is small (default 40) */
     int n_cand = 0;
 
     for (int i = 0; i < vocab_size; i++) {
@@ -407,7 +420,6 @@ static int sample_token(float *logits, int vocab_size, SampleParams *params) {
         if (cumul >= r) { result = candidates[i].idx; break; }
     }
 
-    free(candidates);
     return result;
 }
 
