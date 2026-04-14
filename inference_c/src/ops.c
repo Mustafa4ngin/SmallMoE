@@ -590,26 +590,23 @@ void rope_per_head(
     int          head_dim,
     float        theta
 ) {
-    /* For each position and each pair (2i, 2i+1) in head_dim:
-     *   cos = cos(pos / theta^(2i/head_dim))
-     *   sin = sin(pos / theta^(2i/head_dim))
-     *   x'  = x * cos - y * sin
-     *   y'  = x * sin + y * cos
-     */
+    /* Split-half RoPE (Qwen3 rotate_half convention):
+     * pairs (dim[i], dim[i+half]) instead of interleaved (2i, 2i+1). */
+    int half = head_dim / 2;
     for (int pos = 0; pos < seq_len; pos++) {
         int pos_id = position_ids[pos];
         float *row = data + pos * head_dim;
 
-        for (int i = 0; i < head_dim / 2; i++) {
+        for (int i = 0; i < half; i++) {
             float freq = powf(theta, -2.0f * (float)i / (float)head_dim);
             float angle = (float)pos_id * freq;
             float c = cosf(angle);
             float s = sinf(angle);
 
-            float x = row[2*i];
-            float y = row[2*i + 1];
-            row[2*i]     = x * c - y * s;
-            row[2*i + 1] = x * s + y * c;
+            float x = row[i];
+            float y = row[i + half];
+            row[i]        = x * c - y * s;
+            row[i + half] = x * s + y * c;
         }
     }
 }
@@ -623,21 +620,22 @@ void rope(
     int          head_dim,
     float        theta
 ) {
-    /* Q: each head has head_dim, layout is (seq_len, num_heads, head_dim) */
-    /* Apply rotation per head, per position */
+    /* Split-half RoPE (Qwen3 rotate_half convention):
+     * pairs (dim[i], dim[i+half]) instead of interleaved (2i, 2i+1). */
+    int half = head_dim / 2;
     for (int h = 0; h < num_heads; h++) {
         for (int pos = 0; pos < seq_len; pos++) {
             float *row = q + pos * num_heads * head_dim + h * head_dim;
             int pos_id = position_ids[pos];
-            for (int i = 0; i < head_dim / 2; i++) {
+            for (int i = 0; i < half; i++) {
                 float freq = powf(theta, -2.0f * (float)i / (float)head_dim);
                 float angle = (float)pos_id * freq;
                 float c = cosf(angle);
                 float s = sinf(angle);
-                float x = row[2*i];
-                float y = row[2*i + 1];
-                row[2*i]     = x * c - y * s;
-                row[2*i + 1] = x * s + y * c;
+                float x = row[i];
+                float y = row[i + half];
+                row[i]        = x * c - y * s;
+                row[i + half] = x * s + y * c;
             }
         }
     }
@@ -649,15 +647,15 @@ void rope(
             for (int pos = 0; pos < seq_len; pos++) {
                 float *row = k + pos * num_heads * head_dim + h * head_dim;
                 int pos_id = position_ids[pos];
-                for (int i = 0; i < head_dim / 2; i++) {
+                for (int i = 0; i < half; i++) {
                     float freq = powf(theta, -2.0f * (float)i / (float)head_dim);
                     float angle = (float)pos_id * freq;
                     float c = cosf(angle);
                     float s = sinf(angle);
-                    float x = row[2*i];
-                    float y = row[2*i + 1];
-                    row[2*i]     = x * c - y * s;
-                    row[2*i + 1] = x * s + y * c;
+                    float x = row[i];
+                    float y = row[i + half];
+                    row[i]        = x * c - y * s;
+                    row[i + half] = x * s + y * c;
                 }
             }
         }
