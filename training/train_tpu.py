@@ -98,7 +98,6 @@ def train(args):
     import torch_xla.runtime as xr
     import torch_xla.distributed.spmd as xs
     import torch_xla.distributed.parallel_loader as pl
-    import torch.distributed as dist
     from functools import partial
     from torch.utils.data import DataLoader
 
@@ -109,18 +108,28 @@ def train(args):
     import torch_xla.distributed.xla_backend  # noqa: registers 'xla://'
 
     device = torch_xla.device()
-    num_devices = xr.global_runtime_device_count()  # 16 for v4-32
-    rank = xr.global_ordinal()                       # 0-3 (one per host)
+    try:
+        num_devices = xr.global_runtime_device_count()
+    except Exception:
+        # Fallback: try world_size or default to 16 for v4-32
+        try:
+            num_devices = xr.world_size()
+        except Exception:
+            num_devices = 16
+    rank = xr.global_ordinal()  # 0-3 (one per host)
 
     # In SPMD mode, global_ordinal() may return 0 on all hosts.
     # Use dist process group rank for reliable main detection.
     print(f"[INIT] Host starting — ordinal={rank}, devices={num_devices}", flush=True)
 
-    # ---- Init process group for distributed checkpoint etc. ---------------
-    dist.init_process_group("gloo", init_method="xla://")
-    dist_rank = dist.get_rank()
-    world_size = dist.get_world_size()
-    is_main = (dist_rank == 0)
+    # ---- SPMD: use host_index for main detection (no dist process group needed) ----
+    # In SPMD mode, global_ordinal() often returns 0 on all hosts.
+    # Use xr.host_index() or xr.global_ordinal() + mesh for coordination.
+    try:
+        host_idx = xr.host_index()
+    except Exception:
+        host_idx = rank
+    is_main = (host_idx == 0)
 
     def log(msg):
         if is_main:
@@ -594,8 +603,6 @@ def train(args):
 
     if wandb_run is not None:
         wandb_run.finish()
-
-    dist.destroy_process_group()
 
 
 def _save_checkpoint(
