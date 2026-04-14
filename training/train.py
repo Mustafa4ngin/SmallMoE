@@ -291,7 +291,10 @@ def train(args):
         with torch.autocast(
             device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16 and device.type == "cuda"
         ):
-            output = model(input_ids=input_ids, labels=labels)
+            output = model(
+                input_ids=input_ids, labels=labels,
+                output_attentions=distill_trainer is not None and distill_trainer.criterion.distill_attention,
+            )
 
             if distill_trainer is not None:
                 loss_dict = distill_trainer.compute_loss(

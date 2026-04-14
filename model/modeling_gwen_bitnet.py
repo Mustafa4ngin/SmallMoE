@@ -103,7 +103,8 @@ class GwenBitNetAttention(nn.Module):
         attention_mask: Optional[Tensor] = None,
         past_key_value: Optional[tuple[Tensor, Tensor]] = None,
         use_cache: bool = False,
-    ) -> tuple[Tensor, Optional[tuple[Tensor, Tensor]]]:
+        output_attentions: bool = False,
+    ) -> tuple[Tensor, Optional[tuple[Tensor, Tensor]], Optional[Tensor]]:
         bsz, seq_len, _ = hidden_states.shape
 
         q = self.q_proj(hidden_states)
@@ -135,19 +136,38 @@ class GwenBitNetAttention(nn.Module):
             k = k.repeat_interleave(self.num_kv_groups, dim=1)
             v = v.repeat_interleave(self.num_kv_groups, dim=1)
 
-        attn_output = F.scaled_dot_product_attention(
-            q, k, v,
-            attn_mask=attention_mask,
-            dropout_p=self.attention_dropout if self.training else 0.0,
-            is_causal=attention_mask is None and seq_len > 1,
-        )
+        attn_weights = None
+        if output_attentions:
+            # Manual attention to capture weights for distillation
+            scale = 1.0 / math.sqrt(self.head_dim)
+            attn_weights = torch.matmul(q, k.transpose(-2, -1)) * scale
+            if attention_mask is not None:
+                attn_weights = attn_weights + attention_mask
+            elif seq_len > 1:
+                causal_mask = torch.triu(
+                    torch.full((seq_len, k.shape[-2]), float("-inf"), device=q.device, dtype=q.dtype),
+                    diagonal=k.shape[-2] - seq_len + 1,
+                )
+                attn_weights = attn_weights + causal_mask
+            attn_weights = F.softmax(attn_weights, dim=-1)
+            dp = self.attention_dropout if self.training else 0.0
+            if dp > 0:
+                attn_weights = F.dropout(attn_weights, p=dp, training=self.training)
+            attn_output = torch.matmul(attn_weights, v)
+        else:
+            attn_output = F.scaled_dot_product_attention(
+                q, k, v,
+                attn_mask=attention_mask,
+                dropout_p=self.attention_dropout if self.training else 0.0,
+                is_causal=attention_mask is None and seq_len > 1,
+            )
 
         attn_output = attn_output.transpose(1, 2).contiguous().view(bsz, seq_len, -1)
         if self.attn_sub_norm is not None:
             attn_output = self.attn_sub_norm(attn_output)
         attn_output = self.o_proj(attn_output)
 
-        return attn_output, new_kv
+        return attn_output, new_kv, attn_weights
 
 
 class GwenBitNetMLP(nn.Module):
@@ -188,11 +208,13 @@ class GwenBitNetDecoderLayer(nn.Module):
         attention_mask: Optional[Tensor] = None,
         past_key_value: Optional[tuple[Tensor, Tensor]] = None,
         use_cache: bool = False,
-    ) -> tuple[Tensor, Optional[tuple[Tensor, Tensor]]]:
+        output_attentions: bool = False,
+    ) -> tuple[Tensor, Optional[tuple[Tensor, Tensor]], Optional[Tensor]]:
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
-        hidden_states, new_kv = self.self_attn(
-            hidden_states, position_ids, attention_mask, past_key_value, use_cache
+        hidden_states, new_kv, attn_weights = self.self_attn(
+            hidden_states, position_ids, attention_mask, past_key_value, use_cache,
+            output_attentions=output_attentions,
         )
         hidden_states = residual + hidden_states
 
@@ -201,7 +223,7 @@ class GwenBitNetDecoderLayer(nn.Module):
         hidden_states = self.mlp(hidden_states)
         hidden_states = residual + hidden_states
 
-        return hidden_states, new_kv
+        return hidden_states, new_kv, attn_weights
 
 
 class GwenBitNetModel(nn.Module):
@@ -221,7 +243,8 @@ class GwenBitNetModel(nn.Module):
         attention_mask: Optional[Tensor] = None,
         past_key_values: Optional[list[tuple[Tensor, Tensor]]] = None,
         use_cache: bool = False,
-    ) -> tuple[Tensor, Optional[list[tuple[Tensor, Tensor]]]]:
+        output_attentions: bool = False,
+    ) -> tuple[Tensor, Optional[list[tuple[Tensor, Tensor]]], Optional[list[Tensor]]]:
         bsz, seq_len = input_ids.shape
         hidden_states = self.embed_tokens(input_ids)
 
@@ -235,16 +258,20 @@ class GwenBitNetModel(nn.Module):
             position_ids = position_ids.unsqueeze(0).expand(bsz, -1)
 
         new_key_values = [] if use_cache else None
+        all_attentions = [] if output_attentions else None
         for i, layer in enumerate(self.layers):
             past_kv = past_key_values[i] if past_key_values else None
-            hidden_states, new_kv = layer(
-                hidden_states, position_ids, attention_mask, past_kv, use_cache
+            hidden_states, new_kv, attn_weights = layer(
+                hidden_states, position_ids, attention_mask, past_kv, use_cache,
+                output_attentions=output_attentions,
             )
             if use_cache:
                 new_key_values.append(new_kv)
+            if output_attentions:
+                all_attentions.append(attn_weights)
 
         hidden_states = self.norm(hidden_states)
-        return hidden_states, new_key_values
+        return hidden_states, new_key_values, all_attentions
 
 
 class GwenBitNetForCausalLM(nn.Module):
@@ -323,9 +350,11 @@ class GwenBitNetForCausalLM(nn.Module):
         labels: Optional[Tensor] = None,
         past_key_values: Optional[list[tuple[Tensor, Tensor]]] = None,
         use_cache: bool = False,
+        output_attentions: bool = False,
     ) -> dict[str, Tensor]:
-        hidden_states, new_key_values = self.model(
-            input_ids, position_ids, attention_mask, past_key_values, use_cache
+        hidden_states, new_key_values, all_attentions = self.model(
+            input_ids, position_ids, attention_mask, past_key_values, use_cache,
+            output_attentions=output_attentions,
         )
 
         if self.lm_head is not None:
@@ -346,6 +375,8 @@ class GwenBitNetForCausalLM(nn.Module):
         output = {"logits": logits, "loss": loss}
         if use_cache:
             output["past_key_values"] = new_key_values
+        if output_attentions:
+            output["attentions"] = all_attentions
         return output
 
     def count_parameters(self) -> dict[str, int]:
