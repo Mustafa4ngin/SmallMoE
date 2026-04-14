@@ -90,10 +90,14 @@ static int detect_p_cores(int *core_ids, int max_cores) {
 }
 
 static void pin_thread_to_core(pthread_t thread, int core_id) {
+#ifndef __ANDROID__
     cpu_set_t cpuset;
     CPU_ZERO(&cpuset);
     CPU_SET(core_id, &cpuset);
     pthread_setaffinity_np(thread, sizeof(cpu_set_t), &cpuset);
+#else
+    (void)thread; (void)core_id;
+#endif
 }
 #endif /* __linux__ */
 
