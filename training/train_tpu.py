@@ -106,7 +106,18 @@ def train(args):
     # ---- Import XLA backend for dist.init_process_group -------------------
     import torch_xla.distributed.xla_backend  # noqa: registers 'xla://'
 
-    device = torch_xla.device()
+    try:
+        device = torch_xla.device()
+    except Exception as e:
+        print(f"[ERROR] torch_xla.device() failed: {e}", flush=True)
+        print("[INFO] Trying to list available devices...", flush=True)
+        try:
+            import subprocess
+            result = subprocess.run(["ls", "-la", "/dev/accel*"], capture_output=True, text=True)
+            print(f"[DEBUG] /dev/accel devices: {result.stdout}", flush=True)
+        except Exception:
+            pass
+        raise
     try:
         num_devices = xr.global_runtime_device_count()
     except Exception:
