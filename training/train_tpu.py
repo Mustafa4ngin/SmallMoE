@@ -98,6 +98,8 @@ def train(args):
     from torch.utils.data import DataLoader
 
     # ---- Enable SPMD mode (must be before any XLA tensor creation) --------
+    import time as _time
+    _time.sleep(5)  # Wait for TPU runtime to initialize
     xr.use_spmd()
 
     # ---- Import XLA backend for dist.init_process_group -------------------
