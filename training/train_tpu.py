@@ -105,6 +105,8 @@ def train(args):
     # Force TPU device visibility (fixes Operation not permitted on /dev/accel*)
     # v4-32 pod has 4 chips per host, need to expose all
     os.environ.setdefault("TPU_VISIBLE_DEVICES", "0,1,2,3")
+    # Force XLA to recognize 4 chips per host (fixes topology mismatch)
+    os.environ.setdefault("XLA_FLAGS", "--xla_force_host_platform_device_count=4")
 
     # ---- Import XLA backend for dist.init_process_group -------------------
     import torch_xla.distributed.xla_backend  # noqa: registers 'xla://'
