@@ -41,6 +41,10 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Usage: %s --model PATH --tokenizer PATH [--tokens N] [--threads N] [--tq-cache]\n", argv[0]);
         return 1;
     }
+    if (use_tq_cache && (tq_bits < 1 || tq_bits > 4)) {
+        fprintf(stderr, "Error: --tq-bits must be 1-4 (got %d)\n", tq_bits);
+        return 1;
+    }
 
     printf("========================================\n");
     printf("  GwenBitNet Benchmark\n");

@@ -74,7 +74,7 @@ typedef struct {
     float   *recent_V;
     int      recent_len;
 
-    /* Decompressed buffer for attention (rebuilt each step) */
+    /* Decompressed buffer for attention */
     float   *full_K;       /* (total_len, num_kv_heads, head_dim) */
     float   *full_V;
 } TQLayerCache;

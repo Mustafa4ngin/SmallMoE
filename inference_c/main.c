@@ -198,6 +198,11 @@ int main(int argc, char **argv) {
 
     if (seed == 0) seed = (unsigned int)time(NULL);
 
+    if (use_tq_cache && (tq_bits < 1 || tq_bits > 4)) {
+        fprintf(stderr, "Error: --tq-bits must be 1-4 (got %d)\n", tq_bits);
+        return 1;
+    }
+
     /* Load tokenizer */
     Tokenizer tok;
     fprintf(stderr, "Loading tokenizer...\n");

@@ -207,6 +207,7 @@ static float *generate_rotation_matrix(int dim, int seed) {
 int tq_cache_init(TQKVCache *cache, int num_layers, int max_seq_len,
                   int num_kv_heads, int head_dim, int bits, int keep_recent) {
     memset(cache, 0, sizeof(*cache));
+    if (bits < 1 || bits > 4) return -1;
     cache->num_layers = num_layers;
     cache->max_seq_len = max_seq_len;
     cache->num_kv_heads = num_kv_heads;
@@ -325,10 +326,14 @@ static void tq_dequantize_vector(const uint8_t *indices, float norm, int dim,
 
 int tq_cache_append(TQKVCache *cache, int layer_idx, int new_len,
                     const float *K_in, const float *V_in) {
+    if (layer_idx < 0 || layer_idx >= cache->num_layers) return -1;
     TQLayerCache *lc = &cache->layers[layer_idx];
     int kv_dim = cache->num_kv_heads * cache->head_dim;
     int hd = cache->head_dim;
     int kv_heads = cache->num_kv_heads;
+
+    /* Bounds check: total tokens must not exceed buffer capacity */
+    if (lc->compressed_len + lc->recent_len + new_len > cache->max_seq_len) return -1;
 
     /* Append to recent buffer */
     for (int s = 0; s < new_len; s++) {
