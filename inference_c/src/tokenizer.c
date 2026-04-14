@@ -162,24 +162,27 @@ int tokenizer_load(Tokenizer *tok, const char *bin_path) {
         return -1;
     }
 
+    /* Checked fread: jump to fail on truncated file */
+    #define RD(ptr, sz, n) do { if (fread(ptr, sz, n, fp) != (size_t)(n)) goto fail; } while(0)
+
     /* Read header */
     char magic[4];
     uint32_t version, vocab_size, num_merges, num_specials;
     int32_t bos_id, eos_id, pad_id;
 
-    fread(magic, 1, 4, fp);
+    RD(magic, 1, 4);
     if (memcmp(magic, "GWTK", 4) != 0) {
         fprintf(stderr, "tokenizer_load: bad magic\n");
         fclose(fp);
         return -1;
     }
-    fread(&version, 4, 1, fp);
-    fread(&vocab_size, 4, 1, fp);
-    fread(&num_merges, 4, 1, fp);
-    fread(&num_specials, 4, 1, fp);
-    fread(&bos_id, 4, 1, fp);
-    fread(&eos_id, 4, 1, fp);
-    fread(&pad_id, 4, 1, fp);
+    RD(&version, 4, 1);
+    RD(&vocab_size, 4, 1);
+    RD(&num_merges, 4, 1);
+    RD(&num_specials, 4, 1);
+    RD(&bos_id, 4, 1);
+    RD(&eos_id, 4, 1);
+    RD(&pad_id, 4, 1);
 
     tok->vocab_size = (int)vocab_size;
     tok->bos_token_id = bos_id;
@@ -196,9 +199,9 @@ int tokenizer_load(Tokenizer *tok, const char *bin_path) {
     /* Read vocab section */
     for (uint32_t i = 0; i < vocab_size; i++) {
         uint16_t token_len;
-        fread(&token_len, 2, 1, fp);
+        RD(&token_len, 2, 1);
         char *s = (char *)malloc(token_len + 1);
-        if (token_len > 0) fread(s, 1, token_len, fp);
+        if (token_len > 0) RD(s, 1, token_len);
         s[token_len] = '\0';
         tok->id_to_token[i] = s;
         tok->token_lengths[i] = token_len;
@@ -214,9 +217,9 @@ int tokenizer_load(Tokenizer *tok, const char *bin_path) {
     tok->merges = (MergeRule *)malloc(num_merges * sizeof(MergeRule));
     for (uint32_t i = 0; i < num_merges; i++) {
         uint32_t a_id, b_id, merged_id;
-        fread(&a_id, 4, 1, fp);
-        fread(&b_id, 4, 1, fp);
-        fread(&merged_id, 4, 1, fp);
+        RD(&a_id, 4, 1);
+        RD(&b_id, 4, 1);
+        RD(&merged_id, 4, 1);
         tok->merges[i].a_id = (int)a_id;
         tok->merges[i].b_id = (int)b_id;
         tok->merges[i].merged_id = (int)merged_id;
@@ -231,14 +234,22 @@ int tokenizer_load(Tokenizer *tok, const char *bin_path) {
         uint32_t tok_id;
         uint16_t content_len;
         uint8_t is_special;
-        fread(&tok_id, 4, 1, fp);
-        fread(&content_len, 2, 1, fp);
+        RD(&tok_id, 4, 1);
+        RD(&content_len, 2, 1);
         fseek(fp, content_len, SEEK_CUR);
-        fread(&is_special, 1, 1, fp);
+        RD(&is_special, 1, 1);
     }
 
     fclose(fp);
+    #undef RD
     return 0;
+
+fail:
+    fprintf(stderr, "tokenizer_load: truncated file %s\n", bin_path);
+    fclose(fp);
+    tokenizer_free(tok);
+    #undef RD
+    return -1;
 }
 
 void tokenizer_free(Tokenizer *tok) {
