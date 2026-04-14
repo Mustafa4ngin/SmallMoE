@@ -651,6 +651,32 @@ void softmax_inplace(
     float *data,
     int    size
 ) {
+#ifdef USE_NEON
+    /* Pass 1: find max */
+    float32x4_t vmx = vdupq_n_f32(-1e30f);
+    int i = 0;
+    for (; i + 4 <= size; i += 4)
+        vmx = vmaxq_f32(vmx, vld1q_f32(data + i));
+    float max_val = vmaxvq_f32(vmx);
+    for (; i < size; i++)
+        if (data[i] > max_val) max_val = data[i];
+
+    /* Pass 2: exp + sum (scalar expf — no approximation) */
+    float sum = 0.0f;
+    for (i = 0; i < size; i++) {
+        data[i] = expf(data[i] - max_val);
+        sum += data[i];
+    }
+
+    /* Pass 3: normalize */
+    float inv_sum = 1.0f / sum;
+    float32x4_t vinv = vdupq_n_f32(inv_sum);
+    i = 0;
+    for (; i + 4 <= size; i += 4)
+        vst1q_f32(data + i, vmulq_f32(vld1q_f32(data + i), vinv));
+    for (; i < size; i++)
+        data[i] *= inv_sum;
+#else
     float max_val = data[0];
     for (int i = 1; i < size; i++) {
         if (data[i] > max_val) max_val = data[i];
@@ -666,6 +692,7 @@ void softmax_inplace(
     for (int i = 0; i < size; i++) {
         data[i] *= inv_sum;
     }
+#endif
 }
 
 void softmax_2d(
@@ -709,10 +736,31 @@ void silu_mul(
     float       *output,
     int          size
 ) {
+#ifdef USE_NEON
+    float32x4_t vone = vdupq_n_f32(1.0f);
+    int i = 0;
+    for (; i + 4 <= size; i += 4) {
+        float32x4_t vg = vld1q_f32(gate + i);
+        float32x4_t vu = vld1q_f32(up + i);
+        float e[4];
+        e[0] = expf(-vgetq_lane_f32(vg, 0));
+        e[1] = expf(-vgetq_lane_f32(vg, 1));
+        e[2] = expf(-vgetq_lane_f32(vg, 2));
+        e[3] = expf(-vgetq_lane_f32(vg, 3));
+        float32x4_t vexp = vld1q_f32(e);
+        float32x4_t vsilu = vdivq_f32(vg, vaddq_f32(vone, vexp));
+        vst1q_f32(output + i, vmulq_f32(vsilu, vu));
+    }
+    for (; i < size; i++) {
+        float x = gate[i];
+        output[i] = (x / (1.0f + expf(-x))) * up[i];
+    }
+#else
     for (int i = 0; i < size; i++) {
         float x = gate[i];
         output[i] = (x / (1.0f + expf(-x))) * up[i];
     }
+#endif
 }
 
 /* ============================================================================
@@ -854,6 +902,89 @@ void transpose_0213(
     }
 }
 
+/* Per-thread scores for multi-threaded attention (grow-only) */
+static float *s_attn_scores = NULL;
+static int    s_attn_cap    = 0;
+static int    s_attn_nth    = 0;
+
+typedef struct {
+    const float *Q, *K, *V;
+    float       *output;
+    float       *scores_pool;
+    int          q_seq_len, kv_seq_len;
+    int          num_heads, num_kv_heads, head_dim;
+    int          kv_groups;
+    float        scale;
+    int          base_pos;
+} AttnTask;
+
+static void attn_pool_fn(void *arg, int thread_id, int num_threads) {
+    AttnTask *t = (AttnTask *)arg;
+    int hpt = (t->num_heads + num_threads - 1) / num_threads;
+    int h0  = thread_id * hpt;
+    int h1  = h0 + hpt;
+    if (h1 > t->num_heads) h1 = t->num_heads;
+    if (h0 >= t->num_heads) return;
+
+    float *scores = t->scores_pool + (size_t)thread_id * t->kv_seq_len;
+
+    for (int i = 0; i < t->q_seq_len; i++) {
+        for (int h = h0; h < h1; h++) {
+            int kv_h = h / t->kv_groups;
+            const float *q_ih = t->Q + i * t->num_heads * t->head_dim + h * t->head_dim;
+            int q_global = t->base_pos + i;
+
+            for (int j = 0; j <= q_global && j < t->kv_seq_len; j++) {
+                const float *k_j = t->K + j * t->num_kv_heads * t->head_dim + kv_h * t->head_dim;
+#ifdef USE_NEON
+                float32x4_t vd = vdupq_n_f32(0.0f);
+                int d = 0;
+                for (; d + 4 <= t->head_dim; d += 4)
+                    vd = vfmaq_f32(vd, vld1q_f32(q_ih + d), vld1q_f32(k_j + d));
+                float dot = vaddvq_f32(vd);
+                for (; d < t->head_dim; d++) dot += q_ih[d] * k_j[d];
+#else
+                float dot = 0.0f;
+                for (int d = 0; d < t->head_dim; d++) dot += q_ih[d] * k_j[d];
+#endif
+                scores[j] = dot * t->scale;
+            }
+
+            for (int j = q_global + 1; j < t->kv_seq_len; j++)
+                scores[j] = -1e9f;
+
+            softmax_inplace(scores, t->kv_seq_len);
+
+            float *out_ih = t->output + i * t->num_heads * t->head_dim + h * t->head_dim;
+#ifdef USE_NEON
+            {
+                int d = 0;
+                for (; d + 4 <= t->head_dim; d += 4)
+                    vst1q_f32(out_ih + d, vdupq_n_f32(0.0f));
+                for (; d < t->head_dim; d++) out_ih[d] = 0.0f;
+            }
+            for (int j = 0; j <= q_global && j < t->kv_seq_len; j++) {
+                const float *v_j = t->V + j * t->num_kv_heads * t->head_dim + kv_h * t->head_dim;
+                float32x4_t vs = vdupq_n_f32(scores[j]);
+                int d = 0;
+                for (; d + 4 <= t->head_dim; d += 4) {
+                    float32x4_t vo = vld1q_f32(out_ih + d);
+                    vst1q_f32(out_ih + d, vfmaq_f32(vo, vs, vld1q_f32(v_j + d)));
+                }
+                for (; d < t->head_dim; d++) out_ih[d] += scores[j] * v_j[d];
+            }
+#else
+            for (int d = 0; d < t->head_dim; d++) out_ih[d] = 0.0f;
+            for (int j = 0; j <= q_global && j < t->kv_seq_len; j++) {
+                const float *v_j = t->V + j * t->num_kv_heads * t->head_dim + kv_h * t->head_dim;
+                float a = scores[j];
+                for (int d = 0; d < t->head_dim; d++) out_ih[d] += a * v_j[d];
+            }
+#endif
+        }
+    }
+}
+
 /* ============================================================================
  * GQA Attention
  * ============================================================================ */
@@ -886,75 +1017,28 @@ void gqa_attention_causal(
     int kv_groups = num_heads / num_kv_heads;
     float scale = 1.0f / sqrtf((float)head_dim);
 
-    static float *s_scores = NULL;
-    static int s_scores_cap = 0;
-    if (kv_seq_len > s_scores_cap) {
-        free(s_scores);
-        s_scores = (float *)malloc((size_t)kv_seq_len * sizeof(float));
-        s_scores_cap = kv_seq_len;
+    int nth = g_pool.active ? g_pool.num_threads : 1;
+    if (kv_seq_len > s_attn_cap || nth > s_attn_nth) {
+        free(s_attn_scores);
+        s_attn_cap = kv_seq_len;
+        s_attn_nth = nth;
+        s_attn_scores = (float *)malloc((size_t)nth * kv_seq_len * sizeof(float));
     }
-    float *scores = s_scores;
     int base_pos = kv_seq_len - q_seq_len;
 
-    for (int i = 0; i < q_seq_len; i++) {
-        for (int h = 0; h < num_heads; h++) {
-            int kv_h = h / kv_groups;
+    AttnTask task;
+    task.Q = Q; task.K = K; task.V = V;
+    task.output = output;
+    task.scores_pool = s_attn_scores;
+    task.q_seq_len = q_seq_len;
+    task.kv_seq_len = kv_seq_len;
+    task.num_heads = num_heads;
+    task.num_kv_heads = num_kv_heads;
+    task.head_dim = head_dim;
+    task.kv_groups = kv_groups;
+    task.scale = scale;
+    task.base_pos = base_pos;
 
-            const float *q_ih = Q + i * num_heads * head_dim + h * head_dim;
-            int q_global = base_pos + i;  /* global position of this Q token */
-
-            /* Compute scores Q[i,h,:] · K[j,kv_h,:] / sqrt(d) for j <= q_global */
-            for (int j = 0; j <= q_global && j < kv_seq_len; j++) {
-                const float *k_j = K + j * num_kv_heads * head_dim + kv_h * head_dim;
-#ifdef USE_NEON
-                float32x4_t vdot = vdupq_n_f32(0.0f);
-                int d = 0;
-                for (; d + 4 <= head_dim; d += 4)
-                    vdot = vfmaq_f32(vdot, vld1q_f32(q_ih + d), vld1q_f32(k_j + d));
-                float dot = vaddvq_f32(vdot);
-                for (; d < head_dim; d++) dot += q_ih[d] * k_j[d];
-#else
-                float dot = 0.0f;
-                for (int d = 0; d < head_dim; d++) dot += q_ih[d] * k_j[d];
-#endif
-                scores[j] = dot * scale;
-            }
-
-            /* Causal mask: j > q_global → -inf */
-            for (int j = q_global + 1; j < kv_seq_len; j++) {
-                scores[j] = -1e9f;
-            }
-
-            /* Softmax over scores[0..kv_seq_len-1] */
-            softmax_inplace(scores, kv_seq_len);
-
-            /* Output: sum_j( attn[j] * V[j,kv_h,:] ) */
-            float *out_ih = output + i * num_heads * head_dim + h * head_dim;
-#ifdef USE_NEON
-            {
-                int d = 0;
-                for (; d + 4 <= head_dim; d += 4)
-                    vst1q_f32(out_ih + d, vdupq_n_f32(0.0f));
-                for (; d < head_dim; d++) out_ih[d] = 0.0f;
-            }
-            for (int j = 0; j <= q_global && j < kv_seq_len; j++) {
-                const float *v_j = V + j * num_kv_heads * head_dim + kv_h * head_dim;
-                float32x4_t va = vdupq_n_f32(scores[j]);
-                int d = 0;
-                for (; d + 4 <= head_dim; d += 4) {
-                    float32x4_t vo = vld1q_f32(out_ih + d);
-                    vst1q_f32(out_ih + d, vfmaq_f32(vo, va, vld1q_f32(v_j + d)));
-                }
-                for (; d < head_dim; d++) out_ih[d] += scores[j] * v_j[d];
-            }
-#else
-            for (int d = 0; d < head_dim; d++) out_ih[d] = 0.0f;
-            for (int j = 0; j <= q_global && j < kv_seq_len; j++) {
-                const float *v_j = V + j * num_kv_heads * head_dim + kv_h * head_dim;
-                float a = scores[j];
-                for (int d = 0; d < head_dim; d++) out_ih[d] += a * v_j[d];
-            }
-#endif
-        }
-    }
+    pool_dispatch(attn_pool_fn, &task);
 }
+
