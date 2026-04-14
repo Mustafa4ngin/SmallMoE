@@ -38,15 +38,6 @@ def unpack_ternary_to_float(packed: torch.Tensor, scale: float) -> torch.Tensor:
     return result
 
 
-# Tensor name mapping: codys12 -> GwenBitNet
-WEIGHT_MAP = {
-    "model.embed_tokens.weight": "model.embed_tokens.weight",
-    "model.norm.weight": "model.norm.weight",
-    "lm_head.weight": "lm_head.weight",
-    "lm_head.weight_scale": None,  # consumed during unpack
-    "lm_head.rms_norm.weight": "lm_head.rms_norm.weight",
-}
-
 LAYER_WEIGHT_MAP = {
     "input_layernorm.weight": "input_layernorm.weight",
     "post_attention_layernorm.weight": "post_attention_layernorm.weight",
