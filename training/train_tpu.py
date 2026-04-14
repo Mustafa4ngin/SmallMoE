@@ -99,8 +99,12 @@ def train(args):
 
     # ---- Enable SPMD mode (must be before any XLA tensor creation) --------
     import time as _time
-    _time.sleep(5)  # Wait for TPU runtime to initialize
-    xr.use_spmd()
+    _time.sleep(10)  # Wait for TPU runtime to fully initialize
+    try:
+        xr.use_spmd()
+    except Exception as e:
+        print(f"[ERROR] xr.use_spmd() failed: {e}", flush=True)
+        print("[INFO] Falling back to non-SPMD mode", flush=True)
 
     # ---- Import XLA backend for dist.init_process_group -------------------
     import torch_xla.distributed.xla_backend  # noqa: registers 'xla://'
