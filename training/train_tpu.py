@@ -118,7 +118,11 @@ def train(args):
             print(f"[WARN] No permission for {dev}, skipping", flush=True)
 
     if not accessible:
-        raise RuntimeError("No accessible TPU devices (all gave Operation not permitted)")
+        raise RuntimeError(
+            "No accessible TPU devices (all gave Operation not permitted).\n"
+            "This usually means torch_xla/libtpu version mismatch.\n"
+            "Run: pip install torch_xla[tpu]~=2.5.0 -f https://storage.googleapis.com/libtpu-releases/index.html"
+        )
 
     os.environ.setdefault("TPU_VISIBLE_DEVICES", ",".join(map(str, accessible)))
     os.environ.setdefault("XLA_FLAGS", f"--xla_force_host_platform_device_count={len(accessible)}")
