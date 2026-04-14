@@ -27,6 +27,10 @@ $(TARGET): main.c $(OBJ)
 clean:
 	rm -f $(OBJ) $(TARGET) test_tok bench *.gcda src/*.gcda
 
+# Clean only object files (preserve .gcda profile data for PGO)
+clean-obj:
+	rm -f $(OBJ) $(TARGET) test_tok bench
+
 test_tok: test_tokenizer.c src/tokenizer.o
 	$(CC) $(CFLAGS) -o $@ test_tokenizer.c src/tokenizer.o $(LDFLAGS)
 
@@ -46,6 +50,6 @@ pgo-gen: clean bench
 
 pgo-use: CFLAGS += -fprofile-use -fprofile-correction
 pgo-use: LDFLAGS += -fprofile-use
-pgo-use: clean bench
+pgo-use: clean-obj bench
 
-.PHONY: all clean run pgo-gen pgo-use
+.PHONY: all clean clean-obj run pgo-gen pgo-use

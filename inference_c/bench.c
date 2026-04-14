@@ -93,7 +93,10 @@ int main(int argc, char **argv) {
 
     Tokenizer tok;
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    tokenizer_load(&tok, tokenizer_path);
+    if (tokenizer_load(&tok, tokenizer_path) != 0) {
+        fprintf(stderr, "Error: failed to load tokenizer from '%s'\n", tokenizer_path);
+        return 1;
+    }
     clock_gettime(CLOCK_MONOTONIC, &t1);
     double tok_time = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
     printf("  Tokenizer: %.2fs (vocab=%d, merges=%d)\n", tok_time, tok.vocab_size, tok.num_merges);
@@ -106,7 +109,13 @@ int main(int argc, char **argv) {
     Model model;
     model_init(&model, &cfg);
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    model_load(&model, model_path);
+    if (model_load(&model, model_path) != 0) {
+        fprintf(stderr, "Error: failed to load model from '%s'\n", model_path);
+        model_free(&model);
+        tokenizer_free(&tok);
+        ops_thread_pool_shutdown();
+        return 1;
+    }
     clock_gettime(CLOCK_MONOTONIC, &t1);
     double model_time = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
     printf("  Model:     %.2fs (%d layers, %d hidden, %d vocab)\n",
