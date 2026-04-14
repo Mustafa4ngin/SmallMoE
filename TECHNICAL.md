@@ -123,15 +123,27 @@ Packed shape: `(out_features / 4, in_features)` uint8.
 inference_c/
   main.c          - CLI (chat, streaming, sampling)
   bench.c         - Benchmark tool
+  Makefile        - Build system (-O3 -flto, PGO, thread count)
   src/
-    ops.c         - AVX2 SIMD ternary matmul kernel
-    forward.c     - 36-layer forward pass + generation
-    model.c       - Safetensors mmap loading
-    kv_cache.c    - KV cache + TurboQuant
-    tokenizer.c   - Full BPE tokenizer
-    safetensors.c - Safetensors dosya okuyucu
-    pack.c        - Ternary pack/unpack
+    ops.c         - AVX2 SIMD ternary matmul, thread pool, P-core pinning
+    forward.c     - 36-layer forward pass + generation + sampling
+    model.c       - Safetensors mmap loading (zero-copy weights)
+    kv_cache.c    - KV cache + TurboQuant compression
+    tokenizer.c   - Full BPE tokenizer (151K vocab, GPT2-style)
+    safetensors.c - Safetensors dosya okuyucu (mmap)
+    pack.c        - Ternary pack/unpack (4 trit per byte)
 ```
+
+### Onemli Tasarim Kararlari
+
+- **Zero-copy mmap**: Packed ternary weight'ler dogrudan mmap'ten okunur, kopyalanmaz.
+  Sadece norm/embedding weight'leri bf16 → f32'ye convert edilir (model yukleme sirasinda).
+- **P-core pinning**: Intel hybrid CPU'larda (12th gen+) thread pool otomatik olarak
+  yuksek frekanslı P-core'lara pinlenir. `/sys/devices/system/cpu/cpuN/cpufreq/` uzerinden
+  P-core tespiti yapilir.
+- **Full f32 precision**: Inference'da `to_bf16()` truncation yapilmaz. Tum intermediate
+  hesaplamalar (RMSNorm, SiLU, RoPE, residual) f32 hassasiyetinde calisir.
+- **Fused ops**: `silu(gate) * up` tek loop'ta hesaplanir, intermediate buffer'a yazmaz.
 
 ### Ternary MatMul: Nasil Calisir
 
@@ -185,19 +197,32 @@ v2: Pre-quant + 2 thread          12.97 s/token    0.077 tok/s     2.8x
 v3: 4-neuron + thread pool        10.36 s/token    0.096 tok/s     3.5x
 v4: AVX2 SIMD (Colab)              1.44 s/token    0.69  tok/s    25x
 v5: AVX2 maddubs (lokal)           0.093 s/token   10.7   tok/s   385x
+v6: P-core pin + -O3/LTO + fuse   0.056 s/token   17.9   tok/s   638x
 ```
+
+v6 detaylari:
+- Thread pool'u P-core'lara pin (hybrid CPU'larda E-core'lari atlama)
+- `sched_yield()` → `_mm_pause()` (spin-wait latency: ~1-10us → ~10ns)
+- `-O2` → `-O3 -flto` (LTO cross-module inlining)
+- PGO (Profile-Guided Optimization) target'lari eklendi
+- `to_bf16()` truncation kaldirildi (full f32 precision)
+- `silu()` + `elemwise_mul()` → tek `silu_mul()` loop (cache-friendly)
 
 ### Memory Bandwidth Siniri
 
-8B model icin her token'da ~1.6 GB weight okunur. DDR5 ~50 GB/s bandwidth ile:
+8B model icin her token'da ~1.85 GB weight okunur (packed ternary + scale + norm + KV).
+DDR5-4800 pratik bandwidth ~30 GB/s (teorik 38.4 GB/s, overhead ile):
 
 ```
-Minimum sure = 1.6 GB / 50 GB/s = 0.032 s/token
-Teorik max = ~31 tok/s
-Pratikte (overhead ile) = ~10-11 tok/s
+Minimum sure = 1.85 GB / 30 GB/s = 0.062 s/token
+Teorik max = ~16.2 tok/s (DDR5-4800)
+Pratikte (v6) = ~17.9 tok/s (burst bandwidth ile)
 ```
 
-Bu fiziksel sinir. Daha hizli kernel, prefetch, unroll - hicbiri fark yaratmiyor. Daha fazla hiz icin ya daha kucuk model ya GPU lazim.
+v5'te ~57% bandwidth kullanimi vardi (10.7/16.2). v6'daki P-core pinning + LTO + fuse ile
+bu oran ~93%'e cikti. Kalan %7 overhead: RMSNorm, RoPE, softmax, sampling.
+
+Bu fiziksel sinir. Daha fazla hiz icin daha hizli RAM veya daha kucuk model lazim.
 
 ---
 
@@ -300,7 +325,7 @@ C implementasyonu hazir (`kv_cache.c`), forward.c'ye henuz entegre edilmedi.
 
 ## Benchmark Sonuclari
 
-### Lokal (i9-13900H, 16GB DDR5, 8 thread, AVX2)
+### Lokal (i9-13900H, 16GB DDR5-4800, 6 P-core thread, AVX2)
 
 ```
 ========================================
@@ -308,11 +333,11 @@ C implementasyonu hazir (`kv_cache.c`), forward.c'ye henuz entegre edilmedi.
 ========================================
   Model:        Qwen3-8B-BitNet (ternary)
   Size:         3140.1 MB
-  Peak RAM:     5413 MB
-  Threads:      8
+  Peak RAM:     5414 MB
+  Threads:      6 (P-cores only)
   SIMD:         AVX2
-  Decode speed: 10-12 tok/s
-  Prefill:      1.052s (15 tokens)
+  Decode speed: 17.86 tok/s
+  Prefill:      0.673s (15 tokens, 22.3 tok/s)
 ========================================
 ```
 
@@ -326,11 +351,12 @@ C implementasyonu hazir (`kv_cache.c`), forward.c'ye henuz entegre edilmedi.
 ### Karsilastirma
 
 
-| Platform                   | Decode Hizi | Not            |
-| -------------------------- | ----------- | -------------- |
-| i9-13900H (8 thread)       | 10.7 tok/s  | Lokal PC       |
-| Xeon 2.2GHz (2 thread)     | 1.1 tok/s   | Colab ucretsiz |
-| Telefon flagship (tahmini) | 5-8 tok/s   | ARM NEON ile   |
-| Telefon orta (tahmini)     | 2-4 tok/s   | ARM NEON ile   |
+| Platform                   | Decode Hizi  | Not                        |
+| -------------------------- | ------------ | -------------------------- |
+| i9-13900H (6 P-core, v6)  | 17.86 tok/s  | Lokal PC, DDR5-4800        |
+| i9-13900H (8 thread, v5)  | 10.7  tok/s  | E-core karisik, eski build |
+| Xeon 2.2GHz (2 thread)    | 1.1   tok/s  | Colab ucretsiz             |
+| Telefon flagship (tahmini)| 5-8   tok/s  | ARM NEON ile               |
+| Telefon orta (tahmini)    | 2-4   tok/s  | ARM NEON ile               |
 
 

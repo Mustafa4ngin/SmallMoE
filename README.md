@@ -27,30 +27,47 @@ GwenBitNet = Qwen3 Yapısı + BitNet b1.58 Eğitim + TurboQuant KV Cache
 ```
 gwentobitnet/
 ├── configs/
-│   ├── gwen_bitnet_config.json       # 0.6B model konfigürasyonu
-│   ├── gwen_bitnet_1.7b_config.json  # 1.7B model konfigürasyonu
-│   ├── gwen_bitnet_4b_config.json    # 4B model konfigürasyonu
-│   ├── pretrain_config.json          # Stage 1: Pretraining ayarları
-│   ├── distill_pretrain_config.json  # Stage 2a: Distill pretrain ayarları
-│   ├── distill_config.json           # Stage 2b: Knowledge distillation ayarları
-│   └── sft_config.json               # Stage 3: SFT ayarları
+│   ├── gwen_bitnet_config.json       # 0.6B model konfigurasyonu
+│   ├── gwen_bitnet_1.7b_config.json  # 1.7B model konfigurasyonu
+│   ├── gwen_bitnet_4b_config.json    # 4B model konfigurasyonu
+│   ├── gwen_bitnet_8b_config.json    # 8B model konfigurasyonu
+│   ├── pretrain_config.json          # Stage 1: Pretraining ayarlari
+│   ├── distill_pretrain_config.json  # Stage 2a: Distill pretrain ayarlari
+│   ├── distill_config.json           # Stage 2b: Knowledge distillation ayarlari
+│   └── sft_config.json               # Stage 3: SFT ayarlari
 ├── model/
-│   ├── configuration_gwen_bitnet.py  # HuggingFace config sınıfı
+│   ├── configuration_gwen_bitnet.py  # HuggingFace config sinifi
 │   ├── bitlinear.py                  # BitLinear + aktivasyon quantization
 │   ├── turboquant.py                 # TurboQuant KV cache compression
+│   ├── lora.py                       # LoRA adapter (BitLinear uyumlu)
 │   └── modeling_gwen_bitnet.py       # Tam model mimarisi
 ├── training/
 │   ├── data.py                       # Multi-dataset mixer + SFT formatter
 │   ├── distill.py                    # BitDistill knowledge distillation
-│   ├── train.py                      # 3-aşamalı eğitim scripti (GPU)
-│   ├── train_tpu.py                  # TPU eğitim scripti (FSDP + XLA)
+│   ├── train.py                      # 3-asamali egitim scripti (GPU)
+│   ├── train_tpu.py                  # TPU egitim scripti (FSDP + XLA)
 │   └── colab_train.ipynb             # Colab Pro+ notebook
+├── inference_c/                      # Pure C inference engine
+│   ├── main.c                        # CLI (chat, streaming, sampling)
+│   ├── bench.c                       # Benchmark tool
+│   ├── Makefile                      # Build (-O3 -flto, PGO, thread count)
+│   └── src/
+│       ├── ops.c                     # AVX2 SIMD matmul, thread pool, P-core pin
+│       ├── forward.c                 # 36-layer forward pass + generation
+│       ├── model.c                   # Safetensors mmap loading (zero-copy)
+│       ├── kv_cache.c                # KV cache + TurboQuant compression
+│       ├── tokenizer.c               # Full BPE tokenizer (151K vocab)
+│       ├── safetensors.c             # Safetensors parser (mmap)
+│       └── pack.c                    # Ternary pack/unpack (4 trit/byte)
+├── conversion/
+│   ├── convert_to_gguf.py            # GGUF donusturme
+│   ├── convert_qwen3_bitnet_to_gguf.py
+│   ├── convert_codys12_to_gwenbitnet.py
+│   └── requantize_to_safetensors.py
+├── inference/
+│   └── test_inference.py             # Python test & sanity check
 ├── scripts/
 │   └── setup_tpu.sh                  # TPU VM kurulum scripti
-├── conversion/
-│   └── convert_to_gguf.py            # GGUF dönüştürme
-├── inference/
-│   └── test_inference.py             # Test & benchmark
 └── requirements.txt
 ```
 
@@ -138,8 +155,49 @@ python training/train.py --training-config configs/sft_config.json
 | GwenBitNet-0.6B | 28 | 1024 | 16 | 8 | 64 | 3072 | ~0.6B |
 | GwenBitNet-1.7B | 28 | 2048 | 16 | 8 | 128 | 6144 | ~1.7B |
 | GwenBitNet-4B | 36 | 2560 | 32 | 8 | 80 | 9728 | ~4B |
+| **GwenBitNet-8B** | 36 | 4096 | 32 | 8 | 128 | 12288 | **~8.2B** |
 
-## 🚀 Hızlı Başlangıç
+## C Inference Engine
+
+Sifirdan yazilmis, pure C inference engine. GPU gerektirmez, sadece CPU + AVX2.
+
+```bash
+cd inference_c
+
+# Build (6 P-core thread, -O3 -flto)
+make bench NUM_THREADS=6
+
+# Benchmark
+./bench --model ../Qwen3-8B-BitNet/model.safetensors \
+        --tokenizer ../Qwen3-8B-BitNet/tokenizer.bin \
+        --tokens 50
+
+# Chat
+make NUM_THREADS=6
+./gwen --model ../Qwen3-8B-BitNet/model.safetensors \
+       --tokenizer ../Qwen3-8B-BitNet/tokenizer.bin
+```
+
+### Benchmark (i9-13900H, 16GB DDR5-4800)
+
+| Metrik | Deger |
+|--------|-------|
+| Decode hizi | 17.86 tok/s |
+| Prefill | 22.3 tok/s (15 token) |
+| Model boyutu | 3140 MB (packed ternary) |
+| Peak RAM | 5414 MB |
+| Threadler | 6 (P-cores only) |
+| SIMD | AVX2 (256-bit) |
+
+### PGO (Profile-Guided Optimization)
+
+```bash
+make pgo-gen NUM_THREADS=6          # profil toplayan build
+./bench --model ... --tokens 50     # calistir (profil uretir)
+make pgo-use NUM_THREADS=6          # profil verisiyle optimize rebuild
+```
+
+## Hizli Baslangic
 
 ```bash
 # 1. Bagimliliklar
@@ -154,11 +212,10 @@ python training/train.py --training-config configs/distill_config.json --wandb
 # 4. Stage 3: SFT (tool-calling + instruction following)
 python training/train.py --training-config configs/sft_config.json
 
-# 5. GGUF'a donustur
-python conversion/convert_to_gguf.py --model-dir checkpoints/sft/final --outtype tl1
-
-# 6. BitNet.cpp ile inference
-python ~/BitNet/run_inference.py -m output/ggml-model-tl1.gguf -p "Merhaba" -cnv
+# 5. C inference engine ile calistir
+cd inference_c && make NUM_THREADS=6
+./gwen --model ../Qwen3-8B-BitNet/model.safetensors \
+       --tokenizer ../Qwen3-8B-BitNet/tokenizer.bin
 ```
 
 ## ☁️ Google Cloud TPU Egitimi
