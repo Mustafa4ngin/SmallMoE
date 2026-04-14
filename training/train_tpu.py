@@ -103,7 +103,8 @@ def train(args):
     # NOTE: xr.use_spmd() causes SIGABRT with current torch_xla/libtpu versions
     # Runtime is automatically initialized when first XLA tensor is created
     # Force TPU device visibility (fixes Operation not permitted on /dev/accel*)
-    os.environ.setdefault("TPU_VISIBLE_DEVICES", "0")
+    # v4-32 pod has 4 chips per host, need to expose all
+    os.environ.setdefault("TPU_VISIBLE_DEVICES", "0,1,2,3")
 
     # ---- Import XLA backend for dist.init_process_group -------------------
     import torch_xla.distributed.xla_backend  # noqa: registers 'xla://'
