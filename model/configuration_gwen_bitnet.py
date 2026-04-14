@@ -47,6 +47,9 @@ class GwenBitNetConfig(_BASE_CLASS):
         kv_cache_bits: int = 4,
         kv_cache_use_qjl: bool = False,
         kv_cache_keep_recent: int = 64,
+        # Token IDs (Qwen3 defaults)
+        bos_token_id: int = 151643,
+        eos_token_id: int = 151645,
         **kwargs,
     ):
         self.vocab_size = vocab_size
@@ -75,6 +78,8 @@ class GwenBitNetConfig(_BASE_CLASS):
         self.kv_cache_use_qjl = kv_cache_use_qjl
         self.kv_cache_keep_recent = kv_cache_keep_recent
 
+        self.bos_token_id = bos_token_id
+        self.eos_token_id = eos_token_id
         self.tie_word_embeddings = tie_word_embeddings
         self.use_cache = use_cache
 

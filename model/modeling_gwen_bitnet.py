@@ -401,8 +401,10 @@ class GwenBitNetForCausalLM(nn.Module):
         max_new_tokens: int = 128,
         temperature: float = 0.7,
         top_p: float = 0.9,
-        eos_token_id: int = 151645,
+        eos_token_id: Optional[int] = None,
     ) -> Tensor:
+        if eos_token_id is None:
+            eos_token_id = getattr(self.config, "eos_token_id", 151645)
         # Auto-reset TurboQuant cache at generation start
         self.reset_turboquant_cache()
 
