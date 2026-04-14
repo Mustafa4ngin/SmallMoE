@@ -137,6 +137,14 @@ void silu_inplace(
     int    size
 );
 
+/* Fused SiLU(gate) * up in a single pass (saves one loop over intermediate_size) */
+void silu_mul(
+    const float *gate,
+    const float *up,
+    float       *output,
+    int          size
+);
+
 /* ============================================================================
  * Element-wise operations
  * ============================================================================ */

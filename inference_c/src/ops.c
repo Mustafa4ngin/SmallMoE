@@ -541,6 +541,18 @@ void silu_inplace(
     }
 }
 
+void silu_mul(
+    const float *gate,
+    const float *up,
+    float       *output,
+    int          size
+) {
+    for (int i = 0; i < size; i++) {
+        float x = gate[i];
+        output[i] = (x / (1.0f + expf(-x))) * up[i];
+    }
+}
+
 /* ============================================================================
  * Element-wise
  * ============================================================================ */

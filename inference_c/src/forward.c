@@ -205,10 +205,9 @@ static void layer_forward(Layer *layer, const Config *cfg,
     ternary_matmul(proj_in, layer->ffn.up_proj.weight, layer->ffn.up_proj.scale,
                    up_buf, seq_len, h, i);
 
-    /* SiLU(gate) * up */
+    /* Fused SiLU(gate) * up */
     for (int s = 0; s < seq_len; s++) {
-        silu(ffn_buf + s * i, ffn_buf + s * i, i);
-        elemwise_mul(ffn_buf + s * i, up_buf + s * i, ffn_buf + s * i, i);
+        silu_mul(ffn_buf + s * i, up_buf + s * i, ffn_buf + s * i, i);
     }
 
     /* Down projection: ffn_buf → down_proj_norm → ternary_matmul → proj_in */
