@@ -27,6 +27,15 @@ models/
 *.swp
 *.swo
 
+# C build artifacts
+inference_c/gwen
+inference_c/bench
+inference_c/bench_*
+inference_c/test_tok
+inference_c/src/*.o
+*.gcda
+*.gcno
+
 # OS
 .DS_Store
 Thumbs.db
