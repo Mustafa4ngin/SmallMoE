@@ -34,11 +34,11 @@
 set -e
 
 PROJECT="qwen2bitnet"
-TPU_NAME="gwenbitnet"
+TPU_NAME="gwenbitnet-spot"
 ZONE="us-central2-b"
 REPO_DIR="$HOME/gwentobitnet"
 TOKENIZER_LOCAL="$HOME/tokenizer_local"
-TRAIN_CONFIG="configs/pretrain_config.json"
+TRAIN_CONFIG="configs/pretrain_8b_config.json"
 
 MODE="${1:-help}"
 
@@ -67,10 +67,10 @@ setup)
     # 3. Clone/update repo
     echo "[3/5] Setting up repository..."
     if [ ! -d "$REPO_DIR" ]; then
-        git clone -b tpu-training https://github.com/Mustafa4ngin/Qwen2Bitnet.git "$REPO_DIR"
+        git clone -b 8b https://github.com/Mustafa4ngin/Qwen2Bitnet.git "$REPO_DIR"
     else
         cd "$REPO_DIR"
-        git pull origin tpu-training 2>/dev/null || true
+        git pull origin 8b 2>/dev/null || true
     fi
 
     # 4. Cache tokenizer locally (avoids HF download during training)
@@ -78,7 +78,7 @@ setup)
     if [ ! -d "$TOKENIZER_LOCAL" ]; then
         python -c "
 from transformers import AutoTokenizer
-tok = AutoTokenizer.from_pretrained('Qwen/Qwen3-4B', trust_remote_code=True)
+tok = AutoTokenizer.from_pretrained('Qwen/Qwen3-8B', trust_remote_code=True)
 tok.save_pretrained('$TOKENIZER_LOCAL')
 print('Tokenizer saved to $TOKENIZER_LOCAL')
 "

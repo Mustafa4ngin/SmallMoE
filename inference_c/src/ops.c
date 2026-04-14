@@ -20,6 +20,9 @@
 #elif defined(__SSE2__)
 #include <emmintrin.h>
 #define USE_SSE2 1
+#elif defined(__aarch64__) || defined(__ARM_NEON)
+#include <arm_neon.h>
+#define USE_NEON 1
 #endif
 
 /* Low-latency spin-wait primitive */
@@ -349,6 +352,66 @@ static inline void matmul_4neurons(const int8_t *input_q, const uint8_t *packed_
         s1 += x * (int32_t)((int8_t)((b >> 2) & 3) - 1);
         s2 += x * (int32_t)((int8_t)((b >> 4) & 3) - 1);
         s3 += x * (int32_t)((int8_t)((b >> 6) & 3) - 1);
+    }
+
+    out4[0] = (float)s0 * dequant_scale;
+    out4[1] = (float)s1 * dequant_scale;
+    out4[2] = (float)s2 * dequant_scale;
+    out4[3] = (float)s3 * dequant_scale;
+}
+
+#elif defined(USE_NEON)
+/*
+ * NEON version: process 16 packed bytes (= 16 K elements) per iteration.
+ * For each of 4 neurons, extract ternary from packed bytes, multiply with
+ * input, accumulate via vmull + vpadalq (int8->int16->int32).
+ */
+
+static inline void matmul_4neurons(const int8_t *input_q, const uint8_t *packed_row,
+                                    int K, float dequant_scale, float *out4) {
+    int32x4_t acc0 = vdupq_n_s32(0);
+    int32x4_t acc1 = vdupq_n_s32(0);
+    int32x4_t acc2 = vdupq_n_s32(0);
+    int32x4_t acc3 = vdupq_n_s32(0);
+    const uint8x16_t mask2 = vdupq_n_u8(0x03);
+    const int8x16_t ones = vdupq_n_s8(1);
+
+    int k = 0;
+    const int K16 = K & ~15;
+    for (; k < K16; k += 16) {
+        uint8x16_t packed = vld1q_u8(packed_row + k);
+        int8x16_t inp = vld1q_s8(input_q + k);
+
+        /* Extract 4 ternary planes: {0,1,2} -> {-1,0,+1} */
+        int8x16_t t0 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(packed, mask2)), ones);
+        int8x16_t t1 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(packed, 2), mask2)), ones);
+        int8x16_t t2 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(packed, 4), mask2)), ones);
+        int8x16_t t3 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(packed, 6)), ones);
+
+        /* Multiply int8*int8 -> int16, pairwise accumulate to int32 */
+        acc0 = vpadalq_s16(acc0, vmull_s8(vget_low_s8(inp), vget_low_s8(t0)));
+        acc0 = vpadalq_s16(acc0, vmull_high_s8(inp, t0));
+        acc1 = vpadalq_s16(acc1, vmull_s8(vget_low_s8(inp), vget_low_s8(t1)));
+        acc1 = vpadalq_s16(acc1, vmull_high_s8(inp, t1));
+        acc2 = vpadalq_s16(acc2, vmull_s8(vget_low_s8(inp), vget_low_s8(t2)));
+        acc2 = vpadalq_s16(acc2, vmull_high_s8(inp, t2));
+        acc3 = vpadalq_s16(acc3, vmull_s8(vget_low_s8(inp), vget_low_s8(t3)));
+        acc3 = vpadalq_s16(acc3, vmull_high_s8(inp, t3));
+    }
+
+    int32_t s0 = vaddvq_s32(acc0);
+    int32_t s1 = vaddvq_s32(acc1);
+    int32_t s2 = vaddvq_s32(acc2);
+    int32_t s3 = vaddvq_s32(acc3);
+
+    /* Scalar remainder */
+    for (; k < K; k++) {
+        uint8_t b = packed_row[k];
+        int32_t x = input_q[k];
+        s0 += x * (int32_t)((int8_t)((b      ) & 3) - 1);
+        s1 += x * (int32_t)((int8_t)((b >> 2) & 3) - 1);
+        s2 += x * (int32_t)((int8_t)((b >> 4) & 3) - 1);
+        s3 += x * (int32_t)((int8_t)((b >> 6)    ) - 1);
     }
 
     out4[0] = (float)s0 * dequant_scale;

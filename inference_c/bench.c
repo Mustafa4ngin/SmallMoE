@@ -84,6 +84,8 @@ int main(int argc, char **argv) {
     printf("  SIMD:     AVX2 (256-bit)\n");
     #elif defined(__SSE2__)
     printf("  SIMD:     SSE2 (128-bit)\n");
+    #elif defined(__aarch64__) || defined(__ARM_NEON)
+    printf("  SIMD:     NEON (128-bit)\n");
     #else
     printf("  SIMD:     None (scalar)\n");
     #endif
@@ -228,6 +230,8 @@ int main(int argc, char **argv) {
     printf("  SIMD:         AVX2\n");
     #elif defined(__SSE2__)
     printf("  SIMD:         SSE2\n");
+    #elif defined(__aarch64__) || defined(__ARM_NEON)
+    printf("  SIMD:         NEON\n");
     #else
     printf("  SIMD:         Scalar\n");
     #endif
