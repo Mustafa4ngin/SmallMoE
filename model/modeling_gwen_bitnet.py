@@ -382,19 +382,19 @@ class GwenBitNetForCausalLM(nn.Module):
     def count_parameters(self) -> dict[str, int]:
         total = sum(p.numel() for p in self.parameters())
         trainable = sum(p.numel() for p in self.parameters() if p.requires_grad)
-        bitlinear = sum(
-            p.numel()
+        # Only count the ternary weight parameter, not rms_norm or bias inside BitLinear
+        ternary = sum(
+            m.weight.numel()
             for m in self.modules()
             if isinstance(m, BitLinear)
-            for p in m.parameters()
         )
         return {
             "total": total,
             "trainable": trainable,
-            "bitlinear_params": bitlinear,
-            "full_precision_params": total - bitlinear,
-            "effective_bits": 1.58 * bitlinear + 16 * (total - bitlinear),
-            "effective_size_mb": (1.58 * bitlinear + 16 * (total - bitlinear)) / 8 / 1024 / 1024,
+            "ternary_params": ternary,
+            "full_precision_params": total - ternary,
+            "effective_bits": 1.58 * ternary + 16 * (total - ternary),
+            "effective_size_mb": (1.58 * ternary + 16 * (total - ternary)) / 8 / 1024 / 1024,
         }
 
     @torch.no_grad()

@@ -41,7 +41,7 @@ def test_model():
     model = GwenBitNetForCausalLM(config).to(device)
     params = model.count_parameters()
     print(f"   Total params: {params['total']:,}")
-    print(f"   BitLinear params: {params['bitlinear_params']:,}")
+    print(f"   Ternary params: {params['ternary_params']:,}")
     print(f"   Full-precision params: {params['full_precision_params']:,}")
     print()
 

@@ -112,7 +112,7 @@ def train(args):
     model = GwenBitNetForCausalLM(config)
     params = model.count_parameters()
     print(f"Total parameters:       {params['total']:,}")
-    print(f"BitLinear parameters:   {params['bitlinear_params']:,}")
+    print(f"Ternary parameters:     {params['ternary_params']:,}")
     print(f"Full-precision params:  {params['full_precision_params']:,}")
     print(f"Effective model size:   {params['effective_size_mb']:.1f} MB")
     print()

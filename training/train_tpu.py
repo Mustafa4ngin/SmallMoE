@@ -222,7 +222,7 @@ def train(args):
 
     params = model.count_parameters()
     log(f"Total parameters: {params['total']:,}")
-    log(f"BitLinear: {params['bitlinear_params']:,}")
+    log(f"Ternary: {params['ternary_params']:,}")
     log(f"Effective size: {params['effective_size_mb']:.0f} MB")
 
     # ---- Load checkpoint weights (on CPU before FSDP) ---------------------
