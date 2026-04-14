@@ -17,10 +17,12 @@ Launch (run on worker 0 only — SPMD manages all chips from single process):
         --training-config configs/pretrain_config.json --wandb"
 """
 
+import os
+os.environ.setdefault("PJRT_DEVICE", "TPU")
+
 import argparse
 import json
 import math
-import os
 import sys
 import time
 from pathlib import Path
@@ -29,11 +31,6 @@ import torch
 import torch.nn as nn
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
-
-# ---------------------------------------------------------------------------
-# Must set env before importing torch_xla
-# ---------------------------------------------------------------------------
-os.environ.setdefault("PJRT_DEVICE", "TPU")
 
 
 def get_cosine_schedule_with_warmup(optimizer, warmup_steps, total_steps, min_lr_ratio=0.1):
