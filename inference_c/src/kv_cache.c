@@ -5,6 +5,7 @@
  */
 
 #include <stdlib.h>
+#include <string.h>
 #include "kv_cache.h"
 
 /* ============================================================================
@@ -76,10 +77,8 @@ int kv_cache_append(KVCache *cache, int layer_idx, int seq_len,
         const float *K_src = K_in + (size_t)s * kv_size;
         const float *V_src = V_in + (size_t)s * kv_size;
 
-        for (size_t i = 0; i < kv_size; i++) {
-            K_dst[i] = K_src[i];
-            V_dst[i] = V_src[i];
-        }
+        memcpy(K_dst, K_src, kv_size * sizeof(float));
+        memcpy(V_dst, V_src, kv_size * sizeof(float));
     }
 
     /* Increment seq_len after EVERY layer append.

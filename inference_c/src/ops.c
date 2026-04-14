@@ -66,11 +66,8 @@ static int detect_p_cores(int *core_ids, int max_cores) {
     }
 
     if (max_freq == 0) {
-        /* sysfs unavailable — fall back to sequential */
         free(freqs);
-        int n = ncpus < max_cores ? ncpus : max_cores;
-        for (int i = 0; i < n; i++) core_ids[i] = i;
-        return n;
+        return 0;  /* sysfs unreadable -- don't pin */
     }
 
     /* P-cores have the highest max_freq; allow 5% tolerance */
@@ -83,24 +80,15 @@ static int detect_p_cores(int *core_ids, int max_cores) {
     }
     free(freqs);
 
-    /* If no cores detected (uniform CPU), use sequential */
-    if (count == 0) {
-        int n = ncpus < max_cores ? ncpus : max_cores;
-        for (int i = 0; i < n; i++) core_ids[i] = i;
-        return n;
-    }
+    if (count == 0) return 0;  /* uniform CPU -- no pinning benefit */
     return count;
 }
 
-static void pin_thread_to_core(pthread_t thread, int core_id) {
-#ifndef __ANDROID__
+static void pin_self_to_core(int core_id) {
     cpu_set_t cpuset;
     CPU_ZERO(&cpuset);
     CPU_SET(core_id, &cpuset);
-    pthread_setaffinity_np(thread, sizeof(cpu_set_t), &cpuset);
-#else
-    (void)thread; (void)core_id;
-#endif
+    sched_setaffinity(0, sizeof(cpu_set_t), &cpuset);
 }
 #endif /* __linux__ */
 
@@ -121,29 +109,50 @@ static struct {
     /* Shared task state */
     pool_fn            fn;
     void              *fn_arg;
-    atomic_int         generation;  /* incremented when new task is posted */
-    atomic_int         done_count;  /* workers increment when done */
+    atomic_int         generation;
+    atomic_int         done_count;
     atomic_int         shutdown;
+
+    /* Condition-based wake (idle workers use zero CPU) */
+    pthread_mutex_t    mtx;
+    pthread_cond_t     task_cv;
+    pthread_cond_t     done_cv;
+
+#ifdef __linux__
+    int        big_core_ids[64];
+    int        n_big_cores;
+#endif
 } g_pool;
 
 static void *pool_worker(void *arg) {
     int tid = (int)(intptr_t)arg;
     int my_gen = 0;
 
-    while (!atomic_load(&g_pool.shutdown)) {
-        /* Spin-wait for new task */
-        int gen = atomic_load(&g_pool.generation);
-        if (gen == my_gen) {
-            cpu_relax();
-            continue;
-        }
-        my_gen = gen;
+#ifdef __linux__
+    if (g_pool.n_big_cores > 0)
+        pin_self_to_core(g_pool.big_core_ids[tid % g_pool.n_big_cores]);
+#endif
+
+    while (1) {
+        /* Sleep until new task or shutdown */
+        pthread_mutex_lock(&g_pool.mtx);
+        while (atomic_load(&g_pool.generation) == my_gen
+               && !atomic_load(&g_pool.shutdown))
+            pthread_cond_wait(&g_pool.task_cv, &g_pool.mtx);
+        pthread_mutex_unlock(&g_pool.mtx);
+
+        if (atomic_load(&g_pool.shutdown)) break;
+        my_gen = atomic_load(&g_pool.generation);
 
         /* Execute task */
         g_pool.fn(g_pool.fn_arg, tid, g_pool.num_threads);
 
-        /* Signal completion */
-        atomic_fetch_add(&g_pool.done_count, 1);
+        /* Signal completion; last worker wakes main thread */
+        if (atomic_fetch_add(&g_pool.done_count, 1) + 1 == g_pool.num_threads) {
+            pthread_mutex_lock(&g_pool.mtx);
+            pthread_cond_signal(&g_pool.done_cv);
+            pthread_mutex_unlock(&g_pool.mtx);
+        }
     }
     return NULL;
 }
@@ -155,31 +164,32 @@ void ops_thread_pool_init(int num_threads) {
     atomic_store(&g_pool.generation, 0);
     atomic_store(&g_pool.done_count, 0);
     atomic_store(&g_pool.shutdown, 0);
+    pthread_mutex_init(&g_pool.mtx, NULL);
+    pthread_cond_init(&g_pool.task_cv, NULL);
+    pthread_cond_init(&g_pool.done_cv, NULL);
     g_pool.active = 1;
+
+#ifdef __linux__
+    g_pool.n_big_cores = detect_p_cores(g_pool.big_core_ids, 64);
+#endif
 
     for (int i = 0; i < num_threads; i++) {
         pthread_create(&g_pool.threads[i], NULL, pool_worker, (void *)(intptr_t)i);
     }
-
-    /* Pin threads to P-cores on hybrid CPUs */
-#ifdef __linux__
-    int p_cores[64];
-    int n_pcores = detect_p_cores(p_cores, 64);
-    for (int i = 0; i < num_threads; i++) {
-        int core = p_cores[i % n_pcores];
-        pin_thread_to_core(g_pool.threads[i], core);
-    }
-#endif
 }
 
 void ops_thread_pool_shutdown(void) {
     if (!g_pool.active) return;
+    pthread_mutex_lock(&g_pool.mtx);
     atomic_store(&g_pool.shutdown, 1);
-    /* Post a dummy task to wake up spinners */
-    atomic_fetch_add(&g_pool.generation, 1);
+    pthread_cond_broadcast(&g_pool.task_cv);
+    pthread_mutex_unlock(&g_pool.mtx);
     for (int i = 0; i < g_pool.num_threads; i++) {
         pthread_join(g_pool.threads[i], NULL);
     }
+    pthread_mutex_destroy(&g_pool.mtx);
+    pthread_cond_destroy(&g_pool.task_cv);
+    pthread_cond_destroy(&g_pool.done_cv);
     free(g_pool.threads);
     g_pool.active = 0;
 }
@@ -187,19 +197,22 @@ void ops_thread_pool_shutdown(void) {
 /* Dispatch work to thread pool and wait for completion */
 static void pool_dispatch(pool_fn fn, void *arg) {
     if (!g_pool.active) {
-        /* No pool: run single-threaded */
         fn(arg, 0, 1);
         return;
     }
     g_pool.fn = fn;
     g_pool.fn_arg = arg;
     atomic_store(&g_pool.done_count, 0);
-    atomic_fetch_add(&g_pool.generation, 1);
 
-    /* Wait for all workers to finish */
-    while (atomic_load(&g_pool.done_count) < g_pool.num_threads) {
-        cpu_relax();
-    }
+    /* Wake all workers */
+    pthread_mutex_lock(&g_pool.mtx);
+    atomic_fetch_add(&g_pool.generation, 1);
+    pthread_cond_broadcast(&g_pool.task_cv);
+
+    /* Wait for completion */
+    while (atomic_load(&g_pool.done_count) < g_pool.num_threads)
+        pthread_cond_wait(&g_pool.done_cv, &g_pool.mtx);
+    pthread_mutex_unlock(&g_pool.mtx);
 }
 
 /* ============================================================================
@@ -213,18 +226,30 @@ void rms_norm(
     int          size,
     float        eps
 ) {
-    /* Compute mean of squares */
-    float sum_sq = 0.0f;
-    for (int i = 0; i < size; i++) {
-        float v = input[i];
-        sum_sq += v * v;
+#ifdef USE_NEON
+    float32x4_t vsum = vdupq_n_f32(0.0f);
+    int i = 0;
+    for (; i + 4 <= size; i += 4) {
+        float32x4_t v = vld1q_f32(input + i);
+        vsum = vfmaq_f32(vsum, v, v);
     }
+    float sum_sq = vaddvq_f32(vsum);
+    for (; i < size; i++) sum_sq += input[i] * input[i];
     float inv_rms = 1.0f / sqrtf(sum_sq / (float)size + eps);
-
-    /* Full f32 precision — no bf16 truncation in inference */
-    for (int i = 0; i < size; i++) {
-        output[i] = input[i] * inv_rms * weight[i];
+    float32x4_t vinv = vdupq_n_f32(inv_rms);
+    i = 0;
+    for (; i + 4 <= size; i += 4) {
+        float32x4_t vin = vld1q_f32(input + i);
+        float32x4_t vw  = vld1q_f32(weight + i);
+        vst1q_f32(output + i, vmulq_f32(vmulq_f32(vin, vinv), vw));
     }
+    for (; i < size; i++) output[i] = input[i] * inv_rms * weight[i];
+#else
+    float sum_sq = 0.0f;
+    for (int i = 0; i < size; i++) sum_sq += input[i] * input[i];
+    float inv_rms = 1.0f / sqrtf(sum_sq / (float)size + eps);
+    for (int i = 0; i < size; i++) output[i] = input[i] * inv_rms * weight[i];
+#endif
 }
 
 void rms_norm_inplace(
@@ -233,16 +258,30 @@ void rms_norm_inplace(
     int          size,
     float        eps
 ) {
-    float sum_sq = 0.0f;
-    for (int i = 0; i < size; i++) {
-        float v = data[i];
-        sum_sq += v * v;
+#ifdef USE_NEON
+    float32x4_t vsum = vdupq_n_f32(0.0f);
+    int i = 0;
+    for (; i + 4 <= size; i += 4) {
+        float32x4_t v = vld1q_f32(data + i);
+        vsum = vfmaq_f32(vsum, v, v);
     }
+    float sum_sq = vaddvq_f32(vsum);
+    for (; i < size; i++) sum_sq += data[i] * data[i];
     float inv_rms = 1.0f / sqrtf(sum_sq / (float)size + eps);
-
-    for (int i = 0; i < size; i++) {
-        data[i] = data[i] * inv_rms * weight[i];
+    float32x4_t vinv = vdupq_n_f32(inv_rms);
+    i = 0;
+    for (; i + 4 <= size; i += 4) {
+        float32x4_t vd = vld1q_f32(data + i);
+        float32x4_t vw = vld1q_f32(weight + i);
+        vst1q_f32(data + i, vmulq_f32(vmulq_f32(vd, vinv), vw));
     }
+    for (; i < size; i++) data[i] = data[i] * inv_rms * weight[i];
+#else
+    float sum_sq = 0.0f;
+    for (int i = 0; i < size; i++) sum_sq += data[i] * data[i];
+    float inv_rms = 1.0f / sqrtf(sum_sq / (float)size + eps);
+    for (int i = 0; i < size; i++) data[i] = data[i] * inv_rms * weight[i];
+#endif
 }
 
 /* ============================================================================
@@ -461,6 +500,11 @@ static void matmul_pool_fn(void *arg, int thread_id, int num_threads) {
     if (pr_end > quarter) pr_end = quarter;
 
     for (int pr = pr_start; pr < pr_end; pr++) {
+        if (pr + 1 < pr_end) {
+            const uint8_t *next = t->weight_packed + (size_t)(pr + 1) * t->K;
+            __builtin_prefetch(next, 0, 1);
+            __builtin_prefetch(next + 64, 0, 1);
+        }
         const uint8_t *w_row = t->weight_packed + (size_t)pr * t->K;
         float out4[4];
         matmul_4neurons(t->input_q, w_row, t->K, t->dequant_scale, out4);
@@ -488,27 +532,72 @@ void ternary_matmul(
      * 3. Multi-threaded across output neurons
      * 4. Single dequant at the end: output = acc / (input_scale * weight_scale)
      */
-    int8_t *input_q = (int8_t *)malloc((size_t)K * sizeof(int8_t));
+    static int8_t *s_input_q = NULL;
+    static int s_input_q_cap = 0;
+    if (K > s_input_q_cap) {
+        free(s_input_q);
+        s_input_q = (int8_t *)malloc((size_t)K * sizeof(int8_t));
+        s_input_q_cap = K;
+    }
+    int8_t *input_q = s_input_q;
 
     for (int m = 0; m < M; m++) {
         const float *inp_row = input + m * K;
 
         /* Step 1: Activation quantization (per-token absmax) */
+#ifdef USE_NEON
+        float32x4_t vmax = vdupq_n_f32(0.0f);
+        int k = 0;
+        for (; k + 4 <= K; k += 4) {
+            float32x4_t v = vld1q_f32(inp_row + k);
+            vmax = vmaxq_f32(vmax, vabsq_f32(v));
+        }
+        float abs_max = vmaxvq_f32(vmax);
+        for (; k < K; k++) {
+            float a = fabsf(inp_row[k]);
+            if (a > abs_max) abs_max = a;
+        }
+#else
         float abs_max = 0.0f;
         for (int k = 0; k < K; k++) {
             float a = fabsf(inp_row[k]);
             if (a > abs_max) abs_max = a;
         }
+#endif
         if (abs_max < 1e-5f) abs_max = 1e-5f;
         float input_scale = 127.0f / abs_max;
 
-        /* Pre-quantize entire input row to int8 */
+        /* Pre-quantize: NEON round-to-nearest (vrndnq = rintf) */
+#ifdef USE_NEON
+        {
+            float32x4_t vscale = vdupq_n_f32(input_scale);
+            float32x4_t vlo = vdupq_n_f32(-128.0f);
+            float32x4_t vhi = vdupq_n_f32(127.0f);
+            k = 0;
+            for (; k + 8 <= K; k += 8) {
+                float32x4_t a = vmulq_f32(vld1q_f32(inp_row + k), vscale);
+                float32x4_t b = vmulq_f32(vld1q_f32(inp_row + k + 4), vscale);
+                a = vminq_f32(vmaxq_f32(vrndnq_f32(a), vlo), vhi);
+                b = vminq_f32(vmaxq_f32(vrndnq_f32(b), vlo), vhi);
+                int16x4_t sa = vmovn_s32(vcvtq_s32_f32(a));
+                int16x4_t sb = vmovn_s32(vcvtq_s32_f32(b));
+                vst1_s8(input_q + k, vmovn_s16(vcombine_s16(sa, sb)));
+            }
+            for (; k < K; k++) {
+                float x_q = rintf(inp_row[k] * input_scale);
+                if (x_q < -128.0f) x_q = -128.0f;
+                if (x_q > 127.0f) x_q = 127.0f;
+                input_q[k] = (int8_t)x_q;
+            }
+        }
+#else
         for (int k = 0; k < K; k++) {
             float x_q = rintf(inp_row[k] * input_scale);
             if (x_q < -128.0f) x_q = -128.0f;
             if (x_q > 127.0f) x_q = 127.0f;
             input_q[k] = (int8_t)x_q;
         }
+#endif
 
         float dequant_scale = 1.0f / (input_scale * scale);
         float *out_row = output + m * N;
@@ -526,7 +615,6 @@ void ternary_matmul(
         pool_dispatch(matmul_pool_fn, &task);
     }
 
-    free(input_q);
 }
 
 /* ============================================================================
@@ -657,53 +745,34 @@ void elemwise_add(
  * RoPE
  * ============================================================================ */
 
-void rope_per_head(
-    float       *data,          /* (seq_len, head_dim) */
-    const int   *position_ids,  /* (seq_len) */
-    int          seq_len,
-    int          head_dim,
-    float        theta
-) {
-    /* Split-half RoPE (Qwen3 rotate_half convention):
-     * pairs (dim[i], dim[i+half]) instead of interleaved (2i, 2i+1). */
+/* Pre-computed inv_freq table (eliminates 92K powf calls per token) */
+static float *g_rope_inv_freq = NULL;
+static int g_rope_inv_freq_dim = 0;
+static float g_rope_inv_freq_theta = 0.0f;
+
+static void rope_ensure_freqs(int head_dim, float theta) {
+    if (g_rope_inv_freq && g_rope_inv_freq_dim == head_dim
+        && g_rope_inv_freq_theta == theta) return;
     int half = head_dim / 2;
-    for (int pos = 0; pos < seq_len; pos++) {
-        int pos_id = position_ids[pos];
-        float *row = data + pos * head_dim;
-
-        for (int i = 0; i < half; i++) {
-            float freq = powf(theta, -2.0f * (float)i / (float)head_dim);
-            float angle = (float)pos_id * freq;
-            float c = cosf(angle);
-            float s = sinf(angle);
-
-            float x = row[i];
-            float y = row[i + half];
-            row[i]        = x * c - y * s;
-            row[i + half] = x * s + y * c;
-        }
+    free(g_rope_inv_freq);
+    g_rope_inv_freq = (float *)malloc(half * sizeof(float));
+    for (int i = 0; i < half; i++) {
+        g_rope_inv_freq[i] = powf(theta, -2.0f * (float)i / (float)head_dim);
     }
+    g_rope_inv_freq_dim = head_dim;
+    g_rope_inv_freq_theta = theta;
 }
 
-void rope(
-    float       *q,             /* (seq_len, num_heads * head_dim) */
-    float       *k,             /* (seq_len, num_kv_heads * head_dim) or NULL */
-    const int   *position_ids,
-    int          seq_len,
-    int          num_heads,
-    int          head_dim,
-    float        theta
-) {
-    /* Split-half RoPE (Qwen3 rotate_half convention):
-     * pairs (dim[i], dim[i+half]) instead of interleaved (2i, 2i+1). */
+static void rope_apply(float *data, const int *position_ids,
+                        int seq_len, int num_heads, int head_dim,
+                        const float *inv_freq) {
     int half = head_dim / 2;
     for (int h = 0; h < num_heads; h++) {
         for (int pos = 0; pos < seq_len; pos++) {
-            float *row = q + pos * num_heads * head_dim + h * head_dim;
+            float *row = data + pos * num_heads * head_dim + h * head_dim;
             int pos_id = position_ids[pos];
             for (int i = 0; i < half; i++) {
-                float freq = powf(theta, -2.0f * (float)i / (float)head_dim);
-                float angle = (float)pos_id * freq;
+                float angle = (float)pos_id * inv_freq[i];
                 float c = cosf(angle);
                 float s = sinf(angle);
                 float x = row[i];
@@ -713,26 +782,32 @@ void rope(
             }
         }
     }
-    /* K: separate call with num_kv_heads (caller passes k with correct num_heads) */
+}
+
+void rope_per_head(
+    float       *data,
+    const int   *position_ids,
+    int          seq_len,
+    int          head_dim,
+    float        theta
+) {
+    rope_ensure_freqs(head_dim, theta);
+    rope_apply(data, position_ids, seq_len, 1, head_dim, g_rope_inv_freq);
+}
+
+void rope(
+    float       *q,
+    float       *k,
+    const int   *position_ids,
+    int          seq_len,
+    int          num_heads,
+    int          head_dim,
+    float        theta
+) {
+    rope_ensure_freqs(head_dim, theta);
+    rope_apply(q, position_ids, seq_len, num_heads, head_dim, g_rope_inv_freq);
     if (k != NULL) {
-        /* Note: when k is passed, num_heads param should be num_kv_heads */
-        /* This is a limitation — caller should call rope separately for K */
-        for (int h = 0; h < num_heads; h++) {
-            for (int pos = 0; pos < seq_len; pos++) {
-                float *row = k + pos * num_heads * head_dim + h * head_dim;
-                int pos_id = position_ids[pos];
-                for (int i = 0; i < half; i++) {
-                    float freq = powf(theta, -2.0f * (float)i / (float)head_dim);
-                    float angle = (float)pos_id * freq;
-                    float c = cosf(angle);
-                    float s = sinf(angle);
-                    float x = row[i];
-                    float y = row[i + half];
-                    row[i]        = x * c - y * s;
-                    row[i + half] = x * s + y * c;
-                }
-            }
-        }
+        rope_apply(k, position_ids, seq_len, num_heads, head_dim, g_rope_inv_freq);
     }
 }
 
@@ -811,9 +886,15 @@ void gqa_attention_causal(
     int kv_groups = num_heads / num_kv_heads;
     float scale = 1.0f / sqrtf((float)head_dim);
 
-    /* Temp buffer for scores (max kv_seq_len) */
-    float *scores = (float *)malloc((size_t)kv_seq_len * sizeof(float));
-    int base_pos = kv_seq_len - q_seq_len;  /* global pos offset for Q */
+    static float *s_scores = NULL;
+    static int s_scores_cap = 0;
+    if (kv_seq_len > s_scores_cap) {
+        free(s_scores);
+        s_scores = (float *)malloc((size_t)kv_seq_len * sizeof(float));
+        s_scores_cap = kv_seq_len;
+    }
+    float *scores = s_scores;
+    int base_pos = kv_seq_len - q_seq_len;
 
     for (int i = 0; i < q_seq_len; i++) {
         for (int h = 0; h < num_heads; h++) {
@@ -825,10 +906,17 @@ void gqa_attention_causal(
             /* Compute scores Q[i,h,:] · K[j,kv_h,:] / sqrt(d) for j <= q_global */
             for (int j = 0; j <= q_global && j < kv_seq_len; j++) {
                 const float *k_j = K + j * num_kv_heads * head_dim + kv_h * head_dim;
+#ifdef USE_NEON
+                float32x4_t vdot = vdupq_n_f32(0.0f);
+                int d = 0;
+                for (; d + 4 <= head_dim; d += 4)
+                    vdot = vfmaq_f32(vdot, vld1q_f32(q_ih + d), vld1q_f32(k_j + d));
+                float dot = vaddvq_f32(vdot);
+                for (; d < head_dim; d++) dot += q_ih[d] * k_j[d];
+#else
                 float dot = 0.0f;
-                for (int d = 0; d < head_dim; d++) {
-                    dot += q_ih[d] * k_j[d];
-                }
+                for (int d = 0; d < head_dim; d++) dot += q_ih[d] * k_j[d];
+#endif
                 scores[j] = dot * scale;
             }
 
@@ -842,17 +930,31 @@ void gqa_attention_causal(
 
             /* Output: sum_j( attn[j] * V[j,kv_h,:] ) */
             float *out_ih = output + i * num_heads * head_dim + h * head_dim;
+#ifdef USE_NEON
+            {
+                int d = 0;
+                for (; d + 4 <= head_dim; d += 4)
+                    vst1q_f32(out_ih + d, vdupq_n_f32(0.0f));
+                for (; d < head_dim; d++) out_ih[d] = 0.0f;
+            }
+            for (int j = 0; j <= q_global && j < kv_seq_len; j++) {
+                const float *v_j = V + j * num_kv_heads * head_dim + kv_h * head_dim;
+                float32x4_t va = vdupq_n_f32(scores[j]);
+                int d = 0;
+                for (; d + 4 <= head_dim; d += 4) {
+                    float32x4_t vo = vld1q_f32(out_ih + d);
+                    vst1q_f32(out_ih + d, vfmaq_f32(vo, va, vld1q_f32(v_j + d)));
+                }
+                for (; d < head_dim; d++) out_ih[d] += scores[j] * v_j[d];
+            }
+#else
             for (int d = 0; d < head_dim; d++) out_ih[d] = 0.0f;
-
             for (int j = 0; j <= q_global && j < kv_seq_len; j++) {
                 const float *v_j = V + j * num_kv_heads * head_dim + kv_h * head_dim;
                 float a = scores[j];
-                for (int d = 0; d < head_dim; d++) {
-                    out_ih[d] += a * v_j[d];
-                }
+                for (int d = 0; d < head_dim; d++) out_ih[d] += a * v_j[d];
             }
+#endif
         }
     }
-
-    free(scores);
 }
