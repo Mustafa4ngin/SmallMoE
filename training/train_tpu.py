@@ -13,8 +13,7 @@ Architecture (v4-32 = 4 hosts × 8 chips = 32 chips total):
 
 Launch (run on worker 0 only — SPMD manages all chips from single process):
     gcloud compute tpus tpu-vm ssh $TPU_NAME --worker=0 --zone=$ZONE \\
-        --command="cd ~/gwentobitnet && PJRT_DEVICE=TPU python3 training/train_tpu.py \\
-        --training-config configs/pretrain_config.json --wandb"
+        --command='cd ~/gwentobitnet && PJRT_DEVICE=TPU python3 training/train_tpu.py --training-config configs/pretrain_config.json'
 """
 
 import os
