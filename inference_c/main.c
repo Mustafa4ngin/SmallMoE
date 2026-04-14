@@ -130,6 +130,9 @@ static void usage(const char *prog) {
         "  --seed INT         Random seed (default: time-based)\n"
         "  --think            Enable thinking mode (default: off)\n"
         "  --no-chat-template Raw completion (no ChatML wrapping)\n"
+        "  --tq-cache         Use TurboQuant compressed KV cache\n"
+        "  --tq-bits N        TQ quantization bits (default 4)\n"
+        "  --tq-recent N      TQ full-precision recent tokens (default 64)\n"
         "  --help             Show this help\n",
         prog);
 }
@@ -147,6 +150,9 @@ int main(int argc, char **argv) {
     float top_p = 0.9f;
     int top_k = 40;
     unsigned int seed = 0;
+    int use_tq_cache = 0;
+    int tq_bits = 4;
+    int tq_recent = 64;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) {
@@ -173,6 +179,12 @@ int main(int argc, char **argv) {
             enable_thinking = 1;
         } else if (strcmp(argv[i], "--no-chat-template") == 0) {
             use_chat_template = 0;
+        } else if (strcmp(argv[i], "--tq-cache") == 0) {
+            use_tq_cache = 1;
+        } else if (strcmp(argv[i], "--tq-bits") == 0 && i + 1 < argc) {
+            tq_bits = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--tq-recent") == 0 && i + 1 < argc) {
+            tq_recent = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--help") == 0) {
             usage(argv[0]);
             return 0;
@@ -216,8 +228,27 @@ int main(int argc, char **argv) {
 
     /* KV cache */
     KVCache cache;
-    kv_cache_init(&cache, cfg.num_layers, max_context,
-                  cfg.num_key_value_heads, cfg.head_dim);
+    KVCache *cache_ptr = NULL;
+    TQKVCache tq_cache;
+    TQKVCache *tq_cache_ptr = NULL;
+
+    if (use_tq_cache) {
+        tq_cache_init(&tq_cache, cfg.num_layers, max_context,
+                      cfg.num_key_value_heads, cfg.head_dim, tq_bits, tq_recent);
+        tq_cache_ptr = &tq_cache;
+        size_t mem = tq_cache_mem_size(cfg.num_layers, max_context,
+                                        cfg.num_key_value_heads, cfg.head_dim,
+                                        tq_bits, tq_recent);
+        fprintf(stderr, "TQ KV cache: %d-bit, keep_recent=%d (%.1f MB)\n",
+                tq_bits, tq_recent, mem / 1048576.0);
+    } else {
+        kv_cache_init(&cache, cfg.num_layers, max_context,
+                      cfg.num_key_value_heads, cfg.head_dim);
+        cache_ptr = &cache;
+        size_t mem = kv_cache_mem_size(cfg.num_layers, max_context,
+                                        cfg.num_key_value_heads, cfg.head_dim);
+        fprintf(stderr, "KV cache: f32 (%.1f MB)\n", mem / 1048576.0);
+    }
 
     /* Sampling params */
     SampleParams sparams;
@@ -249,7 +280,8 @@ int main(int argc, char **argv) {
             if (strcmp(input_buf, "quit") == 0 || strcmp(input_buf, "exit") == 0) break;
 
             /* Reset cache for each turn (no multi-turn for now) */
-            kv_cache_reset(&cache);
+            if (use_tq_cache) tq_cache_reset(&tq_cache);
+            else kv_cache_reset(&cache);
 
             /* Build prompt */
             int prompt_len;
@@ -274,8 +306,8 @@ int main(int argc, char **argv) {
 
             int gen_len = model_generate_ex(&model, prompt_ids, prompt_len,
                                              output_ids, max_new_tokens,
-                                             &cache, &sparams,
-                                             stream_callback, &ss);
+                                             cache_ptr, tq_cache_ptr,
+                                             &sparams, stream_callback, &ss);
 
             struct timespec t_end;
             clock_gettime(CLOCK_MONOTONIC, &t_end);
@@ -313,8 +345,8 @@ int main(int argc, char **argv) {
 
         int gen_len = model_generate_ex(&model, prompt_ids, prompt_len,
                                          output_ids, max_new_tokens,
-                                         &cache, &sparams,
-                                         stream_callback, &ss);
+                                         cache_ptr, tq_cache_ptr,
+                                         &sparams, stream_callback, &ss);
 
         struct timespec t_end;
         clock_gettime(CLOCK_MONOTONIC, &t_end);
@@ -329,7 +361,8 @@ int main(int argc, char **argv) {
     /* Cleanup */
     free(prompt_ids);
     free(output_ids);
-    kv_cache_free(&cache);
+    if (use_tq_cache) tq_cache_free(&tq_cache);
+    else kv_cache_free(&cache);
     model_free(&model);
     tokenizer_free(&tok);
     ops_thread_pool_shutdown();

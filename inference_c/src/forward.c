@@ -73,6 +73,7 @@ static void layer_forward(Layer *layer, const Config *cfg,
                           float *output,
                           int seq_len,
                           KVCache *cache,
+                          TQKVCache *tq_cache,
                           int layer_idx,
                           ForwardBufs *bufs) {
     int h = cfg->hidden_size;
@@ -144,7 +145,7 @@ static void layer_forward(Layer *layer, const Config *cfg,
 
     /* RoPE */
     int *pos_ids = bufs->pos_ids;
-    int base_pos = (cache != NULL) ? cache->seq_len : 0;
+    int base_pos = tq_cache ? tq_cache->seq_len : cache ? cache->seq_len : 0;
     for (int s = 0; s < seq_len; s++) pos_ids[s] = base_pos + s;
     /* Q has heads=32, K has kv_heads=8 — call separately */
     rope(Q, NULL, pos_ids, seq_len, heads, hd, cfg->rope_theta);
@@ -153,11 +154,14 @@ static void layer_forward(Layer *layer, const Config *cfg,
     /* KV cache: append current K,V, then get full cache for attention */
     int kv_len = seq_len;
     const float *K_full = K, *V_full = V;
-    if (cache != NULL) {
+    if (tq_cache != NULL) {
+        tq_cache_append(tq_cache, layer_idx, seq_len, K, V);
+        tq_cache_get(tq_cache, layer_idx, &K_full, &V_full, &kv_len);
+    } else if (cache != NULL) {
         int old_len = cache->seq_len;
         kv_cache_append(cache, layer_idx, seq_len, K, V);
         kv_cache_get(cache, layer_idx, &K_full, &V_full);
-        kv_len = old_len + seq_len;  /* valid length (seq_len may not be incremented yet) */
+        kv_len = old_len + seq_len;
     }
 
     /* GQA attention (uses full cache K/V for autoregressive) */
@@ -239,7 +243,7 @@ static ForwardBufs *g_bufs = NULL;
 static int g_bufs_seq = 0;
 
 void model_forward(Model *m, int *input_ids, int seq_len,
-                   float *logits_out, KVCache *cache) {
+                   float *logits_out, KVCache *cache, TQKVCache *tq_cache) {
     Config *cfg = &m->config;
     int h = cfg->hidden_size;
     int V = cfg->vocab_size;
@@ -266,7 +270,7 @@ void model_forward(Model *m, int *input_ids, int seq_len,
     float *layer_out = (float *)malloc((size_t)seq_len * h * sizeof(float));
     for (int l = 0; l < cfg->num_layers; l++) {
         layer_forward(&m->layers[l], cfg, hidden, layer_out,
-                      seq_len, cache, l, bufs);
+                      seq_len, cache, tq_cache, l, bufs);
         /* Swap buffers */
         float *tmp = hidden;
         hidden = layer_out;
@@ -413,20 +417,21 @@ static int sample_token(float *logits, int vocab_size, SampleParams *params) {
 
 int model_generate(Model *m, int *prompt, int prompt_len,
                    int *output, int max_new_tokens,
-                   KVCache *cache) {
+                   KVCache *cache, TQKVCache *tq_cache) {
     return model_generate_ex(m, prompt, prompt_len, output, max_new_tokens,
-                              cache, NULL, NULL, NULL);
+                              cache, tq_cache, NULL, NULL, NULL);
 }
 
 int model_generate_ex(Model *m, int *prompt, int prompt_len,
                       int *output, int max_new_tokens,
-                      KVCache *cache, SampleParams *params,
+                      KVCache *cache, TQKVCache *tq_cache,
+                      SampleParams *params,
                       token_callback_fn callback, void *cb_data) {
     int V = m->config.vocab_size;
     float *logits = (float *)malloc(V * sizeof(float));
 
     /* Prefill */
-    model_forward(m, prompt, prompt_len, logits, cache);
+    model_forward(m, prompt, prompt_len, logits, cache, tq_cache);
 
     int next_token = sample_token(logits, V, params);
     output[0] = next_token;
@@ -439,7 +444,7 @@ int model_generate_ex(Model *m, int *prompt, int prompt_len,
     /* Decode */
     int gen = 1;
     for (int t = 1; t < max_new_tokens; t++) {
-        model_forward(m, &next_token, 1, logits, cache);
+        model_forward(m, &next_token, 1, logits, cache, tq_cache);
         next_token = sample_token(logits, V, params);
         output[t] = next_token;
         gen++;

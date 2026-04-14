@@ -148,7 +148,7 @@ void config_default(Config *cfg);
  * ============================================================================ */
 
 void model_forward(Model *m, int *input_ids, int seq_len,
-                   float *logits_out, KVCache *cache);
+                   float *logits_out, KVCache *cache, TQKVCache *tq_cache);
 
 /* Sampling parameters */
 typedef struct {
@@ -163,11 +163,12 @@ typedef int (*token_callback_fn)(int token_id, void *user_data);
 
 int  model_generate(Model *m, int *prompt, int prompt_len,
                     int *output, int max_new_tokens,
-                    KVCache *cache);
+                    KVCache *cache, TQKVCache *tq_cache);
 
 int  model_generate_ex(Model *m, int *prompt, int prompt_len,
                        int *output, int max_new_tokens,
-                       KVCache *cache, SampleParams *params,
+                       KVCache *cache, TQKVCache *tq_cache,
+                       SampleParams *params,
                        token_callback_fn callback, void *cb_data);
 
 #endif /* MODEL_H */

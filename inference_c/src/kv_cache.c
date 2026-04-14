@@ -353,6 +353,22 @@ int tq_cache_append(TQKVCache *cache, int layer_idx, int new_len,
             }
             lc->compressed_len++;
 
+            /* Decompress into full buffer (one-time cost per token) */
+            for (int hh = 0; hh < kv_heads; hh++) {
+                tq_dequantize_vector(
+                    lc->indices + (size_t)comp_idx * kv_dim + hh * hd,
+                    lc->norms[comp_idx * kv_heads * 2 + hh],
+                    hd, cache->rotation, cache->centroids,
+                    lc->full_K + (size_t)comp_idx * kv_dim + hh * hd
+                );
+                tq_dequantize_vector(
+                    lc->indices + (size_t)(cache->max_seq_len * kv_dim) + (size_t)comp_idx * kv_dim + hh * hd,
+                    lc->norms[comp_idx * kv_heads * 2 + kv_heads + hh],
+                    hd, cache->rotation, cache->centroids,
+                    lc->full_V + (size_t)comp_idx * kv_dim + hh * hd
+                );
+            }
+
             /* Shift recent buffer left by 1 */
             if (lc->recent_len > 1) {
                 memmove(lc->recent_K, lc->recent_K + kv_dim,
@@ -381,30 +397,9 @@ void tq_cache_get(TQKVCache *cache, int layer_idx,
                   const float **K_out, const float **V_out, int *total_len) {
     TQLayerCache *lc = &cache->layers[layer_idx];
     int kv_dim = cache->num_kv_heads * cache->head_dim;
-    int hd = cache->head_dim;
-    int kv_heads = cache->num_kv_heads;
 
-    int total = lc->compressed_len + lc->recent_len;
-
-    /* Decompress compressed tokens into full buffer */
-    for (int t = 0; t < lc->compressed_len; t++) {
-        for (int h = 0; h < kv_heads; h++) {
-            tq_dequantize_vector(
-                lc->indices + (size_t)t * kv_dim + h * hd,
-                lc->norms[t * kv_heads * 2 + h],
-                hd, cache->rotation, cache->centroids,
-                lc->full_K + (size_t)t * kv_dim + h * hd
-            );
-            tq_dequantize_vector(
-                lc->indices + (size_t)(cache->max_seq_len * kv_dim) + (size_t)t * kv_dim + h * hd,
-                lc->norms[t * kv_heads * 2 + kv_heads + h],
-                hd, cache->rotation, cache->centroids,
-                lc->full_V + (size_t)t * kv_dim + h * hd
-            );
-        }
-    }
-
-    /* Copy recent tokens */
+    /* Compressed tokens already decompressed in full_K/full_V during append.
+     * Only copy current recent tokens into the tail of the full buffer. */
     if (lc->recent_len > 0) {
         memcpy(lc->full_K + (size_t)lc->compressed_len * kv_dim,
                lc->recent_K, (size_t)lc->recent_len * kv_dim * sizeof(float));
@@ -414,7 +409,7 @@ void tq_cache_get(TQKVCache *cache, int layer_idx,
 
     *K_out = lc->full_K;
     *V_out = lc->full_V;
-    *total_len = total;
+    *total_len = lc->compressed_len + lc->recent_len;
 }
 
 size_t tq_cache_mem_size(int num_layers, int max_seq_len,

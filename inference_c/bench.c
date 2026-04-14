@@ -24,15 +24,21 @@ int main(int argc, char **argv) {
     const char *tokenizer_path = NULL;
     int num_tokens = 50;
     int num_threads = NUM_THREADS;
+    int use_tq_cache = 0;
+    int tq_bits = 4;
+    int tq_recent = 64;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--model") == 0 && i+1 < argc) model_path = argv[++i];
         else if (strcmp(argv[i], "--tokenizer") == 0 && i+1 < argc) tokenizer_path = argv[++i];
         else if (strcmp(argv[i], "--tokens") == 0 && i+1 < argc) num_tokens = atoi(argv[++i]);
         else if (strcmp(argv[i], "--threads") == 0 && i+1 < argc) num_threads = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--tq-cache") == 0) use_tq_cache = 1;
+        else if (strcmp(argv[i], "--tq-bits") == 0 && i+1 < argc) tq_bits = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--tq-recent") == 0 && i+1 < argc) tq_recent = atoi(argv[++i]);
     }
     if (!model_path || !tokenizer_path) {
-        fprintf(stderr, "Usage: %s --model PATH --tokenizer PATH [--tokens N] [--threads N]\n", argv[0]);
+        fprintf(stderr, "Usage: %s --model PATH --tokenizer PATH [--tokens N] [--threads N] [--tq-cache]\n", argv[0]);
         return 1;
     }
 
@@ -132,9 +138,25 @@ int main(int argc, char **argv) {
 
     /* KV cache */
     KVCache cache;
-    kv_cache_init(&cache, cfg.num_layers, 2048, cfg.num_key_value_heads, cfg.head_dim);
-    size_t kv_mem = kv_cache_mem_size(cfg.num_layers, 2048, cfg.num_key_value_heads, cfg.head_dim);
-    printf("  KV cache:     %zu MB (2048 context)\n", kv_mem / (1024*1024));
+    KVCache *cache_ptr = NULL;
+    TQKVCache tq_cache;
+    TQKVCache *tq_cache_ptr = NULL;
+
+    if (use_tq_cache) {
+        tq_cache_init(&tq_cache, cfg.num_layers, 2048,
+                      cfg.num_key_value_heads, cfg.head_dim, tq_bits, tq_recent);
+        tq_cache_ptr = &tq_cache;
+        size_t kv_mem = tq_cache_mem_size(cfg.num_layers, 2048,
+                                           cfg.num_key_value_heads, cfg.head_dim,
+                                           tq_bits, tq_recent);
+        printf("  KV cache:     TQ %d-bit, recent=%d, %zu MB (2048 ctx)\n",
+               tq_bits, tq_recent, kv_mem / (1024*1024));
+    } else {
+        kv_cache_init(&cache, cfg.num_layers, 2048, cfg.num_key_value_heads, cfg.head_dim);
+        cache_ptr = &cache;
+        size_t kv_mem = kv_cache_mem_size(cfg.num_layers, 2048, cfg.num_key_value_heads, cfg.head_dim);
+        printf("  KV cache:     f32, %zu MB (2048 context)\n", kv_mem / (1024*1024));
+    }
 
     /* RSS before generation */
     struct rusage ru_before;
@@ -148,7 +170,7 @@ int main(int argc, char **argv) {
     float *logits = (float *)malloc(cfg.vocab_size * sizeof(float));
 
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    model_forward(&model, prompt, prompt_len, logits, &cache);
+    model_forward(&model, prompt, prompt_len, logits, cache_ptr, tq_cache_ptr);
     clock_gettime(CLOCK_MONOTONIC, &t1);
     double prefill_time = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
     printf("  Prompt:       %d tokens\n", prompt_len);
@@ -156,11 +178,13 @@ int main(int argc, char **argv) {
 
     /* Benchmark: decode */
     printf("\n[Benchmark: Decode]\n");
-    kv_cache_reset(&cache);
+    if (use_tq_cache) tq_cache_reset(&tq_cache);
+    else kv_cache_reset(&cache);
 
     int *output = (int *)malloc(num_tokens * sizeof(int));
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    int gen_len = model_generate(&model, prompt, prompt_len, output, num_tokens, &cache);
+    int gen_len = model_generate(&model, prompt, prompt_len, output, num_tokens,
+                                  cache_ptr, tq_cache_ptr);
     clock_gettime(CLOCK_MONOTONIC, &t1);
     double total_time = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
     double decode_time = total_time - prefill_time;
@@ -205,7 +229,8 @@ int main(int argc, char **argv) {
 
     free(logits);
     free(output);
-    kv_cache_free(&cache);
+    if (use_tq_cache) tq_cache_free(&tq_cache);
+    else kv_cache_free(&cache);
     model_free(&model);
     tokenizer_free(&tok);
     ops_thread_pool_shutdown();
