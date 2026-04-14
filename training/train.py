@@ -314,9 +314,8 @@ def train(args):
 
         if (batch_idx + 1) % grad_accum == 0:
             if max_grad_norm > 0:
-                torch.nn.utils.clip_grad_norm_(
-                    model.parameters(), max_grad_norm
-                )
+                trainable = [p for p in model.parameters() if p.requires_grad]
+                torch.nn.utils.clip_grad_norm_(trainable, max_grad_norm)
 
             optimizer.step()
             scheduler.step()
