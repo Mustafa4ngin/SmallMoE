@@ -282,9 +282,6 @@ def train(args):
     optimizer.zero_grad(set_to_none=True)
 
     for batch_idx, batch in enumerate(dataloader):
-        if batch_idx < start_step * grad_accum:
-            continue
-
         input_ids = batch["input_ids"].to(device)
         labels = batch["labels"].to(device)
 
