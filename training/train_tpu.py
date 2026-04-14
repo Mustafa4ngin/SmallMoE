@@ -113,7 +113,7 @@ def train(args):
         print("[INFO] Trying to list available devices...", flush=True)
         try:
             import subprocess
-            result = subprocess.run(["ls", "-la", "/dev/accel*"], capture_output=True, text=True)
+            result = subprocess.run("ls -la /dev/accel*", shell=True, capture_output=True, text=True)
             print(f"[DEBUG] /dev/accel devices: {result.stdout}", flush=True)
         except Exception:
             pass
