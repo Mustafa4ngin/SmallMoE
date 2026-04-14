@@ -104,14 +104,25 @@ def train(args):
     # NOTE: xr.use_spmd() causes SIGABRT with current torch_xla/libtpu versions
     # Runtime is automatically initialized when first XLA tensor is created
 
-    # Auto-detect number of TPU chips on this host (v4-4, v4-8, v4-16, v4-32 all supported)
+    # Auto-detect accessible TPU chips (some VMs have permission issues on certain /dev/accel*)
     accel_devices = sorted(glob.glob("/dev/accel*"))
-    num_chips = len(accel_devices)
-    if num_chips == 0:
+    if not accel_devices:
         raise RuntimeError("No /dev/accel* devices found! Is this a TPU VM?")
-    os.environ.setdefault("TPU_VISIBLE_DEVICES", ",".join(map(str, range(num_chips))))
-    os.environ.setdefault("XLA_FLAGS", f"--xla_force_host_platform_device_count={num_chips}")
-    print(f"[INIT] Detected {num_chips} TPU chips on this host", flush=True)
+
+    accessible = []
+    for dev in accel_devices:
+        try:
+            with open(dev, "rb"):
+                accessible.append(int(dev.replace("/dev/accel", "")))
+        except PermissionError:
+            print(f"[WARN] No permission for {dev}, skipping", flush=True)
+
+    if not accessible:
+        raise RuntimeError("No accessible TPU devices (all gave Operation not permitted)")
+
+    os.environ.setdefault("TPU_VISIBLE_DEVICES", ",".join(map(str, accessible)))
+    os.environ.setdefault("XLA_FLAGS", f"--xla_force_host_platform_device_count={len(accessible)}")
+    print(f"[INIT] Using {len(accessible)} accessible TPU chips: {accessible}", flush=True)
 
     # ---- Import XLA backend for dist.init_process_group -------------------
     import torch_xla.distributed.xla_backend  # noqa: registers 'xla://'
