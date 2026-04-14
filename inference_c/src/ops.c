@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 /*
  * ops.c — Qwen3-8B-BitNet C inference engine
  *
@@ -5,6 +6,7 @@
  */
 
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
@@ -19,6 +21,81 @@
 #include <emmintrin.h>
 #define USE_SSE2 1
 #endif
+
+/* Low-latency spin-wait primitive */
+#if defined(__x86_64__) || defined(__i386__)
+#define cpu_relax() _mm_pause()
+#elif defined(__aarch64__)
+#define cpu_relax() __asm__ __volatile__("yield")
+#else
+#define cpu_relax() ((void)0)
+#endif
+
+/* Thread-to-core pinning (Linux) */
+#ifdef __linux__
+#include <sched.h>
+#include <unistd.h>
+
+/*
+ * Detect P-core IDs on Intel hybrid CPUs (Alder Lake / Raptor Lake).
+ * P-cores expose 2 hyperthreads and report higher max frequency.
+ * Reads /sys/devices/system/cpu/cpuN/cpufreq/cpuinfo_max_freq.
+ * Falls back to sequential IDs if sysfs is unavailable.
+ */
+static int detect_p_cores(int *core_ids, int max_cores) {
+    int ncpus = (int)sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpus <= 0) ncpus = max_cores;
+
+    /* Read max frequency for each CPU */
+    int *freqs = (int *)calloc(ncpus, sizeof(int));
+    int max_freq = 0;
+    for (int i = 0; i < ncpus; i++) {
+        char path[128];
+        snprintf(path, sizeof(path),
+                 "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", i);
+        FILE *f = fopen(path, "r");
+        if (f) {
+            if (fscanf(f, "%d", &freqs[i]) == 1) {
+                if (freqs[i] > max_freq) max_freq = freqs[i];
+            }
+            fclose(f);
+        }
+    }
+
+    if (max_freq == 0) {
+        /* sysfs unavailable — fall back to sequential */
+        free(freqs);
+        int n = ncpus < max_cores ? ncpus : max_cores;
+        for (int i = 0; i < n; i++) core_ids[i] = i;
+        return n;
+    }
+
+    /* P-cores have the highest max_freq; allow 5% tolerance */
+    int threshold = (int)(max_freq * 0.95);
+    int count = 0;
+    for (int i = 0; i < ncpus && count < max_cores; i++) {
+        if (freqs[i] >= threshold) {
+            core_ids[count++] = i;
+        }
+    }
+    free(freqs);
+
+    /* If no cores detected (uniform CPU), use sequential */
+    if (count == 0) {
+        int n = ncpus < max_cores ? ncpus : max_cores;
+        for (int i = 0; i < n; i++) core_ids[i] = i;
+        return n;
+    }
+    return count;
+}
+
+static void pin_thread_to_core(pthread_t thread, int core_id) {
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    CPU_SET(core_id, &cpuset);
+    pthread_setaffinity_np(thread, sizeof(cpu_set_t), &cpuset);
+}
+#endif /* __linux__ */
 
 /* ============================================================================
  * Persistent thread pool
@@ -50,8 +127,7 @@ static void *pool_worker(void *arg) {
         /* Spin-wait for new task */
         int gen = atomic_load(&g_pool.generation);
         if (gen == my_gen) {
-            /* Yield CPU briefly */
-            sched_yield();
+            cpu_relax();
             continue;
         }
         my_gen = gen;
@@ -77,6 +153,16 @@ void ops_thread_pool_init(int num_threads) {
     for (int i = 0; i < num_threads; i++) {
         pthread_create(&g_pool.threads[i], NULL, pool_worker, (void *)(intptr_t)i);
     }
+
+    /* Pin threads to P-cores on hybrid CPUs */
+#ifdef __linux__
+    int p_cores[64];
+    int n_pcores = detect_p_cores(p_cores, 64);
+    for (int i = 0; i < num_threads; i++) {
+        int core = p_cores[i % n_pcores];
+        pin_thread_to_core(g_pool.threads[i], core);
+    }
+#endif
 }
 
 void ops_thread_pool_shutdown(void) {
@@ -105,7 +191,7 @@ static void pool_dispatch(pool_fn fn, void *arg) {
 
     /* Wait for all workers to finish */
     while (atomic_load(&g_pool.done_count) < g_pool.num_threads) {
-        sched_yield();
+        cpu_relax();
     }
 }
 
