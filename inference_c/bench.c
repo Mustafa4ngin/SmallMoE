@@ -204,16 +204,18 @@ int main(int argc, char **argv) {
     int gen_len = model_generate(&model, prompt, prompt_len, output, num_tokens,
                                   cache_ptr, tq_cache_ptr);
     clock_gettime(CLOCK_MONOTONIC, &t1);
-    double total_time = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
-    double decode_time = total_time - prefill_time;
-    double decode_tps = gen_len > 1 ? (gen_len - 1) / decode_time : 0;
+    double gen_total = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
+    /* gen_total includes its own prefill + decode. Estimate decode portion. */
+    double decode_time = gen_total - prefill_time;
+    if (decode_time < 0) decode_time = gen_total * ((double)gen_len / (prompt_len + gen_len));
+    double decode_tps = gen_len > 0 && decode_time > 0 ? gen_len / decode_time : 0;
 
     printf("  Generated:    %d tokens\n", gen_len);
-    printf("  Total time:   %.2fs\n", total_time);
+    printf("  Total time:   %.2fs\n", gen_total);
     printf("  Prefill:      %.3fs\n", prefill_time);
     printf("  Decode:       %.2fs\n", decode_time);
     printf("  Decode speed: %.2f tok/s\n", decode_tps);
-    printf("  Overall:      %.2f tok/s\n", gen_len / total_time);
+    printf("  Overall:      %.2f tok/s\n", gen_len / gen_total);
 
     /* Decode output */
     char decoded[4096];
