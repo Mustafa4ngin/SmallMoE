@@ -9,7 +9,7 @@
 #   Project:  qwen2bitnet
 #   TPU name: gwenbitnet
 #   Zone:     us-central2-b
-#   Type:     v4-32 (4 hosts × 8 chips = 32 chips)
+#   Type:     v4-32 (4 hosts x 4 chips = 16 devices)
 #   User:     m_engin2172
 #
 # Usage:
@@ -56,7 +56,8 @@ setup)
     echo "[1/5] Installing PyTorch/XLA..."
     pip install --upgrade pip
     pip install torch~=2.5.0 torch_xla[tpu]~=2.5.0 \
-        -f https://storage.googleapis.com/libtpu-releases/index.html
+        -f https://storage.googleapis.com/libtpu-releases/index.html \
+        --force-reinstall
 
     # 2. Install project dependencies
     echo "[2/5] Installing project dependencies..."
@@ -109,20 +110,18 @@ print('  ✓ TPU verified')
     ;;
 
 # ============================================================
-# TRAIN — Launch SPMD training (run on all workers via --worker=all)
+# TRAIN -- Launch FSDP training (run on all workers via --worker=all)
 # ============================================================
 train)
     echo "=========================================="
-    echo "GwenBitNet Training — $(hostname)"
+    echo "GwenBitNet Training -- $(hostname)"
     echo "=========================================="
 
     cd "$REPO_DIR"
 
-    # Set environment for SPMD multi-host
     export PJRT_DEVICE=TPU
 
-    # Launch training
-    python training/train_tpu.py \
+    python3 training/train_tpu.py \
         --training-config "$TRAIN_CONFIG" \
         --wandb \
         2>&1 | tee "/tmp/gwenbitnet_train_$(hostname).log"
