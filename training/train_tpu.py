@@ -99,14 +99,19 @@ def train(args):
 
     # ---- Enable SPMD mode (must be before any XLA tensor creation) --------
     import time as _time
+    import glob
     _time.sleep(10)  # Wait for TPU runtime to fully initialize
     # NOTE: xr.use_spmd() causes SIGABRT with current torch_xla/libtpu versions
     # Runtime is automatically initialized when first XLA tensor is created
-    # Force TPU device visibility (fixes Operation not permitted on /dev/accel*)
-    # v4-32 pod has 4 chips per host, need to expose all
-    os.environ.setdefault("TPU_VISIBLE_DEVICES", "0,1,2,3")
-    # Force XLA to recognize 4 chips per host (fixes topology mismatch)
-    os.environ.setdefault("XLA_FLAGS", "--xla_force_host_platform_device_count=4")
+
+    # Auto-detect number of TPU chips on this host (v4-4, v4-8, v4-16, v4-32 all supported)
+    accel_devices = sorted(glob.glob("/dev/accel*"))
+    num_chips = len(accel_devices)
+    if num_chips == 0:
+        raise RuntimeError("No /dev/accel* devices found! Is this a TPU VM?")
+    os.environ.setdefault("TPU_VISIBLE_DEVICES", ",".join(map(str, range(num_chips))))
+    os.environ.setdefault("XLA_FLAGS", f"--xla_force_host_platform_device_count={num_chips}")
+    print(f"[INIT] Detected {num_chips} TPU chips on this host", flush=True)
 
     # ---- Import XLA backend for dist.init_process_group -------------------
     import torch_xla.distributed.xla_backend  # noqa: registers 'xla://'
