@@ -190,22 +190,20 @@ def train(args):
         except ImportError:
             xla_checkpoint = None
 
-        if xla_checkpoint is not None:
-            def make_ckpt_forward(module, orig_fn):
-                def ckpt_forward(*fwd_args, **fwd_kwargs):
-                    if module.training:
-                        return xla_checkpoint(orig_fn, *fwd_args, **fwd_kwargs)
-                    return orig_fn(*fwd_args, **fwd_kwargs)
-                return ckpt_forward
-        else:
-            def make_ckpt_forward(module, orig_fn):
-                def ckpt_forward(*fwd_args, **fwd_kwargs):
-                    if module.training:
+        def make_ckpt_forward(module, orig_fn):
+            def ckpt_forward(*fwd_args, **fwd_kwargs):
+                if module.training:
+                    # XLA checkpoint doesn't support kwargs - wrap fn to bake them in
+                    def fn_no_kwargs(*a):
+                        return orig_fn(*a, **fwd_kwargs)
+                    if xla_checkpoint is not None:
+                        return xla_checkpoint(fn_no_kwargs, *fwd_args)
+                    else:
                         return torch.utils.checkpoint.checkpoint(
-                            orig_fn, *fwd_args, use_reentrant=True, **fwd_kwargs
+                            fn_no_kwargs, *fwd_args, use_reentrant=True
                         )
-                    return orig_fn(*fwd_args, **fwd_kwargs)
-                return ckpt_forward
+                return orig_fn(*fwd_args, **fwd_kwargs)
+            return ckpt_forward
 
         for layer in model.model.layers:
             layer.forward = make_ckpt_forward(layer, layer.forward)
