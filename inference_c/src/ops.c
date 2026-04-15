@@ -12,6 +12,7 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <dlfcn.h>
+#include <stdint.h>
 #include "ops.h"
 
 /* ============================================================================
@@ -1291,6 +1292,7 @@ int ternary_matmul_cl(const float *input, const uint8_t *weight_packed, float sc
     cl_int err = 0;
     int quarter = N / 4;
     size_t w_bytes = (size_t)quarter * K;
+    cl_mem cl_w = NULL;
 
     /* Grow-only persistent input buffer */
     if (K > g_cl_input_cap) {
@@ -1308,7 +1310,7 @@ int ternary_matmul_cl(const float *input, const uint8_t *weight_packed, float sc
     }
 
     /* Weight buffer: CL_MEM_USE_HOST_PTR avoids copy on UMA (shared memory) */
-    cl_mem cl_w = clCreateBuffer(g_cl_ctx, CL_MEM_READ_ONLY | 0x8 /*CL_MEM_USE_HOST_PTR*/,
+    cl_w = clCreateBuffer(g_cl_ctx, CL_MEM_READ_ONLY | 0x8 /*CL_MEM_USE_HOST_PTR*/,
                                   w_bytes, (void*)weight_packed, &err);
     if (err != CL_SUCCESS) goto cpu_fallback;
 

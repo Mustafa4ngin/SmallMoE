@@ -133,6 +133,7 @@ static void usage(const char *prog) {
         "  --tq-cache         Use TurboQuant compressed KV cache\n"
         "  --tq-bits N        TQ quantization bits (default 4)\n"
         "  --tq-recent N      TQ full-precision recent tokens (default 64)\n"
+        "  --gpu              Enable OpenCL GPU acceleration (experimental)\n"
         "  --help             Show this help\n",
         prog);
 }
@@ -153,6 +154,7 @@ int main(int argc, char **argv) {
     int use_tq_cache = 0;
     int tq_bits = 4;
     int tq_recent = 64;
+    int use_gpu = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) {
@@ -185,6 +187,8 @@ int main(int argc, char **argv) {
             tq_bits = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--tq-recent") == 0 && i + 1 < argc) {
             tq_recent = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--gpu") == 0) {
+            use_gpu = 1;
         } else if (strcmp(argv[i], "--help") == 0) {
             usage(argv[0]);
             return 0;
@@ -219,7 +223,7 @@ int main(int argc, char **argv) {
     Config cfg;
     config_default(&cfg);
     ops_thread_pool_init(NUM_THREADS);
-    ops_opencl_init();  /* Mali-G610 GPU acceleration */
+    if (use_gpu) ops_opencl_init();
 
     /* Model */
     fprintf(stderr, "Loading model...\n");
