@@ -15,7 +15,7 @@
 #include "src/ops.h"
 
 #ifndef NUM_THREADS
-#define NUM_THREADS 4
+#define NUM_THREADS 6  /* 6-8 good for modern phones; override with -DNUM_THREADS=N */
 #endif
 
 /* ============================================================================
@@ -74,7 +74,7 @@ static int stream_callback(int token_id, void *user_data) {
         int len = tokenizer_decode(st->tok, &token_id, 1, buf, sizeof(buf));
         if (len > 0) {
             fwrite(buf, 1, len, stdout);
-            fflush(stdout);
+            if ((st->count % 8) == 0) fflush(stdout);  /* reduce flush overhead on Android */
         }
     }
     return 0;

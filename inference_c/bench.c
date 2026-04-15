@@ -16,7 +16,7 @@
 #include "src/ops.h"
 
 #ifndef NUM_THREADS
-#define NUM_THREADS 4
+#define NUM_THREADS 6  /* phones: 6-8 threads */
 #endif
 
 int main(int argc, char **argv) {

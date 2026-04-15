@@ -46,6 +46,10 @@
  * Falls back to sequential IDs if sysfs is unavailable.
  */
 static int detect_p_cores(int *core_ids, int max_cores) {
+#ifdef __ANDROID__
+    (void)core_ids; (void)max_cores;
+    return 0;  /* Android: /sys cpufreq restricted or absent; let scheduler handle big.LITTLE */
+#endif
     int ncpus = (int)sysconf(_SC_NPROCESSORS_ONLN);
     if (ncpus <= 0) ncpus = max_cores;
 
@@ -88,7 +92,9 @@ static void pin_self_to_core(int core_id) {
     cpu_set_t cpuset;
     CPU_ZERO(&cpuset);
     CPU_SET(core_id, &cpuset);
-    sched_setaffinity(0, sizeof(cpu_set_t), &cpuset);
+    if (sched_setaffinity(0, sizeof(cpu_set_t), &cpuset) != 0) {
+        /* Ignore EPERM on Android (sandbox) or other errors; scheduler will handle */
+    }
 }
 #endif /* __linux__ */
 
@@ -567,7 +573,7 @@ void ternary_matmul(
         if (abs_max < 1e-5f) abs_max = 1e-5f;
         float input_scale = 127.0f / abs_max;
 
-        /* Pre-quantize: NEON round-to-nearest (vrndnq = rintf) */
+        /* Pre-quantize: NEON round-to-nearest (vrndnq_f32 is baseline AArch64) */
 #ifdef USE_NEON
         {
             float32x4_t vscale = vdupq_n_f32(input_scale);

@@ -507,3 +507,29 @@ class StreamingTextDataset(IterableDataset):
                     "input_ids": torch.tensor(chunk[:-1], dtype=torch.long),
                     "labels": torch.tensor(chunk[1:], dtype=torch.long),
                 }
+
+
+
+class SyntheticDataset(IterableDataset):
+    """Simple synthetic dataset for testing training pipeline without downloads.
+
+    Generates random token sequences. Useful for verifying model, loss, backward,
+    optimizer, and checkpointing work correctly before using real data.
+    """
+
+    def __init__(self, tokenizer, seq_len: int = 2048, vocab_size: int = 151936,
+                 num_samples: int = 10000, seed: int = 42):
+        self.tokenizer = tokenizer
+        self.seq_len = seq_len
+        self.vocab_size = vocab_size
+        self.num_samples = num_samples
+        self.seed = seed
+
+    def __iter__(self):
+        rng = random.Random(self.seed)
+        for _ in range(self.num_samples):
+            tokens = [rng.randint(1, self.vocab_size - 1) for _ in range(self.seq_len + 1)]
+            yield {
+                "input_ids": torch.tensor(tokens[:-1], dtype=torch.long),
+                "labels": torch.tensor(tokens[1:], dtype=torch.long),
+            }

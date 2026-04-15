@@ -204,6 +204,15 @@ def train(args):
             max_len=seq_len,
             seed=42,
         )
+    elif stage == "synthetic":
+        from training.data import SyntheticDataset
+        dataset = SyntheticDataset(
+            tokenizer=tokenizer,
+            seq_len=seq_len,
+            num_samples=train_cfg.get("num_synthetic_samples", 1000),
+            seed=42,
+        )
+        print("[SYNTHETIC] Using random token dataset for quick training test")
     else:
         dataset = StreamingTextDataset(
             tokenizer=tokenizer,
@@ -245,7 +254,7 @@ def train(args):
         ckpt_path = Path(args.resume_checkpoint) / "checkpoint.pt"
         if ckpt_path.exists():
             ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
-            model.load_state_dict(ckpt["model_state_dict"])
+            model.load_state_dict(ckpt["model_state_dict"], strict=False)
             optimizer.load_state_dict(ckpt["optimizer_state_dict"])
             scheduler.load_state_dict(ckpt["scheduler_state_dict"])
             start_step = ckpt.get("global_step", 0)
