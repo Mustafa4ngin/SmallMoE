@@ -185,14 +185,27 @@ def train(args):
 
     # ---- Gradient checkpointing -------------------------------------------
     if use_grad_ckpt:
-        def make_ckpt_forward(module, orig_fn):
-            def ckpt_forward(*fwd_args, **fwd_kwargs):
-                if module.training:
-                    return torch.utils.checkpoint.checkpoint(
-                        orig_fn, *fwd_args, use_reentrant=False, **fwd_kwargs
-                    )
-                return orig_fn(*fwd_args, **fwd_kwargs)
-            return ckpt_forward
+        try:
+            from torch_xla.utils.checkpoint import checkpoint as xla_checkpoint
+        except ImportError:
+            xla_checkpoint = None
+
+        if xla_checkpoint is not None:
+            def make_ckpt_forward(module, orig_fn):
+                def ckpt_forward(*fwd_args, **fwd_kwargs):
+                    if module.training:
+                        return xla_checkpoint(orig_fn, *fwd_args, **fwd_kwargs)
+                    return orig_fn(*fwd_args, **fwd_kwargs)
+                return ckpt_forward
+        else:
+            def make_ckpt_forward(module, orig_fn):
+                def ckpt_forward(*fwd_args, **fwd_kwargs):
+                    if module.training:
+                        return torch.utils.checkpoint.checkpoint(
+                            orig_fn, *fwd_args, use_reentrant=True, **fwd_kwargs
+                        )
+                    return orig_fn(*fwd_args, **fwd_kwargs)
+                return ckpt_forward
 
         for layer in model.model.layers:
             layer.forward = make_ckpt_forward(layer, layer.forward)
