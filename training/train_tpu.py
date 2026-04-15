@@ -207,9 +207,14 @@ def train(args):
     sharded_count = 0
     for name, param in model.named_parameters():
         if param.dim() >= 2:
-            # Shard first dim across fsdp, replicate across data
-            spec = (None, "fsdp") + (None,) * (param.dim() - 2)
-            xs.mark_sharding(param, mesh, spec)
+            # Shard largest dim across fsdp for best balance
+            shard_dim = 0 if param.shape[0] >= param.shape[1] else 1
+            spec = [None] * param.dim()
+            spec[shard_dim] = "fsdp"
+            xs.mark_sharding(param, mesh, tuple(spec))
+            sharded_count += 1
+        elif param.dim() == 1 and param.shape[0] % fsdp_size == 0:
+            xs.mark_sharding(param, mesh, ("fsdp",))
             sharded_count += 1
     log(f"Sharded {sharded_count} parameters")
 
