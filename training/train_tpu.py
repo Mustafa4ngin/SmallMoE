@@ -64,7 +64,7 @@ def train(args):
     # v4-32: 16 devices -> 4 data x 4 fsdp
     dp = min(4, num_devices)
     fsdp_size = num_devices // dp
-    mesh = xs.Mesh(np.arange(num_devices).reshape(dp, fsdp_size), (dp, fsdp_size), ("data", "fsdp"))
+    mesh = xs.Mesh(np.arange(num_devices), (dp, fsdp_size), ("data", "fsdp"))
     xs.set_global_mesh(mesh)
 
     def log(msg):
