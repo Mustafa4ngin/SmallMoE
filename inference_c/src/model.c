@@ -177,11 +177,30 @@ int model_init(Model *m, const Config *cfg) {
         /* FFN PackedLinear weights: set by load_packed_linear (mmap) */
     }
 
+    /* Verify per-layer allocations */
+    for (int l2 = 0; l2 < cfg->num_layers; l2++) {
+        Layer *chk = &m->layers[l2];
+        if (!chk->attn.input_layernorm.weight || !chk->attn.q_proj_norm.weight ||
+            !chk->attn.k_proj_norm.weight || !chk->attn.v_proj_norm.weight ||
+            !chk->attn.o_proj_norm.weight || !chk->attn.q_norm.weight ||
+            !chk->attn.k_norm.weight || !chk->ffn.post_attention_layernorm.weight ||
+            !chk->ffn.gate_proj_norm.weight || !chk->ffn.up_proj_norm.weight ||
+            !chk->ffn.down_proj_norm.weight) {
+            fprintf(stderr, "Error: model_init layer %d alloc failed\n", l2);
+            return -1;
+        }
+    }
+
     /* Final norm */
     m->output_norm.weight = (float *)malloc(cfg->hidden_size * sizeof(float));
 
     /* LM head (RMSNorm only; packed weight set by load_packed_linear) */
     m->lm_head_rms_norm.weight = (float *)malloc(cfg->hidden_size * sizeof(float));
+
+    if (!m->output_norm.weight || !m->lm_head_rms_norm.weight) {
+        fprintf(stderr, "Error: model_init final norm alloc failed\n");
+        return -1;
+    }
 
     return 0;
 }
@@ -254,7 +273,10 @@ int model_load(Model *m, const char *path) {
     int V = cfg->vocab_size;
 
     /* Embedding (lazy: zero-copy bf16 from mmap) */
-    load_embedding_lazy(st, m, "model.embed_tokens.weight", V, h);
+    if (load_embedding_lazy(st, m, "model.embed_tokens.weight", V, h) != 0) {
+        fprintf(stderr, "Error: failed to load embedding weights\n");
+        return -1;
+    }
 
     /* Layers */
     for (int l = 0; l < cfg->num_layers; l++) {
@@ -325,11 +347,17 @@ int model_load(Model *m, const char *path) {
     }
 
     /* Final norm */
-    load_rmsnorm(st, &m->output_norm, "model.norm.weight", h);
+    if (load_rmsnorm(st, &m->output_norm, "model.norm.weight", h) != 0) {
+        fprintf(stderr, "Error: failed to load model.norm.weight\n");
+        return -1;
+    }
 
     /* LM head */
     load_rmsnorm(st, &m->lm_head_rms_norm, "lm_head.rms_norm.weight", h);
-    load_packed_linear(st, &m->lm_head, "lm_head.weight", "lm_head.weight_scale", V, h);
+    if (load_packed_linear(st, &m->lm_head, "lm_head.weight", "lm_head.weight_scale", V, h) != 0) {
+        fprintf(stderr, "Error: failed to load lm_head weights\n");
+        return -1;
+    }
 
     /* safetensors stays open: packed weights are zero-copy mmap pointers.
      * Closed by model_free(). */

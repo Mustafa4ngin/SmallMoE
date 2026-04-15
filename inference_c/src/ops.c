@@ -130,6 +130,16 @@ static struct {
 #endif
 } g_pool;
 
+/* Static buffers freed by ops_thread_pool_shutdown */
+static int8_t *s_input_q = NULL;
+static int s_input_q_cap = 0;
+static float *g_rope_inv_freq = NULL;
+static int g_rope_inv_freq_dim = 0;
+static float g_rope_inv_freq_theta = 0.0f;
+static float *s_attn_scores = NULL;
+static int    s_attn_cap    = 0;
+static int    s_attn_nth    = 0;
+
 static void *pool_worker(void *arg) {
     int tid = (int)(intptr_t)arg;
     int my_gen = 0;
@@ -198,6 +208,11 @@ void ops_thread_pool_shutdown(void) {
     pthread_cond_destroy(&g_pool.done_cv);
     free(g_pool.threads);
     g_pool.active = 0;
+
+    /* Free static buffers */
+    free(s_input_q); s_input_q = NULL; s_input_q_cap = 0;
+    free(g_rope_inv_freq); g_rope_inv_freq = NULL; g_rope_inv_freq_dim = 0;
+    free(s_attn_scores); s_attn_scores = NULL; s_attn_cap = 0;
 }
 
 /* Dispatch work to thread pool and wait for completion */
@@ -538,8 +553,7 @@ void ternary_matmul(
      * 3. Multi-threaded across output neurons
      * 4. Single dequant at the end: output = acc / (input_scale * weight_scale)
      */
-    static int8_t *s_input_q = NULL;
-    static int s_input_q_cap = 0;
+    /* file-scope: freed by ops_thread_pool_shutdown */
     if (K > s_input_q_cap) {
         free(s_input_q);
         s_input_q = (int8_t *)malloc((size_t)K * sizeof(int8_t));
@@ -790,9 +804,37 @@ void elemwise_add(
     float       *c,
     int          size
 ) {
+#ifdef USE_NEON
+    int i = 0;
+    for (; i + 4 <= size; i += 4) {
+        vst1q_f32(c + i, vaddq_f32(vld1q_f32(a + i), vld1q_f32(b + i)));
+    }
+    for (; i < size; i++) c[i] = a[i] + b[i];
+#else
     for (int i = 0; i < size; i++) {
         c[i] = a[i] + b[i];
     }
+#endif
+}
+
+void bf16_to_float_vec(const uint16_t *src, float *dst, int n) {
+#ifdef USE_NEON
+    int i = 0;
+    for (; i + 4 <= n; i += 4) {
+        uint16x4_t bf = vld1_u16(src + i);
+        uint32x4_t f32 = vshll_n_u16(bf, 16);
+        vst1q_u32((uint32_t *)(dst + i), f32);
+    }
+    for (; i < n; i++) {
+        uint32_t f32 = (uint32_t)src[i] << 16;
+        memcpy(&dst[i], &f32, 4);
+    }
+#else
+    for (int i = 0; i < n; i++) {
+        uint32_t f32 = (uint32_t)src[i] << 16;
+        memcpy(&dst[i], &f32, 4);
+    }
+#endif
 }
 
 /* ============================================================================
@@ -800,9 +842,6 @@ void elemwise_add(
  * ============================================================================ */
 
 /* Pre-computed inv_freq table (eliminates 92K powf calls per token) */
-static float *g_rope_inv_freq = NULL;
-static int g_rope_inv_freq_dim = 0;
-static float g_rope_inv_freq_theta = 0.0f;
 
 static void rope_ensure_freqs(int head_dim, float theta) {
     if (g_rope_inv_freq && g_rope_inv_freq_dim == head_dim
@@ -909,10 +948,6 @@ void transpose_0213(
 }
 
 /* Per-thread scores for multi-threaded attention (grow-only) */
-static float *s_attn_scores = NULL;
-static int    s_attn_cap    = 0;
-static int    s_attn_nth    = 0;
-
 typedef struct {
     const float *Q, *K, *V;
     float       *output;

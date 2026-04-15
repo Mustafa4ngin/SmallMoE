@@ -163,6 +163,9 @@ void elemwise_add(
     int          size
 );
 
+/* BF16 -> float vector conversion (NEON-accelerated on AArch64) */
+void bf16_to_float_vec(const uint16_t *src, float *dst, int n);
+
 /* ============================================================================
  * Reshape / Transpose helpers
  * ============================================================================

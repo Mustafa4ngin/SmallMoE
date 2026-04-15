@@ -34,6 +34,8 @@ typedef struct {
     float *layer_out;    /* (max_seq, hidden) — persistent */
 } ForwardBufs;
 
+static void bufs_free(ForwardBufs *b);
+
 static ForwardBufs *bufs_alloc(const Config *cfg, int max_seq) {
     ForwardBufs *b = (ForwardBufs *)calloc(1, sizeof(ForwardBufs));
     int h = cfg->hidden_size;
@@ -55,6 +57,13 @@ static ForwardBufs *bufs_alloc(const Config *cfg, int max_seq) {
     b->pos_ids    = (int *)malloc((size_t)max_seq * sizeof(int));
     b->hidden     = (float *)malloc((size_t)max_seq * h * sizeof(float));
     b->layer_out  = (float *)malloc((size_t)max_seq * h * sizeof(float));
+    if (!b->attn_input || !b->proj_in || !b->Q || !b->K || !b->V ||
+        !b->attn_out || !b->ffn_input || !b->ffn_buf || !b->up_buf ||
+        !b->pos_ids || !b->hidden || !b->layer_out) {
+        fprintf(stderr, "Error: forward buffer allocation failed (OOM)\n");
+        bufs_free(b);
+        return NULL;
+    }
     return b;
 }
 
@@ -183,9 +192,7 @@ static void layer_forward(Layer *layer, const Config *cfg,
 
     /* Residual: output = input + attn */
     for (int s = 0; s < seq_len; s++) {
-        for (int d = 0; d < h; d++) {
-            output[s * h + d] = input[s * h + d] + attn_out[s * h + d];
-        }
+        elemwise_add(input + s * h, attn_out + s * h, output + s * h, h);
     }
 
     /* ────────────────────────────────────────────────────────────────────
@@ -230,9 +237,7 @@ static void layer_forward(Layer *layer, const Config *cfg,
 
     /* Residual: output = output + ffn */
     for (int s = 0; s < seq_len; s++) {
-        for (int d = 0; d < h; d++) {
-            output[s * h + d] = output[s * h + d] + proj_in[s * h + d];
-        }
+        elemwise_add(output + s * h, proj_in + s * h, output + s * h, h);
     }
 
     /* Buffers are reused across layers -- no free here */
@@ -257,6 +262,7 @@ void model_forward(Model *m, int *input_ids, int seq_len,
     if (!g_bufs || seq_len > g_bufs_seq) {
         if (g_bufs) bufs_free(g_bufs);
         g_bufs = bufs_alloc(cfg, seq_len);
+        if (!g_bufs) return;
         g_bufs_seq = seq_len;
     }
     ForwardBufs *bufs = g_bufs;
@@ -273,10 +279,7 @@ void model_forward(Model *m, int *input_ids, int seq_len,
             } else {
                 const uint16_t *src = (const uint16_t *)m->embed_raw
                                       + (size_t)id * h;
-                for (int d = 0; d < h; d++) {
-                    uint32_t f32 = (uint32_t)src[d] << 16;  /* bf16 -> f32 */
-                    memcpy(&dst[d], &f32, 4);
-                }
+                bf16_to_float_vec(src, dst, h);
             }
         }
     }

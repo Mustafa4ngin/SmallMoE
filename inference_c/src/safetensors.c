@@ -173,9 +173,20 @@ int safetensors_open(Safetensors *st, const char *path) {
      * Helps kernel prefetch next layer's pages while current layer runs. */
     madvise(st->map, st->map_size, MADV_SEQUENTIAL);
 
+    /* Validate minimum file size */
+    if (st->map_size < 8) {
+        fprintf(stderr, "Error: safetensors file too small (%zu bytes)\n", st->map_size);
+        munmap(st->map, st->map_size); close(st->fd); return -1;
+    }
+
     /* Read header length */
     uint64_t header_len;
     memcpy(&header_len, st->map, 8);
+    if (header_len > st->map_size - 8 || header_len > 100 * 1024 * 1024) {
+        fprintf(stderr, "Error: invalid safetensors header length (%llu)\n",
+                (unsigned long long)header_len);
+        munmap(st->map, st->map_size); close(st->fd); return -1;
+    }
     st->header_len = (size_t)header_len;
     st->data_start = 8 + st->header_len;
 
@@ -210,5 +221,10 @@ int safetensors_get_tensor(Safetensors *st, const char *name, StTensor *out) {
 
 void* safetensors_data_ptr(Safetensors *st, const StTensor *tensor) {
     if (!st->map || !tensor) return NULL;
+    size_t end = st->data_start + tensor->offset + tensor->size;
+    if (end > st->map_size) {
+        fprintf(stderr, "Error: tensor '%s' exceeds file bounds\n", tensor->name);
+        return NULL;
+    }
     return (char *)st->map + st->data_start + tensor->offset;
 }

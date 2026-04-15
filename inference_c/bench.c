@@ -59,24 +59,20 @@ int main(int argc, char **argv) {
     FILE *fp = fopen("/proc/cpuinfo", "r");
     if (fp) {
         char line[256];
+        int found_model = 0;
+        int cores = 0;
         while (fgets(line, sizeof(line), fp)) {
-            if (strncmp(line, "model name", 10) == 0) {
+            if (!found_model &&
+                (strncmp(line, "model name", 10) == 0 ||
+                 strncmp(line, "Hardware", 8) == 0)) {
                 char *p = strchr(line, ':');
                 if (p) printf("  Model:   %s", p + 2);
-                break;
+                found_model = 1;
             }
-        }
-        fclose(fp);
-    }
-    fp = fopen("/proc/cpuinfo", "r");
-    if (fp) {
-        int cores = 0;
-        char line[256];
-        while (fgets(line, sizeof(line), fp)) {
             if (strncmp(line, "processor", 9) == 0) cores++;
         }
         fclose(fp);
-        printf("  Cores:    %d\n", cores);
+        if (cores > 0) printf("  Cores:    %d\n", cores);
     }
     printf("  Threads:  %d (used)\n", num_threads);
     /* Check SIMD */
