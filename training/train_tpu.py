@@ -46,18 +46,12 @@ def train(args):
     import torch_xla.core.xla_model as xm
     import torch_xla.runtime as xr
     import torch_xla.distributed.parallel_loader as pl
-    import torch_xla.distributed.xla_backend  # noqa: registers 'xla://'
     from torch.utils.data import DataLoader
     from functools import partial
 
-    # ---- Initialize distributed process group -----------------------------
-    import torch.distributed as dist
-    if not dist.is_initialized():
-        dist.init_process_group("xla", init_method="xla://")
-
     device = xm.xla_device()
-    world_size = dist.get_world_size() if dist.is_initialized() else xm.xrt_world_size()
-    rank = dist.get_rank() if dist.is_initialized() else xm.get_ordinal()
+    world_size = xr.world_size()
+    rank = xr.global_ordinal()
     is_main = (rank == 0)
 
     def log(msg):
@@ -191,29 +185,23 @@ def train(args):
 
     # ---- Gradient checkpointing -------------------------------------------
     if use_grad_ckpt:
-        from torch_xla.distributed.fsdp import checkpoint_module
-        for i, layer in enumerate(model.model.layers):
-            model.model.layers[i] = checkpoint_module(layer)
+        def make_ckpt_forward(module, orig_fn):
+            def ckpt_forward(*fwd_args, **fwd_kwargs):
+                if module.training:
+                    return torch.utils.checkpoint.checkpoint(
+                        orig_fn, *fwd_args, use_reentrant=False, **fwd_kwargs
+                    )
+                return orig_fn(*fwd_args, **fwd_kwargs)
+            return ckpt_forward
+
+        for layer in model.model.layers:
+            layer.forward = make_ckpt_forward(layer, layer.forward)
         log("Gradient checkpointing enabled")
 
-    # ---- Move model to XLA device -----------------------------------------
-    log(f"Moving model to {device}...")
-    model = model.to(device)
+    # ---- Move model to XLA device (bf16) ----------------------------------
+    log(f"Moving model to {device} (bfloat16)...")
+    model = model.to(device=device, dtype=torch.bfloat16)
     log("Model on XLA device")
-
-    # ---- Wrap with FSDP ---------------------------------------------------
-    log("Wrapping model with XLA FSDP...")
-    from torch_xla.distributed.fsdp import XlaFullyShardedDataParallel as FSDP
-    from torch_xla.distributed.fsdp.wrap import transformer_auto_wrap_policy
-
-    auto_wrap_policy = partial(
-        transformer_auto_wrap_policy,
-        transformer_layer_cls={GwenBitNetDecoderLayer},
-    )
-
-    model = FSDP(model, auto_wrap_policy=auto_wrap_policy,
-                 compute_dtype=torch.bfloat16)
-    log("FSDP wrapping complete (compute_dtype=bf16)")
 
     # ---- Dataset -----------------------------------------------------------
     log(f"Loading {stage} datasets...")
@@ -350,16 +338,13 @@ def train(args):
             xm.mark_step()
 
         if (batch_idx + 1) % grad_accum == 0:
-            # xm.reduce_gradients does all-reduce across devices
-            xm.reduce_gradients(optimizer)
-
             if max_grad_norm > 0:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
 
-            optimizer.step()
+            # xm.optimizer_step does all-reduce + optimizer.step + mark_step
+            xm.optimizer_step(optimizer)
             scheduler.step()
             optimizer.zero_grad()
-            xm.mark_step()
 
             global_step += 1
             tokens_processed += tokens_per_step
@@ -458,7 +443,7 @@ def _save_checkpoint(
     output_dir, is_main, is_final=False,
     max_checkpoints=3,
 ):
-    """Save checkpoint via xm.save (handles FSDP consolidation)."""
+    """Save checkpoint via xm.save (only rank 0 writes to disk)."""
     import torch_xla.core.xla_model as xm
 
     tag = "final" if is_final else f"checkpoint-{global_step}"
