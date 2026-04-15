@@ -18,8 +18,8 @@
 
     "seq_len": 2048,
 
-    "batch_size": 4,
-    "gradient_accumulation_steps": 2,
+    "batch_size": 1,
+    "gradient_accumulation_steps": 1,
     "max_steps": 500000,
 
     "_batch_note": "v4-32: global_batch = 4 * 16 = 64. effective = 64 * 2 = 128. tokens/step = 128 * 2048 = 262144. 500K steps = ~131B tokens.",
