@@ -143,11 +143,12 @@ def train(args):
     lora_train_lm_head = train_cfg.get("lora_train_lm_head", False)
     max_checkpoints = train_cfg.get("max_checkpoints", 3)
 
-    # ---- Create model on CPU in fp32 (XLA FSDP requires fp32 params) ------
-    log("Creating model on CPU (fp32)...")
+    # ---- Create model on CPU in bfloat16 -----------------------------------
+    log("Creating model on CPU (bfloat16)...")
     from model.modeling_gwen_bitnet import GwenBitNetForCausalLM, GwenBitNetDecoderLayer
 
     model = GwenBitNetForCausalLM(config)
+    model = model.to(dtype=torch.bfloat16)
 
     params = model.count_parameters()
     log(f"Total parameters: {params['total']:,}")
