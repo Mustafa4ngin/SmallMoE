@@ -228,12 +228,6 @@ def train(args):
     from torch_xla.experimental.spmd_fully_sharded_data_parallel import (
         SpmdFullyShardedDataParallel as FSDPv2,
     )
-    from torch_xla.distributed.fsdp.wrap import transformer_auto_wrap_policy
-
-    auto_wrap_policy = partial(
-        transformer_auto_wrap_policy,
-        transformer_layer_cls={GwenBitNetDecoderLayer},
-    )
 
     def shard_output_fn(output, mesh):
         if isinstance(output, dict):
@@ -241,8 +235,10 @@ def train(args):
                 if isinstance(val, torch.Tensor) and val.dim() >= 2:
                     xs.mark_sharding(val, mesh, ("fsdp",) + (None,) * (val.dim() - 1))
 
-    model = FSDPv2(model, auto_wrap_policy=auto_wrap_policy,
-                   shard_output=shard_output_fn)
+    # Wrap each decoder layer individually, then the whole model
+    for i, layer in enumerate(model.model.layers):
+        model.model.layers[i] = FSDPv2(layer, shard_output=shard_output_fn)
+    model = FSDPv2(model, shard_output=shard_output_fn)
     log(f"FSDPv2 wrapping complete -- model sharded across {num_devices} devices")
 
     # ---- Dataset -----------------------------------------------------------
