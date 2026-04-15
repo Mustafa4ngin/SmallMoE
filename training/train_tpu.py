@@ -192,32 +192,6 @@ def train(args):
                 load_lora_only(model, str(lora_path / "lora_adapter.pt"))
                 log(f"[LoRA] Resumed adapter from {lora_path}")
 
-    # ---- Gradient checkpointing -------------------------------------------
-    if use_grad_ckpt:
-        try:
-            from torch_xla.utils.checkpoint import checkpoint as xla_checkpoint
-        except ImportError:
-            xla_checkpoint = None
-
-        def make_ckpt_forward(module, orig_fn):
-            def ckpt_forward(*fwd_args, **fwd_kwargs):
-                if module.training:
-                    # XLA checkpoint doesn't support kwargs - wrap fn to bake them in
-                    def fn_no_kwargs(*a):
-                        return orig_fn(*a, **fwd_kwargs)
-                    if xla_checkpoint is not None:
-                        return xla_checkpoint(fn_no_kwargs, *fwd_args)
-                    else:
-                        return torch.utils.checkpoint.checkpoint(
-                            fn_no_kwargs, *fwd_args, use_reentrant=True
-                        )
-                return orig_fn(*fwd_args, **fwd_kwargs)
-            return ckpt_forward
-
-        for layer in model.model.layers:
-            layer.forward = make_ckpt_forward(layer, layer.forward)
-        log("Gradient checkpointing enabled")
-
     # ---- Move model to XLA device -----------------------------------------
     log(f"Moving model to {device}...")
     model = model.to(device)
@@ -235,11 +209,35 @@ def train(args):
                 if isinstance(val, torch.Tensor) and val.dim() >= 2:
                     xs.mark_sharding(val, mesh, ("fsdp",) + (None,) * (val.dim() - 1))
 
-    # Wrap each decoder layer individually, then the whole model
     for i, layer in enumerate(model.model.layers):
         model.model.layers[i] = FSDPv2(layer, shard_output=shard_output_fn)
     model = FSDPv2(model, shard_output=shard_output_fn)
     log(f"FSDPv2 wrapping complete -- model sharded across {num_devices} devices")
+
+    # ---- Gradient checkpointing (after FSDPv2 wrapping) -------------------
+    if use_grad_ckpt:
+        try:
+            from torch_xla.utils.checkpoint import checkpoint as xla_checkpoint
+        except ImportError:
+            xla_checkpoint = None
+
+        def make_ckpt_forward(module, orig_fn):
+            def ckpt_forward(*fwd_args, **fwd_kwargs):
+                if module.training:
+                    def fn_no_kwargs(*a):
+                        return orig_fn(*a, **fwd_kwargs)
+                    if xla_checkpoint is not None:
+                        return xla_checkpoint(fn_no_kwargs, *fwd_args)
+                    else:
+                        return torch.utils.checkpoint.checkpoint(
+                            fn_no_kwargs, *fwd_args, use_reentrant=True
+                        )
+                return orig_fn(*fwd_args, **fwd_kwargs)
+            return ckpt_forward
+
+        for layer in model.model.layers:
+            layer.forward = make_ckpt_forward(layer, layer.forward)
+        log("Gradient checkpointing enabled")
 
     # ---- Dataset -----------------------------------------------------------
     log(f"Loading {stage} datasets...")
