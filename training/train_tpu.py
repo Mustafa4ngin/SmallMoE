@@ -59,8 +59,12 @@ def train(args):
     rank = xr.global_ordinal()
     is_main = (rank == 0)
 
-    # Create SPMD mesh
-    mesh = xs.Mesh(np.arange(num_devices), (num_devices,), ("fsdp",))
+    # Create 2D SPMD mesh: (data, fsdp)
+    # Split devices into data parallelism and model sharding
+    # v4-32: 16 devices -> 4 data x 4 fsdp
+    dp = min(4, num_devices)
+    fsdp_size = num_devices // dp
+    mesh = xs.Mesh(np.arange(num_devices).reshape(dp, fsdp_size), ("data", "fsdp"))
     xs.set_global_mesh(mesh)
 
     def log(msg):
@@ -104,8 +108,8 @@ def train(args):
     resume_from = train_cfg.get("resume_from", None)
     tokenizer_name = train_cfg.get("tokenizer_name", "Qwen/Qwen3-8B")
 
-    # SPMD: single process feeds all devices; global = per_device * num_devices
-    global_batch = per_device_batch * num_devices
+    # SPMD: global = per_device * data_parallel_size
+    global_batch = per_device_batch * dp
 
     log(f"\n{'='*60}")
     log(f"GwenBitNet TPU Training -- Stage: {stage.upper()}")
@@ -199,12 +203,12 @@ def train(args):
     log("Model on XLA device")
 
     # ---- Shard model parameters across SPMD mesh --------------------------
-    log(f"Sharding parameters across {num_devices} devices...")
+    log(f"Sharding parameters across {fsdp_size} fsdp devices (dp={dp})...")
     sharded_count = 0
     for name, param in model.named_parameters():
         if param.dim() >= 2:
-            # Shard first dimension across fsdp axis
-            spec = ("fsdp",) + (None,) * (param.dim() - 1)
+            # Shard first dim across fsdp, replicate across data
+            spec = (None, "fsdp") + (None,) * (param.dim() - 2)
             xs.mark_sharding(param, mesh, spec)
             sharded_count += 1
     log(f"Sharded {sharded_count} parameters")
@@ -233,8 +237,8 @@ def train(args):
         dl_kwargs["persistent_workers"] = True
     dataloader = DataLoader(dataset, **dl_kwargs)
 
-    # Wrap with MpDeviceLoader + input sharding across SPMD mesh
-    input_sharding = xs.ShardingSpec(mesh, ("fsdp", None))
+    # Wrap with MpDeviceLoader + input sharding (batch dim across data axis)
+    input_sharding = xs.ShardingSpec(mesh, ("data", None))
     mp_dataloader = pl.MpDeviceLoader(
         dataloader, device, input_sharding=input_sharding,
     )
