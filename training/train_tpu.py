@@ -41,24 +41,33 @@ def get_cosine_schedule_with_warmup(optimizer, warmup_steps, total_steps, min_lr
 
 
 def train(args):
-    """Main training function -- one process per TPU host."""
+    """Main training function -- one process per TPU host, SPMD across all chips."""
+    import numpy as np
     import torch_xla
     import torch_xla.core.xla_model as xm
     import torch_xla.runtime as xr
+    import torch_xla.distributed.spmd as xs
     import torch_xla.distributed.parallel_loader as pl
     from torch.utils.data import DataLoader
     from functools import partial
 
+    # Enable SPMD mode (must be before any XLA tensor creation)
+    xr.use_spmd()
+
     device = xm.xla_device()
-    world_size = xr.world_size()
+    num_devices = xr.global_runtime_device_count()
     rank = xr.global_ordinal()
     is_main = (rank == 0)
+
+    # Create SPMD mesh
+    mesh = xs.Mesh(np.arange(num_devices), (num_devices,), ("fsdp",))
+    xs.set_global_mesh(mesh)
 
     def log(msg):
         if is_main:
             print(msg, flush=True)
 
-    log(f"[INIT] Process rank={rank}/{world_size}, device={device}")
+    log(f"[INIT] SPMD rank={rank}, devices={num_devices}, device={device}")
 
     # ---- Load config ------------------------------------------------------
     with open(args.training_config) as f:
@@ -95,8 +104,8 @@ def train(args):
     resume_from = train_cfg.get("resume_from", None)
     tokenizer_name = train_cfg.get("tokenizer_name", "Qwen/Qwen3-8B")
 
-    # Each process handles per_device_batch; global = per_device * world_size
-    global_batch = per_device_batch * world_size
+    # SPMD: single process feeds all devices; global = per_device * num_devices
+    global_batch = per_device_batch * num_devices
 
     log(f"\n{'='*60}")
     log(f"GwenBitNet TPU Training -- Stage: {stage.upper()}")
@@ -109,7 +118,7 @@ def train(args):
     log(f"Global batch: {global_batch}")
     log(f"Grad accum: {grad_accum}")
     log(f"Effective batch: {global_batch * grad_accum}")
-    log(f"Devices: {world_size} TPU chips")
+    log(f"Devices: {num_devices} TPU chips")
     log(f"{'='*60}\n")
 
     # ---- Tokenizer --------------------------------------------------------
@@ -209,16 +218,38 @@ def train(args):
             layer.forward = make_ckpt_forward(layer, layer.forward)
         log("Gradient checkpointing enabled")
 
-    # ---- Move model to XLA device (bf16) ----------------------------------
-    log(f"Moving model to {device} (bfloat16)...")
-    model = model.to(device=device, dtype=torch.bfloat16)
+    # ---- Move model to XLA device -----------------------------------------
+    log(f"Moving model to {device}...")
+    model = model.to(device)
     log("Model on XLA device")
+
+    # ---- Wrap with FSDPv2 (SPMD-based) ------------------------------------
+    log("Wrapping model with FSDPv2 (SPMD)...")
+    from torch_xla.experimental.spmd_fully_sharded_data_parallel import (
+        SpmdFullyShardedDataParallel as FSDPv2,
+    )
+    from torch_xla.distributed.fsdp.wrap import transformer_auto_wrap_policy
+
+    auto_wrap_policy = partial(
+        transformer_auto_wrap_policy,
+        transformer_layer_cls={GwenBitNetDecoderLayer},
+    )
+
+    def shard_output_fn(output, mesh):
+        if isinstance(output, dict):
+            for key, val in output.items():
+                if isinstance(val, torch.Tensor) and val.dim() >= 2:
+                    xs.mark_sharding(val, mesh, ("fsdp",) + (None,) * (val.dim() - 1))
+
+    model = FSDPv2(model, auto_wrap_policy=auto_wrap_policy,
+                   shard_output=shard_output_fn)
+    log(f"FSDPv2 wrapping complete -- model sharded across {num_devices} devices")
 
     # ---- Dataset -----------------------------------------------------------
     log(f"Loading {stage} datasets...")
     from training.data import PretrainDataset, SFTDataset
 
-    # Each process gets a different seed for data diversity
+    # SPMD: single process, use rank for seed diversity across hosts
     data_seed = 42 + rank
     if stage in ("pretrain", "distill"):
         dataset = PretrainDataset(tokenizer=tokenizer, seq_len=seq_len, seed=data_seed)
@@ -229,7 +260,7 @@ def train(args):
 
     dl_num_workers = train_cfg.get("num_workers", 0)
     dl_kwargs = dict(
-        batch_size=per_device_batch,
+        batch_size=global_batch,
         num_workers=dl_num_workers,
         drop_last=True,
     )
@@ -238,8 +269,11 @@ def train(args):
         dl_kwargs["persistent_workers"] = True
     dataloader = DataLoader(dataset, **dl_kwargs)
 
-    # Wrap with MpDeviceLoader for async host-to-device transfer
-    mp_dataloader = pl.MpDeviceLoader(dataloader, device)
+    # Wrap with MpDeviceLoader + input sharding across SPMD mesh
+    input_sharding = xs.ShardingSpec(mesh, ("fsdp", None))
+    mp_dataloader = pl.MpDeviceLoader(
+        dataloader, device, input_sharding=input_sharding,
+    )
 
     # ---- Optimizer & scheduler ---------------------------------------------
     if use_lora:
@@ -301,10 +335,10 @@ def train(args):
             import wandb
             wandb_run = wandb.init(
                 project=wandb_project,
-                name=f"{run_name}-tpu-v4x{world_size}",
+                name=f"{run_name}-tpu-v4x{num_devices}",
                 config={
                     **config_dict, **train_cfg,
-                    "num_devices": world_size,
+                    "num_devices": num_devices,
                     "global_batch": global_batch,
                     "effective_batch": global_batch * grad_accum,
                 },
@@ -352,10 +386,10 @@ def train(args):
             if max_grad_norm > 0:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
 
-            # xm.optimizer_step does all-reduce + optimizer.step + mark_step
-            xm.optimizer_step(optimizer)
+            optimizer.step()
             scheduler.step()
             optimizer.zero_grad()
+            xm.mark_step()
 
             global_step += 1
             tokens_processed += tokens_per_step
