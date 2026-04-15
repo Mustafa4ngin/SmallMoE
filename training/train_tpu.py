@@ -56,8 +56,8 @@ def train(args):
         dist.init_process_group("xla", init_method="xla://")
 
     device = xm.xla_device()
-    world_size = xm.xrt_world_size()
-    rank = xm.get_ordinal()
+    world_size = dist.get_world_size() if dist.is_initialized() else xm.xrt_world_size()
+    rank = dist.get_rank() if dist.is_initialized() else xm.get_ordinal()
     is_main = (rank == 0)
 
     def log(msg):
@@ -140,12 +140,11 @@ def train(args):
     lora_train_lm_head = train_cfg.get("lora_train_lm_head", False)
     max_checkpoints = train_cfg.get("max_checkpoints", 3)
 
-    # ---- Create model on CPU in bfloat16 ----------------------------------
-    log("Creating model on CPU (bfloat16)...")
+    # ---- Create model on CPU in fp32 (XLA FSDP requires fp32 params) ------
+    log("Creating model on CPU (fp32)...")
     from model.modeling_gwen_bitnet import GwenBitNetForCausalLM, GwenBitNetDecoderLayer
 
     model = GwenBitNetForCausalLM(config)
-    model = model.to(dtype=torch.bfloat16)
 
     params = model.count_parameters()
     log(f"Total parameters: {params['total']:,}")
@@ -212,8 +211,9 @@ def train(args):
         transformer_layer_cls={GwenBitNetDecoderLayer},
     )
 
-    model = FSDP(model, auto_wrap_policy=auto_wrap_policy)
-    log("FSDP wrapping complete")
+    model = FSDP(model, auto_wrap_policy=auto_wrap_policy,
+                 compute_dtype=torch.bfloat16)
+    log("FSDP wrapping complete (compute_dtype=bf16)")
 
     # ---- Dataset -----------------------------------------------------------
     log(f"Loading {stage} datasets...")
