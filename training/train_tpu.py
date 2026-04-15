@@ -198,47 +198,16 @@ def train(args):
     model = model.to(device)
     log("Model on XLA device")
 
-    # ---- Wrap with FSDPv2 (SPMD-based) ------------------------------------
-    log("Wrapping model with FSDPv2 (SPMD)...")
-    from torch_xla.experimental.spmd_fully_sharded_data_parallel import (
-        SpmdFullyShardedDataParallel as FSDPv2,
-    )
-
-    def shard_output_fn(output, mesh):
-        if isinstance(output, dict):
-            for key, val in output.items():
-                if isinstance(val, torch.Tensor) and val.dim() >= 2:
-                    xs.mark_sharding(val, mesh, ("fsdp",) + (None,) * (val.dim() - 1))
-
-    for i, layer in enumerate(model.model.layers):
-        model.model.layers[i] = FSDPv2(layer, shard_output=shard_output_fn)
-    model = FSDPv2(model, shard_output=shard_output_fn)
-    log(f"FSDPv2 wrapping complete -- model sharded across {num_devices} devices")
-
-    # ---- Gradient checkpointing (after FSDPv2 wrapping) -------------------
-    if use_grad_ckpt:
-        try:
-            from torch_xla.utils.checkpoint import checkpoint as xla_checkpoint
-        except ImportError:
-            xla_checkpoint = None
-
-        def make_ckpt_forward(module, orig_fn):
-            def ckpt_forward(*fwd_args, **fwd_kwargs):
-                if module.training:
-                    def fn_no_kwargs(*a):
-                        return orig_fn(*a, **fwd_kwargs)
-                    if xla_checkpoint is not None:
-                        return xla_checkpoint(fn_no_kwargs, *fwd_args)
-                    else:
-                        return torch.utils.checkpoint.checkpoint(
-                            fn_no_kwargs, *fwd_args, use_reentrant=True
-                        )
-                return orig_fn(*fwd_args, **fwd_kwargs)
-            return ckpt_forward
-
-        for layer in model.model.layers:
-            layer.forward = make_ckpt_forward(layer, layer.forward)
-        log("Gradient checkpointing enabled")
+    # ---- Shard model parameters across SPMD mesh --------------------------
+    log(f"Sharding parameters across {num_devices} devices...")
+    sharded_count = 0
+    for name, param in model.named_parameters():
+        if param.dim() >= 2:
+            # Shard first dimension across fsdp axis
+            spec = ("fsdp",) + (None,) * (param.dim() - 1)
+            xs.mark_sharding(param, mesh, spec)
+            sharded_count += 1
+    log(f"Sharded {sharded_count} parameters")
 
     # ---- Dataset -----------------------------------------------------------
     log(f"Loading {stage} datasets...")
