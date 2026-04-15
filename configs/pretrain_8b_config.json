@@ -10,8 +10,8 @@
     "stage": "pretrain",
     "seq_len": 2048,
 
-    "batch_size": 4,
-    "gradient_accumulation_steps": 2,
+    "batch_size": 1,
+    "gradient_accumulation_steps": 8,
     "max_steps": 1000000,
 
     "_batch_note": "v4-16: global=4*16=64, eff=64*2=128, tok/step=128*2048=262144. 1M steps=262B tokens.",
