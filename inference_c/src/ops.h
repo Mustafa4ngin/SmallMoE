@@ -229,4 +229,17 @@ void gqa_attention_causal(
     int          head_dim
 );
 
+/* OpenCL GPU acceleration (Mali-G610 MC4 on Dimensity 7200 Ultra for Redmi Note 13 Pro 5G) */
+int  ops_opencl_init(void);
+void ops_opencl_shutdown(void);
+int  ternary_matmul_cl(
+    const float   *input,
+    const uint8_t *weight_packed,
+    float          scale,
+    float         *output,
+    int            M,
+    int            K,
+    int            N
+);
+
 #endif /* OPS_H */

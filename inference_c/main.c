@@ -215,10 +215,11 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    /* Config + thread pool */
+    /* Config + thread pool + OpenCL GPU */
     Config cfg;
     config_default(&cfg);
     ops_thread_pool_init(NUM_THREADS);
+    ops_opencl_init();  /* Mali-G610 GPU acceleration */
 
     /* Model */
     fprintf(stderr, "Loading model...\n");
@@ -288,11 +289,11 @@ int main(int argc, char **argv) {
             if (len == 0) continue;
             if (strcmp(input_buf, "quit") == 0 || strcmp(input_buf, "exit") == 0) break;
 
-            /* Reset cache for each turn (no multi-turn for now) */
-            if (use_tq_cache) tq_cache_reset(&tq_cache);
-            else kv_cache_reset(&cache);
+            /* Reset cache each turn (single-turn mode) */
+            if (cache_ptr) kv_cache_reset(cache_ptr);
+            if (tq_cache_ptr) tq_cache_reset(tq_cache_ptr);
 
-            /* Build prompt */
+            /* Build prompt with chat template */
             int prompt_len;
             if (use_chat_template) {
                 prompt_len = build_chat_prompt(&tok, input_buf, prompt_ids, max_context, enable_thinking);
@@ -374,6 +375,7 @@ int main(int argc, char **argv) {
     else kv_cache_free(&cache);
     model_free(&model);
     tokenizer_free(&tok);
+    ops_opencl_shutdown();
     ops_thread_pool_shutdown();
 
     return 0;

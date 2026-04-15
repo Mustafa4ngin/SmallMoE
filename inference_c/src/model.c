@@ -37,8 +37,11 @@ static float f16_to_float(uint16_t f16) {
         float f = (float)mant / 1024.0f * powf(2.0f, -14.0f);
         return sign ? -f : f;
     } else if (exp == 31) {
-        if (mant == 0) return sign ? -INFINITY : INFINITY;
-        return NAN;
+        static const float pos_inf = 1.0f / 0.0f;
+        static const float neg_inf = -1.0f / 0.0f;
+        static const float qnan = 0.0f / 0.0f;
+        if (mant == 0) return sign ? neg_inf : pos_inf;
+        return qnan;
     } else {
         /* Normalized: 2^(exp-15) * (1 + mant/1024) */
         float f = (1.0f + (float)mant / 1024.0f) * powf(2.0f, (float)exp - 15.0f);

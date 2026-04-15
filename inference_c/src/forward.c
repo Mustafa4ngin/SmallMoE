@@ -122,7 +122,7 @@ static void layer_forward(Layer *layer, const Config *cfg,
         rms_norm(attn_input + s * h, layer->attn.q_proj_norm.weight,
                  proj_in + s * h, h, cfg->rms_norm_eps);
     }
-    ternary_matmul(proj_in, layer->attn.q_proj.weight, layer->attn.q_proj.scale,
+    ternary_matmul_cl(proj_in, layer->attn.q_proj.weight, layer->attn.q_proj.scale,
                    Q, seq_len, h, heads * hd);
 
     /* K projection: attn_input → k_proj_norm → ternary_matmul */
@@ -130,7 +130,7 @@ static void layer_forward(Layer *layer, const Config *cfg,
         rms_norm(attn_input + s * h, layer->attn.k_proj_norm.weight,
                  proj_in + s * h, h, cfg->rms_norm_eps);
     }
-    ternary_matmul(proj_in, layer->attn.k_proj.weight, layer->attn.k_proj.scale,
+    ternary_matmul_cl(proj_in, layer->attn.k_proj.weight, layer->attn.k_proj.scale,
                    K, seq_len, h, kv_heads * hd);
 
     /* V projection: attn_input → v_proj_norm → ternary_matmul */
@@ -138,22 +138,18 @@ static void layer_forward(Layer *layer, const Config *cfg,
         rms_norm(attn_input + s * h, layer->attn.v_proj_norm.weight,
                  proj_in + s * h, h, cfg->rms_norm_eps);
     }
-    ternary_matmul(proj_in, layer->attn.v_proj.weight, layer->attn.v_proj.scale,
+    ternary_matmul_cl(proj_in, layer->attn.v_proj.weight, layer->attn.v_proj.scale,
                    V, seq_len, h, kv_heads * hd);
 
-    /* Q/K per-head norm */
+    /* Q/K per-head norm (inplace) */
     for (int s = 0; s < seq_len; s++) {
         for (int h_idx = 0; h_idx < heads; h_idx++) {
-            rms_norm(Q + s * heads * hd + h_idx * hd,
-                     layer->attn.q_norm.weight,
-                     Q + s * heads * hd + h_idx * hd,
-                     hd, cfg->rms_norm_eps);
+            rms_norm_inplace(Q + s * heads * hd + h_idx * hd,
+                             layer->attn.q_norm.weight, hd, cfg->rms_norm_eps);
         }
         for (int h_idx = 0; h_idx < kv_heads; h_idx++) {
-            rms_norm(K + s * kv_heads * hd + h_idx * hd,
-                     layer->attn.k_norm.weight,
-                     K + s * kv_heads * hd + h_idx * hd,
-                     hd, cfg->rms_norm_eps);
+            rms_norm_inplace(K + s * kv_heads * hd + h_idx * hd,
+                             layer->attn.k_norm.weight, hd, cfg->rms_norm_eps);
         }
     }
 
@@ -187,7 +183,7 @@ static void layer_forward(Layer *layer, const Config *cfg,
         rms_norm(attn_out + s * h, layer->attn.o_proj_norm.weight,
                  proj_in + s * h, h, cfg->rms_norm_eps);
     }
-    ternary_matmul(proj_in, layer->attn.o_proj.weight, layer->attn.o_proj.scale,
+    ternary_matmul_cl(proj_in, layer->attn.o_proj.weight, layer->attn.o_proj.scale,
                    attn_out, seq_len, h, h);  /* attn_out = o_proj output */
 
     /* Residual: output = input + attn */
@@ -210,7 +206,7 @@ static void layer_forward(Layer *layer, const Config *cfg,
         rms_norm(ffn_input + s * h, layer->ffn.gate_proj_norm.weight,
                  proj_in + s * h, h, cfg->rms_norm_eps);
     }
-    ternary_matmul(proj_in, layer->ffn.gate_proj.weight, layer->ffn.gate_proj.scale,
+    ternary_matmul_cl(proj_in, layer->ffn.gate_proj.weight, layer->ffn.gate_proj.scale,
                    ffn_buf, seq_len, h, i);
 
     /* Up projection */
@@ -219,7 +215,7 @@ static void layer_forward(Layer *layer, const Config *cfg,
         rms_norm(ffn_input + s * h, layer->ffn.up_proj_norm.weight,
                  proj_in + s * h, h, cfg->rms_norm_eps);
     }
-    ternary_matmul(proj_in, layer->ffn.up_proj.weight, layer->ffn.up_proj.scale,
+    ternary_matmul_cl(proj_in, layer->ffn.up_proj.weight, layer->ffn.up_proj.scale,
                    up_buf, seq_len, h, i);
 
     /* Fused SiLU(gate) * up */
@@ -232,7 +228,7 @@ static void layer_forward(Layer *layer, const Config *cfg,
         rms_norm(ffn_buf + s * i, layer->ffn.down_proj_norm.weight,
                  ffn_buf + s * i, i, cfg->rms_norm_eps);
     }
-    ternary_matmul(ffn_buf, layer->ffn.down_proj.weight, layer->ffn.down_proj.scale,
+    ternary_matmul_cl(ffn_buf, layer->ffn.down_proj.weight, layer->ffn.down_proj.scale,
                    proj_in, seq_len, i, h);
 
     /* Residual: output = output + ffn */
@@ -307,7 +303,7 @@ void model_forward(Model *m, int *input_ids, int seq_len,
         rms_norm(last_hidden, m->lm_head_rms_norm.weight,
                  last_hidden, h, cfg->rms_norm_eps);
     }
-    ternary_matmul(last_hidden, m->lm_head.weight, m->lm_head.scale,
+    ternary_matmul_cl(last_hidden, m->lm_head.weight, m->lm_head.scale,
                    logits_out, 1, h, V);
 
     /* hidden/layer_out persist in g_bufs — no free */

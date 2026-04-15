@@ -11,7 +11,146 @@
 #include <string.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <dlfcn.h>
 #include "ops.h"
+
+/* ============================================================================
+ * OpenCL runtime loader (no hard -lOpenCL link, works on Android NDK + Mali-G610)
+ * ============================================================================
+ * Uses dlopen + dlsym for libOpenCL.so (or vendor paths on Android).
+ * Falls back to CPU NEON if OpenCL init fails or device not found.
+ * Targets Mali-G610 MC4 (Dimensity 7200 in Redmi Note 13 Pro 5G).
+ */
+static void* g_ocl = NULL;
+
+/* Minimal OpenCL type defs (to avoid requiring CL/cl.h at build time) */
+typedef struct _cl_platform_id* cl_platform_id;
+typedef struct _cl_device_id*   cl_device_id;
+typedef struct _cl_context*     cl_context;
+typedef struct _cl_command_queue* cl_command_queue;
+typedef struct _cl_mem*         cl_mem;
+typedef struct _cl_program*     cl_program;
+typedef struct _cl_kernel*      cl_kernel;
+typedef struct _cl_event*       cl_event;
+typedef int32_t cl_int;
+typedef uint32_t cl_uint;
+typedef uint64_t cl_ulong;
+typedef cl_ulong cl_bitfield;
+typedef cl_bitfield cl_device_type;
+#define CL_DEVICE_TYPE_GPU  (1 << 2)
+#define CL_DEVICE_VENDOR_ID 0x1004
+#define CL_SUCCESS 0
+#define CL_MEM_READ_ONLY  (1 << 0)
+#define CL_MEM_WRITE_ONLY (1 << 1)
+#define CL_MEM_COPY_HOST_PTR (1 << 5)
+#define CL_QUEUE_PROFILING_ENABLE (1 << 1)
+#define CL_TRUE 1
+
+/* Function pointers */
+static cl_int (*clGetPlatformIDs)(cl_uint, cl_platform_id*, cl_uint*);
+static cl_int (*clGetDeviceIDs)(cl_platform_id, cl_device_type, cl_uint, cl_device_id*, cl_uint*);
+static cl_context (*clCreateContext)(const cl_bitfield*, cl_uint, const cl_device_id*, void*, void*, cl_int*);
+static cl_command_queue (*clCreateCommandQueue)(cl_context, cl_device_id, cl_bitfield, cl_int*);
+static cl_mem (*clCreateBuffer)(cl_context, cl_bitfield, size_t, void*, cl_int*);
+static cl_int (*clEnqueueWriteBuffer)(cl_command_queue, cl_mem, cl_uint, size_t, size_t, const void*, cl_uint, const cl_event*, cl_event*);
+static cl_int (*clEnqueueReadBuffer)(cl_command_queue, cl_mem, cl_uint, size_t, size_t, void*, cl_uint, const cl_event*, cl_event*);
+static cl_program (*clCreateProgramWithSource)(cl_context, cl_uint, const char**, const size_t*, cl_int*);
+static cl_int (*clBuildProgram)(cl_program, cl_uint, const cl_device_id*, const char*, void*, void*);
+static cl_int (*clGetProgramBuildInfo)(cl_program, cl_device_id, cl_uint, size_t, void*, size_t*);
+#define CL_PROGRAM_BUILD_LOG 0x1183
+static cl_kernel (*clCreateKernel)(cl_program, const char*, cl_int*);
+static cl_int (*clSetKernelArg)(cl_kernel, cl_uint, size_t, const void*);
+static cl_int (*clEnqueueNDRangeKernel)(cl_command_queue, cl_kernel, cl_uint, const size_t*, const size_t*, const size_t*, cl_uint, const cl_event*, cl_event*);
+static cl_int (*clFinish)(cl_command_queue);
+static cl_int (*clReleaseMemObject)(cl_mem);
+static cl_int (*clReleaseKernel)(cl_kernel);
+static cl_int (*clReleaseProgram)(cl_program);
+static cl_int (*clReleaseCommandQueue)(cl_command_queue);
+static cl_int (*clReleaseContext)(cl_context);
+
+/* OpenCL state */
+static cl_context g_cl_ctx = NULL;
+static cl_command_queue g_cl_queue = NULL;
+static cl_program g_cl_prog = NULL;
+static cl_kernel g_cl_matmul = NULL;
+static int g_use_gpu = 0;
+
+/* OpenCL kernel: each work-item processes 4 neurons sharing one packed row.
+ * inv_scale = 1/weight_scale (computed on host). */
+static const char* g_cl_kernel_src =
+"__kernel void ternary_matmul(__global const float* input,\n"
+"  __global const uchar* wpacked, float inv_scale,\n"
+"  __global float* output, int K, int quarter) {\n"
+"  int pr = get_global_id(0);\n"
+"  if (pr >= quarter) return;\n"
+"  float a0=0,a1=0,a2=0,a3=0;\n"
+"  __global const uchar* w = wpacked + pr * K;\n"
+"  for (int k = 0; k < K; k++) {\n"
+"    float x = input[k];\n"
+"    uchar b = w[k];\n"
+"    a0 += x * (float)((int)(b     & 3) - 1);\n"
+"    a1 += x * (float)((int)(b>>2  & 3) - 1);\n"
+"    a2 += x * (float)((int)(b>>4  & 3) - 1);\n"
+"    a3 += x * (float)((int)(b>>6      ) - 1);\n"
+"  }\n"
+"  output[pr]             = a0 * inv_scale;\n"
+"  output[pr + quarter]   = a1 * inv_scale;\n"
+"  output[pr + quarter*2] = a2 * inv_scale;\n"
+"  output[pr + quarter*3] = a3 * inv_scale;\n"
+"}\n";
+
+/* Persistent GPU buffers (grow-only, freed at shutdown) */
+static cl_mem g_cl_input_buf = NULL;
+static cl_mem g_cl_output_buf = NULL;
+static int g_cl_input_cap = 0;
+static int g_cl_output_cap = 0;
+
+/* Load OpenCL lib and bind functions */
+static int ocl_load(void) {
+    const char* paths[] = {
+#ifdef __ANDROID__
+        "libOpenCL.so",
+        "/vendor/lib64/libOpenCL.so",
+        "/system/vendor/lib64/libOpenCL.so",
+        "/system/lib64/libOpenCL.so",
+        "/data/local/tmp/libOpenCL.so",
+#else
+        "libOpenCL.so.1",
+        "libOpenCL.so",
+#endif
+        NULL
+    };
+    for (int i=0; paths[i]; i++) {
+        g_ocl = dlopen(paths[i], RTLD_LAZY | RTLD_LOCAL);
+        if (g_ocl) break;
+    }
+    if (!g_ocl) {
+        fprintf(stderr, "OpenCL: dlopen failed (no libOpenCL.so on this device)\n");
+        return -1;
+    }
+#define LOAD_SYM(name) do { name = dlsym(g_ocl, #name); if (!name) { fprintf(stderr, "OpenCL: missing %s\n", #name); dlclose(g_ocl); g_ocl=NULL; return -1; } } while(0)
+    LOAD_SYM(clGetPlatformIDs);
+    LOAD_SYM(clGetDeviceIDs);
+    LOAD_SYM(clCreateContext);
+    LOAD_SYM(clCreateCommandQueue);
+    LOAD_SYM(clCreateBuffer);
+    LOAD_SYM(clEnqueueWriteBuffer);
+    LOAD_SYM(clEnqueueReadBuffer);
+    LOAD_SYM(clCreateProgramWithSource);
+    LOAD_SYM(clBuildProgram);
+    LOAD_SYM(clGetProgramBuildInfo);
+    LOAD_SYM(clCreateKernel);
+    LOAD_SYM(clSetKernelArg);
+    LOAD_SYM(clEnqueueNDRangeKernel);
+    LOAD_SYM(clFinish);
+    LOAD_SYM(clReleaseMemObject);
+    LOAD_SYM(clReleaseKernel);
+    LOAD_SYM(clReleaseProgram);
+    LOAD_SYM(clReleaseCommandQueue);
+    LOAD_SYM(clReleaseContext);
+#undef LOAD_SYM
+    return 0;
+}
 
 /* SIMD detection */
 #if defined(__AVX2__)
@@ -1081,5 +1220,119 @@ void gqa_attention_causal(
     task.base_pos = base_pos;
 
     pool_dispatch(attn_pool_fn, &task);
+}
+
+/* ============================================================================
+ * Real OpenCL GPU path (dynamic dlopen, works on Redmi Note 13 Pro 5G Mali-G610)
+ * ============================================================================ */
+static cl_device_id g_cl_device = NULL;
+
+int ops_opencl_init(void) {
+    if (g_use_gpu) return 0;
+    if (ocl_load() != 0) return -1;
+
+    cl_int err = 0;
+    cl_platform_id plats[4]; cl_uint nplat = 0;
+    if (clGetPlatformIDs(4, plats, &nplat) != CL_SUCCESS || nplat == 0) {
+        fprintf(stderr, "OpenCL: no platforms\n"); return -1;
+    }
+    cl_device_id devs[4]; cl_uint ndev = 0;
+    for (cl_uint p = 0; p < nplat; p++) {
+        if (clGetDeviceIDs(plats[p], CL_DEVICE_TYPE_GPU, 4, devs, &ndev) == CL_SUCCESS && ndev > 0) {
+            g_cl_device = devs[0]; break;
+        }
+    }
+    if (!g_cl_device) { fprintf(stderr, "OpenCL: no GPU device (Mali?)\n"); return -1; }
+
+    g_cl_ctx = clCreateContext(NULL, 1, &g_cl_device, NULL, NULL, &err);
+    if (err != CL_SUCCESS || !g_cl_ctx) { fprintf(stderr, "OpenCL: ctx fail %d\n", err); return -1; }
+
+    g_cl_queue = clCreateCommandQueue(g_cl_ctx, g_cl_device, 0, &err);
+    if (err != CL_SUCCESS) { fprintf(stderr, "OpenCL: queue fail\n"); return -1; }
+
+    const char* src = g_cl_kernel_src;
+    g_cl_prog = clCreateProgramWithSource(g_cl_ctx, 1, &src, NULL, &err);
+    if (err != CL_SUCCESS) return -1;
+
+    err = clBuildProgram(g_cl_prog, 1, &g_cl_device, "-cl-fast-relaxed-math -cl-mad-enable", NULL, NULL);
+    if (err != CL_SUCCESS) {
+        char log[2048]; size_t logsz;
+        clGetProgramBuildInfo(g_cl_prog, g_cl_device, CL_PROGRAM_BUILD_LOG, sizeof(log), log, &logsz);
+        fprintf(stderr, "OpenCL build log: %s\n", log);
+        return -1;
+    }
+    g_cl_matmul = clCreateKernel(g_cl_prog, "ternary_matmul", &err);
+    if (err != CL_SUCCESS) return -1;
+
+    g_use_gpu = 1;
+    fprintf(stderr, "OpenCL GPU accel ENABLED (Mali-G610 on Dimensity 7200)\n");
+    return 0;
+}
+
+void ops_opencl_shutdown(void) {
+    if (g_cl_input_buf) { clReleaseMemObject(g_cl_input_buf); g_cl_input_buf = NULL; }
+    if (g_cl_output_buf) { clReleaseMemObject(g_cl_output_buf); g_cl_output_buf = NULL; }
+    g_cl_input_cap = g_cl_output_cap = 0;
+    if (g_cl_matmul) clReleaseKernel(g_cl_matmul);
+    if (g_cl_prog) clReleaseProgram(g_cl_prog);
+    if (g_cl_queue) clReleaseCommandQueue(g_cl_queue);
+    if (g_cl_ctx) clReleaseContext(g_cl_ctx);
+    if (g_ocl) dlclose(g_ocl);
+    g_use_gpu = 0;
+}
+
+int ternary_matmul_cl(const float *input, const uint8_t *weight_packed, float scale,
+                      float *output, int M, int K, int N) {
+    /* GPU only for decode (M=1); batch/prefill uses CPU thread pool */
+    if (!g_use_gpu || M != 1) {
+        ternary_matmul(input, weight_packed, scale, output, M, K, N);
+        return 0;
+    }
+    cl_int err = 0;
+    int quarter = N / 4;
+    size_t w_bytes = (size_t)quarter * K;
+
+    /* Grow-only persistent input buffer */
+    if (K > g_cl_input_cap) {
+        if (g_cl_input_buf) clReleaseMemObject(g_cl_input_buf);
+        g_cl_input_buf = clCreateBuffer(g_cl_ctx, CL_MEM_READ_ONLY, K * sizeof(float), NULL, &err);
+        if (err != CL_SUCCESS) { g_cl_input_buf = NULL; goto cpu_fallback; }
+        g_cl_input_cap = K;
+    }
+    /* Grow-only persistent output buffer */
+    if (N > g_cl_output_cap) {
+        if (g_cl_output_buf) clReleaseMemObject(g_cl_output_buf);
+        g_cl_output_buf = clCreateBuffer(g_cl_ctx, CL_MEM_WRITE_ONLY, N * sizeof(float), NULL, &err);
+        if (err != CL_SUCCESS) { g_cl_output_buf = NULL; goto cpu_fallback; }
+        g_cl_output_cap = N;
+    }
+
+    /* Weight buffer: CL_MEM_USE_HOST_PTR avoids copy on UMA (shared memory) */
+    cl_mem cl_w = clCreateBuffer(g_cl_ctx, CL_MEM_READ_ONLY | 0x8 /*CL_MEM_USE_HOST_PTR*/,
+                                  w_bytes, (void*)weight_packed, &err);
+    if (err != CL_SUCCESS) goto cpu_fallback;
+
+    /* Upload input (small: 4096 floats = 16 KB) */
+    clEnqueueWriteBuffer(g_cl_queue, g_cl_input_buf, 0, 0, K * sizeof(float), input, 0, NULL, NULL);
+
+    /* GPU kernel uses inv_scale = 1/weight_scale */
+    float inv_scale = (scale > 1e-10f) ? 1.0f / scale : 0.0f;
+    clSetKernelArg(g_cl_matmul, 0, sizeof(cl_mem), &g_cl_input_buf);
+    clSetKernelArg(g_cl_matmul, 1, sizeof(cl_mem), &cl_w);
+    clSetKernelArg(g_cl_matmul, 2, sizeof(float), &inv_scale);
+    clSetKernelArg(g_cl_matmul, 3, sizeof(cl_mem), &g_cl_output_buf);
+    clSetKernelArg(g_cl_matmul, 4, sizeof(int), &K);
+    clSetKernelArg(g_cl_matmul, 5, sizeof(int), &quarter);
+
+    size_t global = (size_t)quarter;
+    clEnqueueNDRangeKernel(g_cl_queue, g_cl_matmul, 1, NULL, &global, NULL, 0, NULL, NULL);
+    clEnqueueReadBuffer(g_cl_queue, g_cl_output_buf, CL_TRUE, 0, N * sizeof(float), output, 0, NULL, NULL);
+
+    clReleaseMemObject(cl_w);
+    return 0;
+
+cpu_fallback:
+    ternary_matmul(input, weight_packed, scale, output, 1, K, N);
+    return 0;
 }
 
