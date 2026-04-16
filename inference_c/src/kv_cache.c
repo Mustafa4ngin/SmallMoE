@@ -81,17 +81,9 @@ int kv_cache_append(KVCache *cache, int layer_idx, int seq_len,
         memcpy(V_dst, V_src, kv_size * sizeof(float));
     }
 
-    /* Increment seq_len after EVERY layer append.
-     * All layers append to the same position (pos = seq_len before increment).
-     * After increment, next layer appends to the NEXT position — but we want same slot.
-     * Fix: use pos = seq_len - seq_len (i.e., old value) for ALL layers.
-     * Actually: track old_seq_len before first append, use that for all layers.
-     * Simpler: caller saves old_len, passes to append as base_pos.
-     * For now: increment only on last layer (original design). Caller must handle.
-     */
-    if (layer_idx == cache->num_layers - 1) {
-        cache->seq_len += seq_len;
-    }
+    /* Do not increment seq_len here — caller manages cache position.
+     * All layers append to the same position (base_pos from caller).
+     * Caller tracks seq_len and passes correct base_pos to each layer. */
     return cache->seq_len;
 }
 

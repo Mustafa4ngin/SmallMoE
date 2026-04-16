@@ -369,15 +369,16 @@ int model_load(Model *m, const char *path) {
 
 /* Config defaults */
 void config_default(Config *cfg) {
-    cfg->num_layers = 36;
-    cfg->hidden_size = 4096;
-    cfg->num_attention_heads = 32;
-    cfg->num_key_value_heads = 8;
+    /* BitNet-b1.58-2B-4T defaults (on bitnet-2b4t branch) */
+    cfg->num_layers = 30;
+    cfg->hidden_size = 2560;
+    cfg->num_attention_heads = 20;
+    cfg->num_key_value_heads = 5;
     cfg->head_dim = 128;
-    cfg->intermediate_size = 12288;
-    cfg->vocab_size = 151936;
-    cfg->rope_theta = 1000000.0f;
-    cfg->rms_norm_eps = 1e-6f;
-    cfg->max_position_embeddings = 40960;
-    cfg->eos_token_id = 151645;
+    cfg->intermediate_size = 6912;
+    cfg->vocab_size = 128256;
+    cfg->rope_theta = 500000.0f;
+    cfg->rms_norm_eps = 1e-5f;
+    cfg->max_position_embeddings = 4096;
+    cfg->eos_token_id = 128001;
 }

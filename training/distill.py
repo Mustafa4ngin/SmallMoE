@@ -98,6 +98,12 @@ class DistillationTrainer:
         if self._teacher_loaded:
             return
         from transformers import AutoModelForCausalLM
+        # Clean up previous teacher to avoid VRAM leak
+        if self._teacher is not None:
+            del self._teacher
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
         print(f"Loading teacher model: {self.teacher_name}...")
         self._teacher = AutoModelForCausalLM.from_pretrained(
             self.teacher_name, torch_dtype=torch.bfloat16,

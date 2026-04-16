@@ -368,7 +368,12 @@ static PreToken *pre_tokenize(const char *text, int text_len, int *out_count) {
 
     #define EMIT(s, l) do { \
         if ((l) > 0) { \
-            if (count >= cap) { cap *= 2; tokens = (PreToken *)realloc(tokens, cap * sizeof(PreToken)); } \
+            if (count >= cap) { \
+                cap *= 2; \
+                PreToken *new_tokens = (PreToken *)realloc(tokens, cap * sizeof(PreToken)); \
+                if (new_tokens == NULL) { free(tokens); return NULL; } \
+                tokens = new_tokens; \
+            } \
             tokens[count].start = (s); tokens[count].len = (l); count++; \
         } \
     } while(0)
@@ -565,7 +570,12 @@ static Segment *split_special_tokens(Tokenizer *tok, const char *text, int text_
             if (pos + slen <= text_len && memcmp(text + pos, SPECIAL_PATTERNS[s], slen) == 0) {
                 int sid = vocab_hash_lookup(tok, SPECIAL_PATTERNS[s], slen);
                 if (sid >= 0) {
-                    if (count >= cap) { cap *= 2; segs = (Segment *)realloc(segs, cap * sizeof(Segment)); }
+                    if (count >= cap) { \
+                        cap *= 2; \
+                        Segment *new_segs = (Segment *)realloc(segs, cap * sizeof(Segment)); \
+                        if (new_segs == NULL) { free(segs); return NULL; } \
+                        segs = new_segs; \
+                    }
                     segs[count].start = pos;
                     segs[count].len = slen;
                     segs[count].token_id = sid;

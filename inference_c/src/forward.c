@@ -161,17 +161,17 @@ static void layer_forward(Layer *layer, const Config *cfg,
     rope(Q, NULL, pos_ids, seq_len, heads, hd, cfg->rope_theta);
     rope(K, NULL, pos_ids, seq_len, kv_heads, hd, cfg->rope_theta);
 
-    /* KV cache: append current K,V, then get full cache for attention */
+    /* KV cache: append current K,V, then get full cache for attention.
+     * Caller (model_forward) tracks seq_len and passes correct base_pos. */
     int kv_len = seq_len;
     const float *K_full = K, *V_full = V;
     if (tq_cache != NULL) {
         tq_cache_append(tq_cache, layer_idx, seq_len, K, V);
         tq_cache_get(tq_cache, layer_idx, &K_full, &V_full, &kv_len);
     } else if (cache != NULL) {
-        int old_len = cache->seq_len;
         kv_cache_append(cache, layer_idx, seq_len, K, V);
         kv_cache_get(cache, layer_idx, &K_full, &V_full);
-        kv_len = old_len + seq_len;
+        kv_len = cache->seq_len;  /* Updated by caller after all layers */
     }
 
     /* GQA attention (uses full cache K/V for autoregressive) */
@@ -280,7 +280,9 @@ void model_forward(Model *m, int *input_ids, int seq_len,
         }
     }
 
-    /* 36 layers (persistent buffers, no malloc per forward) */
+    /* 36 layers (persistent buffers, no malloc per forward).
+     * All layers append to the same cache position (base_pos).
+     * Update cache seq_len once after all layers complete. */
     float *layer_out = bufs->layer_out;
     for (int l = 0; l < cfg->num_layers; l++) {
         layer_forward(&m->layers[l], cfg, hidden, layer_out,
@@ -290,6 +292,9 @@ void model_forward(Model *m, int *input_ids, int seq_len,
         hidden = layer_out;
         layer_out = tmp;
     }
+    /* Update cache seq_len after all layers appended to same position */
+    if (cache != NULL) cache->seq_len += seq_len;
+    if (tq_cache != NULL) tq_cache->seq_len += seq_len;
 
     /* Final norm */
     for (int s = 0; s < seq_len; s++) {

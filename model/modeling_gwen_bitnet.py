@@ -178,7 +178,12 @@ class GwenBitNetMLP(nn.Module):
         self.gate_proj = BitLinear(config.hidden_size, config.intermediate_size, bias=False, use_rms_norm=use_rms, rms_norm_eps=eps)
         self.up_proj = BitLinear(config.hidden_size, config.intermediate_size, bias=False, use_rms_norm=use_rms, rms_norm_eps=eps)
         self.down_proj = BitLinear(config.intermediate_size, config.hidden_size, bias=False, use_rms_norm=use_rms, rms_norm_eps=eps)
-        self.act_fn = nn.SiLU()
+        if config.hidden_act == "relu2":
+            self.act_fn = lambda x: torch.relu(x) ** 2
+        elif config.hidden_act == "silu":
+            self.act_fn = nn.SiLU()
+        else:
+            self.act_fn = nn.SiLU()
 
         # ffn_sub_norm only when NOT using per-linear RMSNorm
         if not use_rms:

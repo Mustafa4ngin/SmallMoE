@@ -270,7 +270,9 @@ static struct {
 #endif
 } g_pool;
 
-/* Static buffers freed by ops_thread_pool_shutdown */
+/* Static buffers freed by ops_thread_pool_shutdown.
+ * Protected by g_buffer_mtx for thread-safety. */
+static pthread_mutex_t g_buffer_mtx = PTHREAD_MUTEX_INITIALIZER;
 static int8_t *s_input_q = NULL;
 static int s_input_q_cap = 0;
 static float *g_rope_inv_freq = NULL;
@@ -693,13 +695,16 @@ void ternary_matmul(
      * 3. Multi-threaded across output neurons
      * 4. Single dequant at the end: output = acc / (input_scale * weight_scale)
      */
-    /* file-scope: freed by ops_thread_pool_shutdown */
+    /* file-scope: freed by ops_thread_pool_shutdown.
+     * Protected by g_buffer_mtx for thread-safety. */
+    pthread_mutex_lock(&g_buffer_mtx);
     if (K > s_input_q_cap) {
         free(s_input_q);
         s_input_q = (int8_t *)malloc((size_t)K * sizeof(int8_t));
         s_input_q_cap = K;
     }
     int8_t *input_q = s_input_q;
+    pthread_mutex_unlock(&g_buffer_mtx);
 
     for (int m = 0; m < M; m++) {
         const float *inp_row = input + m * K;
@@ -1199,12 +1204,20 @@ void gqa_attention_causal(
     float scale = 1.0f / sqrtf((float)head_dim);
 
     int nth = g_pool.active ? g_pool.num_threads : 1;
+    pthread_mutex_lock(&g_buffer_mtx);
     if (kv_seq_len > s_attn_cap || nth > s_attn_nth) {
         free(s_attn_scores);
         s_attn_cap = kv_seq_len;
         s_attn_nth = nth;
-        s_attn_scores = (float *)malloc((size_t)nth * kv_seq_len * sizeof(float));
+        /* Integer overflow check */
+        size_t total_bytes = (size_t)nth * kv_seq_len * sizeof(float);
+        if (total_bytes / sizeof(float) != (size_t)nth * kv_seq_len) {
+            pthread_mutex_unlock(&g_buffer_mtx);
+            return;  /* Overflow, skip allocation */
+        }
+        s_attn_scores = (float *)malloc(total_bytes);
     }
+    pthread_mutex_unlock(&g_buffer_mtx);
     int base_pos = kv_seq_len - q_seq_len;
 
     AttnTask task;
@@ -1294,20 +1307,22 @@ int ternary_matmul_cl(const float *input, const uint8_t *weight_packed, float sc
     size_t w_bytes = (size_t)quarter * K;
     cl_mem cl_w = NULL;
 
-    /* Grow-only persistent input buffer */
+    /* Grow-only persistent input buffer (protected by g_buffer_mtx) */
+    pthread_mutex_lock(&g_buffer_mtx);
     if (K > g_cl_input_cap) {
-        if (g_cl_input_buf) clReleaseMemObject(g_cl_input_buf);
+        if (g_cl_input_buf) { clReleaseMemObject(g_cl_input_buf); g_cl_input_buf = NULL; }
         g_cl_input_buf = clCreateBuffer(g_cl_ctx, CL_MEM_READ_ONLY, K * sizeof(float), NULL, &err);
-        if (err != CL_SUCCESS) { g_cl_input_buf = NULL; goto cpu_fallback; }
+        if (err != CL_SUCCESS) { g_cl_input_buf = NULL; g_cl_input_cap = 0; pthread_mutex_unlock(&g_buffer_mtx); goto cpu_fallback; }
         g_cl_input_cap = K;
     }
     /* Grow-only persistent output buffer */
     if (N > g_cl_output_cap) {
-        if (g_cl_output_buf) clReleaseMemObject(g_cl_output_buf);
+        if (g_cl_output_buf) { clReleaseMemObject(g_cl_output_buf); g_cl_output_buf = NULL; }
         g_cl_output_buf = clCreateBuffer(g_cl_ctx, CL_MEM_WRITE_ONLY, N * sizeof(float), NULL, &err);
-        if (err != CL_SUCCESS) { g_cl_output_buf = NULL; goto cpu_fallback; }
+        if (err != CL_SUCCESS) { g_cl_output_buf = NULL; g_cl_output_cap = 0; pthread_mutex_unlock(&g_buffer_mtx); goto cpu_fallback; }
         g_cl_output_cap = N;
     }
+    pthread_mutex_unlock(&g_buffer_mtx);
 
     /* Weight buffer: CL_MEM_USE_HOST_PTR avoids copy on UMA (shared memory) */
     cl_w = clCreateBuffer(g_cl_ctx, CL_MEM_READ_ONLY | 0x8 /*CL_MEM_USE_HOST_PTR*/,

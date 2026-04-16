@@ -151,12 +151,12 @@ def train(args):
         model.gradient_checkpointing = True
 
         def make_ckpt_forward(module, orig_fn):
-            def ckpt_forward(*fwd_args, **fwd_kwargs):
+            def ckpt_forward(*fwd_args, **fwd_kwargs, _fn=orig_fn):
                 if module.training:
                     return torch.utils.checkpoint.checkpoint(
-                        orig_fn, *fwd_args, use_reentrant=False, **fwd_kwargs
+                        _fn, *fwd_args, use_reentrant=False, **fwd_kwargs
                     )
-                return orig_fn(*fwd_args, **fwd_kwargs)
+                return _fn(*fwd_args, **fwd_kwargs)
             return ckpt_forward
 
         for layer in model.model.layers:
