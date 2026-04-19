@@ -1375,6 +1375,9 @@ int gated_delta_net_forward(const float *x, struct GatedDeltaNetLayer *gdn,
                             float *out, int seq_len, int hidden_size) {
     if (!x || !gdn || !out || seq_len <= 0 || hidden_size <= 0) return -1;
 
+    fprintf(stderr, "[GDN] ENTER seq_len=%d hidden=%d H=%d D=%d\n", seq_len, hidden_size, gdn->num_heads, gdn->head_dim);
+    fflush(stderr);
+
     int H = gdn->num_heads;
     int D = gdn->head_dim;
     int state_stride = D * D;
@@ -1387,18 +1390,25 @@ int gated_delta_net_forward(const float *x, struct GatedDeltaNetLayer *gdn,
     float *z = (float *)malloc((size_t)seq_len * hidden_size * sizeof(float));
     float *tmp = (float *)malloc((size_t)seq_len * hidden_size * sizeof(float));
 
+    fprintf(stderr, "[GDN] malloc proj=%p z=%p tmp=%p\n", proj, z, tmp);
+    fflush(stderr);
+
     if (!proj || !z || !tmp) {
+        fprintf(stderr, "[GDN] ERROR malloc failed\n");
+        fflush(stderr);
         free(proj); free(z); free(tmp);
         return -1;
     }
 
     /* 1. Pre-norm */
+    fprintf(stderr, "[GDN] step 1: pre-norm\n"); fflush(stderr);
     for (int s = 0; s < seq_len; s++) {
         rms_norm(x + s * hidden_size, gdn->norm.weight, tmp + s * hidden_size, hidden_size, 1e-6f);
     }
 
     /* 2. in_proj_qkv (packed ternary) */
-    /* dtype=0 means packed ternary (uint8); dtype!=0 means bf16/f32 (unsupported here) */
+    fprintf(stderr, "[GDN] step 2: in_proj_qkv ternary_matmul M=%d K=%d N=%d\n", seq_len, hidden_size, 3*hidden_size);
+    fflush(stderr);
     if (gdn->in_proj_qkv.dtype != 0) {
         fprintf(stderr, "Error: GDN in_proj_qkv is not packed ternary (dtype=%d)\n", gdn->in_proj_qkv.dtype);
         free(proj); free(z); free(tmp);
@@ -1406,8 +1416,10 @@ int gated_delta_net_forward(const float *x, struct GatedDeltaNetLayer *gdn,
     }
     ternary_matmul(tmp, gdn->in_proj_qkv.weight, gdn->in_proj_qkv.scale,
                    proj, seq_len, hidden_size, 3 * hidden_size);
+    fprintf(stderr, "[GDN] in_proj_qkv DONE\n"); fflush(stderr);
 
     /* 3. in_proj_z */
+    fprintf(stderr, "[GDN] step 3: in_proj_z\n"); fflush(stderr);
     if (gdn->in_proj_z.dtype != 0) {
         fprintf(stderr, "Error: GDN in_proj_z is not packed ternary (dtype=%d)\n", gdn->in_proj_z.dtype);
         free(proj); free(z); free(tmp);
@@ -1415,10 +1427,13 @@ int gated_delta_net_forward(const float *x, struct GatedDeltaNetLayer *gdn,
     }
     ternary_matmul(tmp, gdn->in_proj_z.weight, gdn->in_proj_z.scale,
                    z, seq_len, hidden_size, hidden_size);
+    fprintf(stderr, "[GDN] in_proj_z DONE\n"); fflush(stderr);
 
     /* 4. in_proj_a and in_proj_b (for alpha/beta) */
+    fprintf(stderr, "[GDN] step 4: malloc a/b\n"); fflush(stderr);
     float *a = (float *)malloc((size_t)seq_len * H * sizeof(float));
     float *b = (float *)malloc((size_t)seq_len * H * sizeof(float));
+    fprintf(stderr, "[GDN] a=%p b=%p\n", a, b); fflush(stderr);
     if (gdn->in_proj_a.dtype != 0 || gdn->in_proj_b.dtype != 0) {
         fprintf(stderr, "Error: GDN in_proj_a/b is not packed ternary (dtype a=%d b=%d)\n",
                 gdn->in_proj_a.dtype, gdn->in_proj_b.dtype);
@@ -1427,9 +1442,12 @@ int gated_delta_net_forward(const float *x, struct GatedDeltaNetLayer *gdn,
     }
     ternary_matmul(tmp, gdn->in_proj_a.weight, gdn->in_proj_a.scale, a, seq_len, hidden_size, H);
     ternary_matmul(tmp, gdn->in_proj_b.weight, gdn->in_proj_b.scale, b, seq_len, hidden_size, H);
+    fprintf(stderr, "[GDN] in_proj_a/b DONE\n"); fflush(stderr);
 
     /* 5. Per-token processing (decode friendly) */
+    fprintf(stderr, "[GDN] step 5: per-token loop start (seq_len=%d)\n", seq_len); fflush(stderr);
     for (int s = 0; s < seq_len; s++) {
+        if (s == 0) { fprintf(stderr, "[GDN]   token 0 start\n"); fflush(stderr); }
         float *q_s = q + s * hidden_size;
         float *k_s = k + s * hidden_size;
         float *v_s = v + s * hidden_size;
@@ -1450,6 +1468,7 @@ int gated_delta_net_forward(const float *x, struct GatedDeltaNetLayer *gdn,
                 kh[d] /= nk;
             }
         }
+        if (s == 0) { fprintf(stderr, "[GDN]   token 0 L2 norm done\n"); fflush(stderr); }
 
         /* Compute g_t and beta_t per head */
         float g[H], beta[H];
@@ -1462,6 +1481,7 @@ int gated_delta_net_forward(const float *x, struct GatedDeltaNetLayer *gdn,
             g[h] = expf(alpha);
             beta[h] = 1.0f / (1.0f + expf(-bt)); /* sigmoid */
         }
+        if (s == 0) { fprintf(stderr, "[GDN]   token 0 g/beta done\n"); fflush(stderr); }
 
         /* Recurrent state update (per head) */
         for (int h = 0; h < H; h++) {
@@ -1507,6 +1527,7 @@ int gated_delta_net_forward(const float *x, struct GatedDeltaNetLayer *gdn,
             /* write back to q_s temporarily */
             for (int d = 0; d < D; d++) qh[d] = out_h[d];
         }
+        if (s == 0) { fprintf(stderr, "[GDN]   token 0 state update done\n"); fflush(stderr); }
 
         /* Combine heads back to hidden_size (simple concat for now) */
         /* In real impl this should respect linear_value_head_dim etc. */
@@ -1517,6 +1538,7 @@ int gated_delta_net_forward(const float *x, struct GatedDeltaNetLayer *gdn,
             float sig = 1.0f / (1.0f + expf(-z[s * hidden_size + j]));
             out[s * hidden_size + j] *= sig;
         }
+        if (s == 0) { fprintf(stderr, "[GDN]   token 0 z-gate done\n"); fflush(stderr); }
 
         /* out_proj (packed) */
         if (gdn->out_proj.dtype != 0) {
@@ -1527,7 +1549,9 @@ int gated_delta_net_forward(const float *x, struct GatedDeltaNetLayer *gdn,
         ternary_matmul(out + s * hidden_size, gdn->out_proj.weight, gdn->out_proj.scale,
                        tmp + s * hidden_size, 1, hidden_size, hidden_size);
         memcpy(out + s * hidden_size, tmp + s * hidden_size, hidden_size * sizeof(float));
+        if (s == 0) { fprintf(stderr, "[GDN]   token 0 out_proj done\n"); fflush(stderr); }
     }
+    fprintf(stderr, "[GDN] step 5: per-token loop DONE\n"); fflush(stderr);
 
     free(proj);
     free(z);
@@ -1535,6 +1559,7 @@ int gated_delta_net_forward(const float *x, struct GatedDeltaNetLayer *gdn,
     free(a);
     free(b);
 
+    fprintf(stderr, "[GDN] EXIT success\n"); fflush(stderr);
     return 0;
 }
 
