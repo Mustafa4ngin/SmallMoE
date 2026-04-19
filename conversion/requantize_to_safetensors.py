@@ -23,12 +23,17 @@ from safetensors.torch import save_file
 
 
 # Weight names that should be packed as ternary
-# Includes standard attention/FFN projections AND Gated DeltaNet (linear_attn) projections
+# Standard attention/FFN projections (NOT GDN — GDN projections are bf16 for compatibility)
 TERNARY_SUFFIXES = (
     "q_proj.weight", "k_proj.weight", "v_proj.weight", "o_proj.weight",
     "gate_proj.weight", "up_proj.weight", "down_proj.weight",
     "lm_head.weight",
-    # Gated DeltaNet (linear attention) projections for Qwen3.5 hybrid models
+)
+
+# Gated DeltaNet (linear_attn) special tensors — NOT ternary, keep original dtype
+# These are fp32 parameters (decay, bias) or bf16 projections (in_proj_* may not be %4)
+GDN_SPECIAL = (
+    "A_log", "dt_bias", "conv1d.weight", "norm.weight",
     "in_proj_qkv.weight", "in_proj_z.weight", "in_proj_a.weight", "in_proj_b.weight",
     "out_proj.weight",
 )
@@ -133,7 +138,6 @@ def convert(args):
 
         if is_ternary:
             # Prune FFN only if prune_ffn=True (opt-in, disabled by default for quality)
-            # Pruning destroys model capacity (e.g., 6144→1536 = 75% loss)
             if prune_ffn and intermediate_size and "mlp" in name:
                 if "down_proj" in name:
                     if tensor.shape[1] > intermediate_size:
@@ -145,17 +149,13 @@ def convert(args):
                         tensor = tensor[:intermediate_size, :]
             
             # Prune lm_head vocab only if prune_vocab=True (opt-in)
-            # Pruning vocab (e.g., 248320→62080) limits output tokens → BROKEN model
             if prune_vocab and vocab_size and name == "lm_head.weight":
                 if tensor.shape[0] > vocab_size:
                     print(f"[INFO] Pruning {name}: {tensor.shape} -> [{vocab_size}, {tensor.shape[1]}]")
                     tensor = tensor[:vocab_size, :]
             
-            # Quantize + pack (requires out_features % 4 == 0 for 4-trit packing)
-            # GDN projections (in_proj_a/b typically [hidden, num_heads] or [num_heads, hidden])
-            # must have dimension divisible by 4, otherwise skip packing
+            # Quantize + pack (requires out_features % 4 == 0)
             if tensor.shape[0] % 4 != 0:
-                # Cannot pack — keep as bf16 (will cause issues in engine, but at least doesn't crash converter)
                 print(f"[WARN] Cannot pack {name}: out_features={tensor.shape[0]} not divisible by 4, keeping bf16")
                 output_tensors[name] = tensor.to(torch.bfloat16)
                 stats["other"] += 1
@@ -166,14 +166,24 @@ def convert(args):
                 output_tensors[name.replace(".weight", ".weight_scale")] = torch.tensor([scale], dtype=torch.float32)
                 stats["packed"] += 1
                 print(f"  PACK {name}: {tensor.shape} -> {packed.shape}, scale={scale:.4f}")
+        
+        elif any(s in name for s in GDN_SPECIAL):
+            # GDN special tensors: keep original dtype (fp32 for A_log/dt_bias/conv1d, bf16 for norm)
+            # These are NOT ternary weights
+            output_tensors[name] = tensor
+            if "norm" in name:
+                stats["norm"] += 1
+            else:
+                stats["other"] += 1
+        
         elif is_norm or tensor.dim() == 1:
-            # Keep norms as bf16 (includes linear_attn.norm.weight for GDN)
+            # Standard norms (RMSNorm weights) — bf16
             output_tensors[name] = tensor.to(torch.bfloat16)
             stats["norm"] += 1
+        
         else:
-            # Non-weight tensors: A_log, dt_bias, conv1d.weight (GDN params) — keep original dtype
-            # These are fp32 parameters (decay rates, biases, conv kernels), NOT ternary weights
-            output_tensors[name] = tensor  # preserve original dtype (fp32/bf16)
+            # Embeddings, misc — bf16
+            output_tensors[name] = tensor.to(torch.bfloat16)
             stats["other"] += 1
 
     print(f"\nPacked: {stats['packed']}, Norms: {stats['norm']}, Other: {stats['other']}")
