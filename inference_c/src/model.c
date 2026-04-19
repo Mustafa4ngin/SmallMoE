@@ -109,25 +109,34 @@ static int load_packed_linear(Safetensors *st, PackedLinear *pl,
 }
 
 static int load_rmsnorm(Safetensors *st, RMSNorm *rn,
-                        const char *name, int hidden) {
+                        const char *name, int expected_size) {
     StTensor t;
     if (safetensors_get_tensor(st, name, &t) != 0) return 0; /* tolerate missing */
 
-    /* Allocate only if not already malloc'd by model_init */
-    if (!rn->weight) {
-        rn->weight = (float *)malloc((size_t)hidden * sizeof(float));
-        if (!rn->weight) return -1;
+    /* CRITICAL: Use ACTUAL tensor size from safetensors, NOT the expected_size parameter.
+     * This makes the engine work with any model size (quantized or full-precision).
+     * The expected_size parameter is kept for API compatibility but ignored for allocation. */
+    int actual_size = (int)t.shape[0];
+
+    /* Free any pre-existing allocation (from model_init or previous load) if size differs */
+    if (rn->weight) {
+        free(rn->weight);
+        rn->weight = NULL;
     }
+
+    /* Allocate with actual tensor size */
+    rn->weight = (float *)malloc((size_t)actual_size * sizeof(float));
+    if (!rn->weight) return -1;
 
     rn->eps = 1e-6f;  /* default */
 
     void *src = safetensors_data_ptr(st, &t);
     if (t.dtype == ST_DTYPE_BF16) {
-        copy_bf16_to_float(src, rn->weight, hidden);
+        copy_bf16_to_float(src, rn->weight, actual_size);
     } else if (t.dtype == ST_DTYPE_F16) {
-        copy_f16_to_float(src, rn->weight, hidden);
+        copy_f16_to_float(src, rn->weight, actual_size);
     } else {
-        memcpy(rn->weight, src, (size_t)hidden * sizeof(float));
+        memcpy(rn->weight, src, (size_t)actual_size * sizeof(float));
     }
     return 0;
 }
@@ -172,28 +181,31 @@ int model_init(Model *m, const Config *cfg) {
     for (int l = 0; l < cfg->num_layers; l++) {
         Layer *layer = &m->layers[l];
         int h = cfg->hidden_size;
-        int i = cfg->intermediate_size;
         int hd = cfg->head_dim;
 
-        /* Attention RMSNorms */
-        layer->attn.input_layernorm.weight = (float *)malloc(h * sizeof(float));
-        layer->attn.q_proj_norm.weight     = (float *)malloc(h * sizeof(float));
-        layer->attn.k_proj_norm.weight     = (float *)malloc(h * sizeof(float));
-        layer->attn.v_proj_norm.weight     = (float *)malloc(h * sizeof(float));
-        layer->attn.o_proj_norm.weight     = (float *)malloc(h * sizeof(float));
-        layer->attn.q_norm.weight          = (float *)malloc(hd * sizeof(float));
-        layer->attn.k_norm.weight          = (float *)malloc(hd * sizeof(float));
+        /* RMSNorm weights: NOT pre-allocated here.
+         * load_rmsnorm() allocates based on ACTUAL tensor size from safetensors.
+         * This makes the engine robust to any model size (quantized or real).
+         * PackedLinear weights are also not pre-allocated (zero-copy mmap). */
+
+        /* Attention RMSNorms - will be allocated by load_rmsnorm */
+        layer->attn.input_layernorm.weight = NULL;
+        layer->attn.q_proj_norm.weight     = NULL;
+        layer->attn.k_proj_norm.weight     = NULL;
+        layer->attn.v_proj_norm.weight     = NULL;
+        layer->attn.o_proj_norm.weight     = NULL;
+        layer->attn.q_norm.weight          = NULL;
+        layer->attn.k_norm.weight          = NULL;
 
         /* PackedLinear weights: NOT pre-allocated.
          * load_packed_linear() sets them to zero-copy mmap pointers.
          * Saves ~1.8 GB peak memory during loading. */
 
-        /* FFN RMSNorms */
-        int ii = cfg->intermediate_size;   // quantized size (1536)
-        layer->ffn.post_attention_layernorm.weight = (float *)malloc(h * sizeof(float));
-        layer->ffn.gate_proj_norm.weight           = (float *)malloc(h * sizeof(float));
-        layer->ffn.up_proj_norm.weight             = (float *)malloc(h * sizeof(float));
-        layer->ffn.down_proj_norm.weight           = (float *)malloc(ii * sizeof(float));
+        /* FFN RMSNorms - will be allocated by load_rmsnorm */
+        layer->ffn.post_attention_layernorm.weight = NULL;
+        layer->ffn.gate_proj_norm.weight           = NULL;
+        layer->ffn.up_proj_norm.weight             = NULL;
+        layer->ffn.down_proj_norm.weight           = NULL;
 
         /* FFN PackedLinear weights: set by load_packed_linear (mmap) */
 
@@ -400,12 +412,103 @@ int model_load(Model *m, const char *path) {
         snprintf(scale_name, sizeof(scale_name), "model.layers.%d.mlp.down_proj.weight_scale", l);
         load_packed_linear(st, &layer->ffn.down_proj, name, scale_name, 0, 0);
 
-        /* Gated DeltaNet (linear_attention) - COMPLETELY DISABLED */
+        /* Gated DeltaNet (linear_attention) loading for Qwen3.5-2B hybrid */
         if (layer->layer_type == 1) {
-            layer->layer_type = 0;
+            /* Load GDN tensors: linear_attn.* (NOT self_attn.*) */
+            char gdn_name[ST_MAX_NAME];
+            
+            /* GDN pre-norm */
+            snprintf(gdn_name, sizeof(gdn_name), "model.layers.%d.linear_attn.norm.weight", l);
+            load_rmsnorm(st, &layer->gdn.norm, gdn_name, h);
+            
+            /* GDN input projections (QKV combined + A/B/Z gates) */
+            snprintf(gdn_name, sizeof(gdn_name), "model.layers.%d.linear_attn.in_proj_qkv.weight", l);
+            snprintf(scale_name, sizeof(scale_name), "model.layers.%d.linear_attn.in_proj_qkv.weight_scale", l);
+            load_packed_linear(st, &layer->gdn.in_proj_qkv, gdn_name, scale_name, 0, 0);
+            
+            snprintf(gdn_name, sizeof(gdn_name), "model.layers.%d.linear_attn.in_proj_a.weight", l);
+            snprintf(scale_name, sizeof(scale_name), "model.layers.%d.linear_attn.in_proj_a.weight_scale", l);
+            load_packed_linear(st, &layer->gdn.in_proj_a, gdn_name, scale_name, 0, 0);
+            
+            snprintf(gdn_name, sizeof(gdn_name), "model.layers.%d.linear_attn.in_proj_b.weight", l);
+            snprintf(scale_name, sizeof(scale_name), "model.layers.%d.linear_attn.in_proj_b.weight_scale", l);
+            load_packed_linear(st, &layer->gdn.in_proj_b, gdn_name, scale_name, 0, 0);
+            
+            snprintf(gdn_name, sizeof(gdn_name), "model.layers.%d.linear_attn.in_proj_z.weight", l);
+            snprintf(scale_name, sizeof(scale_name), "model.layers.%d.linear_attn.in_proj_z.weight_scale", l);
+            load_packed_linear(st, &layer->gdn.in_proj_z, gdn_name, scale_name, 0, 0);
+            
+            /* GDN output projection */
+            snprintf(gdn_name, sizeof(gdn_name), "model.layers.%d.linear_attn.out_proj.weight", l);
+            snprintf(scale_name, sizeof(scale_name), "model.layers.%d.linear_attn.out_proj.weight_scale", l);
+            load_packed_linear(st, &layer->gdn.out_proj, gdn_name, scale_name, 0, 0);
+            
+            /* GDN recurrent parameters (A_log, dt_bias, conv1d) - fp32 arrays, not PackedLinear */
+            /* These are CRITICAL for GDN to function. If not loaded, fall back to full_attention. */
+            int gdn_param_size = layer->gdn.num_heads * sizeof(float);
+            int conv_size = 2048 * layer->gdn.conv_kernel_size * sizeof(float);
+            
+            /* Try to load A_log (log of decay parameter) */
+            snprintf(gdn_name, sizeof(gdn_name), "model.layers.%d.linear_attn.A_log", l);
+            StTensor a_log_t;
+            if (safetensors_get_tensor(st, gdn_name, &a_log_t) == 0) {
+                if (layer->gdn.A_log) free(layer->gdn.A_log);
+                layer->gdn.A_log = (float *)malloc(gdn_param_size);
+                void *src = safetensors_data_ptr(st, &a_log_t);
+                if (a_log_t.dtype == ST_DTYPE_F32) {
+                    memcpy(layer->gdn.A_log, src, gdn_param_size);
+                } else if (a_log_t.dtype == ST_DTYPE_BF16) {
+                    /* Convert bf16 to f32 */
+                    for (int i = 0; i < layer->gdn.num_heads; i++) {
+                        uint16_t bf = ((uint16_t *)src)[i];
+                        uint32_t f = (uint32_t)bf << 16;
+                        memcpy(&layer->gdn.A_log[i], &f, 4);
+                    }
+                }
+            } else {
+                /* A_log not found - GDN cannot function, fall back to full_attention */
+                fprintf(stderr, "[WARN] linear_attn.A_log not found for layer %d, using full_attention\n", l);
+                layer->layer_type = 0;
+            }
+            
+            if (layer->layer_type == 1) {
+                /* Load dt_bias */
+                snprintf(gdn_name, sizeof(gdn_name), "model.layers.%d.linear_attn.dt_bias", l);
+                StTensor dt_t;
+                if (safetensors_get_tensor(st, gdn_name, &dt_t) == 0) {
+                    if (layer->gdn.dt_bias) free(layer->gdn.dt_bias);
+                    layer->gdn.dt_bias = (float *)malloc(gdn_param_size);
+                    void *src = safetensors_data_ptr(st, &dt_t);
+                    if (dt_t.dtype == ST_DTYPE_F32) {
+                        memcpy(layer->gdn.dt_bias, src, gdn_param_size);
+                    } else if (dt_t.dtype == ST_DTYPE_BF16) {
+                        for (int i = 0; i < layer->gdn.num_heads; i++) {
+                            uint16_t bf = ((uint16_t *)src)[i];
+                            uint32_t f = (uint32_t)bf << 16;
+                            memcpy(&layer->gdn.dt_bias[i], &f, 4);
+                        }
+                    }
+                }
+                
+                /* Load conv1d_weight */
+                snprintf(gdn_name, sizeof(gdn_name), "model.layers.%d.linear_attn.conv1d.weight", l);
+                StTensor conv_t;
+                if (safetensors_get_tensor(st, gdn_name, &conv_t) == 0) {
+                    if (layer->gdn.conv1d_weight) free(layer->gdn.conv1d_weight);
+                    layer->gdn.conv1d_weight = (float *)malloc(conv_size);
+                    void *src = safetensors_data_ptr(st, &conv_t);
+                    if (conv_t.dtype == ST_DTYPE_F32) {
+                        memcpy(layer->gdn.conv1d_weight, src, conv_size);
+                    } else if (conv_t.dtype == ST_DTYPE_BF16) {
+                        for (int i = 0; i < 2048 * layer->gdn.conv_kernel_size; i++) {
+                            uint16_t bf = ((uint16_t *)src)[i];
+                            uint32_t f = (uint32_t)bf << 16;
+                            memcpy(&layer->gdn.conv1d_weight[i], &f, 4);
+                        }
+                    }
+                }
+            }
         }
-
-        /* (GDN loading completely removed) */
 
         /* LM head scale placeholder */
         /* In real load, we'd read actual scale tensors */
@@ -429,16 +532,20 @@ int model_load(Model *m, const char *path) {
     return 0;
 }
 
-/* Config defaults */
+/* Config defaults - REAL Qwen3.5-2B dimensions */
 void config_default(Config *cfg) {
-    /* Qwen3.5-2B BitNet/quantized defaults (from user's converted model) */
+    /* These are REAL Qwen3.5-2B sizes. The engine is robust to any size because:
+     * - model_init does NOT pre-allocate RMSNorms (load_rmsnorm uses actual tensor size)
+     * - load_packed_linear uses actual tensor shape (when expected=0,0)
+     * - layer_forward derives sizes from loaded PackedLinear weights
+     */
     cfg->num_layers = 24;
     cfg->hidden_size = 2048;
-    cfg->num_attention_heads = 4;        // q_proj=1024 → 4 heads
-    cfg->num_key_value_heads = 1;        // k/v_proj=128
-    cfg->head_dim = 256;
-    cfg->intermediate_size = 1536;       // QUANTIZED SIZE (critical)
-    cfg->vocab_size = 62080;             // QUANTIZED LM head size (critical)
+    cfg->num_attention_heads = 16;       // REAL: 16 heads for Qwen3.5-2B
+    cfg->num_key_value_heads = 2;        // REAL: GQA with 2 KV heads
+    cfg->head_dim = 128;                 // REAL: 128 dim per head (16*128=2048)
+    cfg->intermediate_size = 6144;       // REAL: SwiGLU intermediate
+    cfg->vocab_size = 248320;            // REAL: Qwen3.5-2B vocabulary
     cfg->rope_theta = 10000000.0f;
     cfg->rms_norm_eps = 1e-6f;
     cfg->max_position_embeddings = 262144;
