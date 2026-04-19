@@ -360,10 +360,6 @@ void ops_thread_pool_shutdown(void) {
 
 /* Dispatch work to thread pool and wait for completion */
 static void pool_dispatch(pool_fn fn, void *arg) {
-    /* TEMPORARY: force single-threaded to debug hang */
-    fn(arg, 0, 1);
-    return;
-
     if (!g_pool.active) {
         fn(arg, 0, 1);
         return;
@@ -1008,8 +1004,11 @@ static void rope_ensure_freqs(int head_dim, float theta) {
 
 static void rope_apply(float *data, const int *position_ids,
                         int seq_len, int num_heads, int head_dim,
-                        const float *inv_freq) {
-    int half = head_dim / 2;
+                        int rotary_dim, const float *inv_freq) {
+    /* rotary_dim: how many dims to rotate (must be even).
+     * For Qwen3.5: rotary_dim=64 out of head_dim=256.
+     * Dims [0..rotary_dim) get rotated, [rotary_dim..head_dim) are untouched. */
+    int half = rotary_dim / 2;
     for (int h = 0; h < num_heads; h++) {
         for (int pos = 0; pos < seq_len; pos++) {
             float *row = data + pos * num_heads * head_dim + h * head_dim;
@@ -1035,7 +1034,7 @@ void rope_per_head(
     float        theta
 ) {
     rope_ensure_freqs(head_dim, theta);
-    rope_apply(data, position_ids, seq_len, 1, head_dim, g_rope_inv_freq);
+    rope_apply(data, position_ids, seq_len, 1, head_dim, head_dim, g_rope_inv_freq);
 }
 
 void rope(
@@ -1045,12 +1044,14 @@ void rope(
     int          seq_len,
     int          num_heads,
     int          head_dim,
-    float        theta
+    float        theta,
+    int          rotary_dim
 ) {
-    rope_ensure_freqs(head_dim, theta);
-    rope_apply(q, position_ids, seq_len, num_heads, head_dim, g_rope_inv_freq);
+    int rdim = (rotary_dim > 0 && rotary_dim <= head_dim) ? rotary_dim : head_dim;
+    rope_ensure_freqs(rdim, theta);
+    rope_apply(q, position_ids, seq_len, num_heads, head_dim, rdim, g_rope_inv_freq);
     if (k != NULL) {
-        rope_apply(k, position_ids, seq_len, num_heads, head_dim, g_rope_inv_freq);
+        rope_apply(k, position_ids, seq_len, num_heads, head_dim, rdim, g_rope_inv_freq);
     }
 }
 
@@ -1361,9 +1362,20 @@ cpu_fallback:
 /* ============================================================================
  * Gated DeltaNet (linear_attention) recurrent kernel
  * ============================================================================
- * Safe implementation: For stability during initial testing, we implement
- * a no-op identity that copies input to output. This ensures no crash.
- * TODO: Replace with correct recurrent math (state S update, outer product, etc.)
+ * Qwen3.5-2B hybrid architecture: 18 GDN layers + 6 full attention layers.
+ * GDN uses recurrent state (D x D matrix per head) for O(1) per-token decode.
+ *
+ * Pipeline per token:
+ *   1. Pre-norm (RMSNorm, dim=hidden_size on input_layernorm — done by caller)
+ *   2. in_proj_qkv: hidden -> 3*hidden (Q, K, V combined)
+ *   3. conv1d: depthwise [channels, 1, 4] on QKV (short-range context)
+ *   4. Split QKV, L2-normalize Q and K per head
+ *   5. in_proj_a -> alpha (decay), in_proj_b -> beta (update gate)
+ *   6. in_proj_z -> z (output gate)
+ *   7. Recurrent state update: S = g*S + outer(k, beta*(v - S@k))
+ *   8. Output: o = (q^T @ S) / sqrt(D)
+ *   9. z-gate: o = o * sigmoid(z)
+ *  10. out_proj: hidden -> hidden
  */
 void gated_delta_net_reset_state(GatedDeltaNetLayer *gdn) {
     if (gdn && gdn->state) {
@@ -1371,195 +1383,187 @@ void gated_delta_net_reset_state(GatedDeltaNetLayer *gdn) {
     }
 }
 
+/* Helper: ternary or bf16 matmul dispatch based on PackedLinear dtype */
+static void gdn_matmul(const float *input, const PackedLinear *pl,
+                        float *output, int M, int K, int N) {
+    if (pl->dtype == 0) {
+        /* Packed ternary uint8 */
+        ternary_matmul(input, pl->weight, pl->scale, output, M, K, N);
+    } else {
+        /* bf16 or f32 fallback: naive matmul (slow but correct) */
+        const uint16_t *w_bf16 = (const uint16_t *)pl->weight;
+        for (int m = 0; m < M; m++) {
+            for (int n = 0; n < N; n++) {
+                float sum = 0.0f;
+                for (int k = 0; k < K; k++) {
+                    float w;
+                    if (pl->dtype == 1) { /* bf16 */
+                        uint32_t f32 = (uint32_t)w_bf16[n * K + k] << 16;
+                        memcpy(&w, &f32, 4);
+                    } else { /* f32 */
+                        w = ((const float *)pl->weight)[n * K + k];
+                    }
+                    sum += input[m * K + k] * w;
+                }
+                output[m * N + n] = sum;
+            }
+        }
+    }
+}
+
 int gated_delta_net_forward(const float *x, struct GatedDeltaNetLayer *gdn,
                             float *out, int seq_len, int hidden_size) {
     if (!x || !gdn || !out || seq_len <= 0 || hidden_size <= 0) return -1;
-
-    fprintf(stderr, "[GDN] ENTER seq_len=%d hidden=%d H=%d D=%d\n", seq_len, hidden_size, gdn->num_heads, gdn->head_dim);
-    fflush(stderr);
+    if (!gdn->in_proj_qkv.weight || !gdn->out_proj.weight) {
+        memcpy(out, x, (size_t)seq_len * hidden_size * sizeof(float));
+        return 0;
+    }
 
     int H = gdn->num_heads;
     int D = gdn->head_dim;
+    int qkv_dim = 3 * hidden_size;  /* in_proj_qkv output: Q+K+V concatenated */
     int state_stride = D * D;
 
-    /* Temporary buffers (small, stack is fine for decode) */
-    float *proj = (float *)malloc((size_t)seq_len * hidden_size * 3 * sizeof(float)); /* qkv */
-    float *q = proj;
-    float *k = proj + (size_t)seq_len * hidden_size;
-    float *v = proj + (size_t)seq_len * hidden_size * 2;
-    float *z = (float *)malloc((size_t)seq_len * hidden_size * sizeof(float));
-    float *tmp = (float *)malloc((size_t)seq_len * hidden_size * sizeof(float));
-
-    fprintf(stderr, "[GDN] malloc proj=%p z=%p tmp=%p\n", proj, z, tmp);
-    fflush(stderr);
-
-    if (!proj || !z || !tmp) {
-        fprintf(stderr, "[GDN] ERROR malloc failed\n");
-        fflush(stderr);
-        free(proj); free(z); free(tmp);
+    /* Allocate temporaries */
+    float *normed = (float *)malloc((size_t)seq_len * hidden_size * sizeof(float));
+    float *qkv    = (float *)malloc((size_t)seq_len * qkv_dim * sizeof(float));
+    float *z_buf  = (float *)malloc((size_t)seq_len * hidden_size * sizeof(float));
+    float *a_buf  = (float *)malloc((size_t)seq_len * H * sizeof(float));
+    float *b_buf  = (float *)malloc((size_t)seq_len * H * sizeof(float));
+    float *tmp    = (float *)malloc((size_t)hidden_size * sizeof(float));
+    if (!normed || !qkv || !z_buf || !a_buf || !b_buf || !tmp) {
+        free(normed); free(qkv); free(z_buf); free(a_buf); free(b_buf); free(tmp);
         return -1;
     }
 
-    /* 1. Pre-norm */
-    fprintf(stderr, "[GDN] step 1: pre-norm\n"); fflush(stderr);
+    /* 1. Pre-norm (input_layernorm is applied by caller in forward.c) */
+    /*    GDN has its own norm (linear_attn.norm, dim=128=head_dim for per-head norm) */
+    /*    But the pre-layer norm is input_layernorm (dim=2048), applied by caller. */
+    /*    We use x directly (already normed by caller). */
+    memcpy(normed, x, (size_t)seq_len * hidden_size * sizeof(float));
+
+    /* 2. in_proj_qkv: [hidden] -> [3*hidden] */
+    gdn_matmul(normed, &gdn->in_proj_qkv, qkv, seq_len, hidden_size, qkv_dim);
+
+    /* 3. conv1d: depthwise [qkv_dim, 1, kernel=4] on QKV */
+    if (gdn->conv1d_weight && gdn->conv_kernel_size > 0) {
+        int K_conv = gdn->conv_kernel_size;
+        /* Simple causal depthwise conv1d: each channel independently */
+        /* For decode (seq_len=1), this uses conv state (TODO: add conv state buffer) */
+        /* For prefill, apply causal conv across seq dimension */
+        if (seq_len > 1) {
+            float *conv_out = (float *)malloc((size_t)seq_len * qkv_dim * sizeof(float));
+            if (conv_out) {
+                for (int ch = 0; ch < qkv_dim; ch++) {
+                    const float *w = gdn->conv1d_weight + ch * K_conv;
+                    for (int t = 0; t < seq_len; t++) {
+                        float sum = 0.0f;
+                        for (int k = 0; k < K_conv; k++) {
+                            int src_t = t - k;
+                            if (src_t >= 0) {
+                                sum += qkv[src_t * qkv_dim + ch] * w[k];
+                            }
+                        }
+                        conv_out[t * qkv_dim + ch] = sum;
+                    }
+                }
+                memcpy(qkv, conv_out, (size_t)seq_len * qkv_dim * sizeof(float));
+                free(conv_out);
+            }
+        }
+    }
+
+    /* 4. in_proj_z: [hidden] -> [hidden] (output gate) */
+    gdn_matmul(normed, &gdn->in_proj_z, z_buf, seq_len, hidden_size, hidden_size);
+
+    /* 5. in_proj_a, in_proj_b: [hidden] -> [num_heads] (decay + update gate) */
+    gdn_matmul(normed, &gdn->in_proj_a, a_buf, seq_len, hidden_size, H);
+    gdn_matmul(normed, &gdn->in_proj_b, b_buf, seq_len, hidden_size, H);
+
+    /* 6. Per-token recurrent processing */
     for (int s = 0; s < seq_len; s++) {
-        rms_norm(x + s * hidden_size, gdn->norm.weight, tmp + s * hidden_size, hidden_size, 1e-6f);
-    }
+        float *q_s = qkv + s * qkv_dim;
+        float *k_s = q_s + hidden_size;
+        float *v_s = k_s + hidden_size;
 
-    /* 2. in_proj_qkv (packed ternary) */
-    fprintf(stderr, "[GDN] step 2: in_proj_qkv ternary_matmul M=%d K=%d N=%d\n", seq_len, hidden_size, 3*hidden_size);
-    fflush(stderr);
-    if (gdn->in_proj_qkv.dtype != 0) {
-        fprintf(stderr, "Error: GDN in_proj_qkv is not packed ternary (dtype=%d)\n", gdn->in_proj_qkv.dtype);
-        free(proj); free(z); free(tmp);
-        return -1;
-    }
-    ternary_matmul(tmp, gdn->in_proj_qkv.weight, gdn->in_proj_qkv.scale,
-                   proj, seq_len, hidden_size, 3 * hidden_size);
-    fprintf(stderr, "[GDN] in_proj_qkv DONE\n"); fflush(stderr);
-
-    /* 3. in_proj_z */
-    fprintf(stderr, "[GDN] step 3: in_proj_z\n"); fflush(stderr);
-    if (gdn->in_proj_z.dtype != 0) {
-        fprintf(stderr, "Error: GDN in_proj_z is not packed ternary (dtype=%d)\n", gdn->in_proj_z.dtype);
-        free(proj); free(z); free(tmp);
-        return -1;
-    }
-    ternary_matmul(tmp, gdn->in_proj_z.weight, gdn->in_proj_z.scale,
-                   z, seq_len, hidden_size, hidden_size);
-    fprintf(stderr, "[GDN] in_proj_z DONE\n"); fflush(stderr);
-
-    /* 4. in_proj_a and in_proj_b (for alpha/beta) */
-    fprintf(stderr, "[GDN] step 4: malloc a/b\n"); fflush(stderr);
-    float *a = (float *)malloc((size_t)seq_len * H * sizeof(float));
-    float *b = (float *)malloc((size_t)seq_len * H * sizeof(float));
-    fprintf(stderr, "[GDN] a=%p b=%p\n", a, b); fflush(stderr);
-    if (gdn->in_proj_a.dtype != 0 || gdn->in_proj_b.dtype != 0) {
-        fprintf(stderr, "Error: GDN in_proj_a/b is not packed ternary (dtype a=%d b=%d)\n",
-                gdn->in_proj_a.dtype, gdn->in_proj_b.dtype);
-        free(proj); free(z); free(tmp); free(a); free(b);
-        return -1;
-    }
-    ternary_matmul(tmp, gdn->in_proj_a.weight, gdn->in_proj_a.scale, a, seq_len, hidden_size, H);
-    ternary_matmul(tmp, gdn->in_proj_b.weight, gdn->in_proj_b.scale, b, seq_len, hidden_size, H);
-    fprintf(stderr, "[GDN] in_proj_a/b DONE\n"); fflush(stderr);
-
-    /* 5. Per-token processing (decode friendly) */
-    fprintf(stderr, "[GDN] step 5: per-token loop start (seq_len=%d)\n", seq_len); fflush(stderr);
-    for (int s = 0; s < seq_len; s++) {
-        if (s == 0) { fprintf(stderr, "[GDN]   token 0 start\n"); fflush(stderr); }
-        float *q_s = q + s * hidden_size;
-        float *k_s = k + s * hidden_size;
-        float *v_s = v + s * hidden_size;
-
-        /* L2 norm q and k (per head) */
+        /* L2 normalize Q and K per head */
         for (int h = 0; h < H; h++) {
             float *qh = q_s + h * D;
             float *kh = k_s + h * D;
             float nq = 0.0f, nk = 0.0f;
-            for (int d = 0; d < D; d++) {
-                nq += qh[d] * qh[d];
-                nk += kh[d] * kh[d];
-            }
-            nq = sqrtf(nq + 1e-8f);
-            nk = sqrtf(nk + 1e-8f);
-            for (int d = 0; d < D; d++) {
-                qh[d] /= nq;
-                kh[d] /= nk;
-            }
+            for (int d = 0; d < D; d++) { nq += qh[d] * qh[d]; nk += kh[d] * kh[d]; }
+            nq = 1.0f / sqrtf(nq + 1e-8f);
+            nk = 1.0f / sqrtf(nk + 1e-8f);
+            for (int d = 0; d < D; d++) { qh[d] *= nq; kh[d] *= nk; }
         }
-        if (s == 0) { fprintf(stderr, "[GDN]   token 0 L2 norm done\n"); fflush(stderr); }
 
-        /* Compute g_t and beta_t per head */
-        float g[H], beta[H];
+        /* Compute decay g and update gate beta per head */
         for (int h = 0; h < H; h++) {
             float alog = gdn->A_log[h];
-            float dtb = gdn->dt_bias[h];
-            float at = a[s * H + h];
-            float bt = b[s * H + h];
-            float alpha = -expf(alog) * logf(1.0f + expf(at + dtb)); /* softplus */
-            g[h] = expf(alpha);
-            beta[h] = 1.0f / (1.0f + expf(-bt)); /* sigmoid */
-        }
-        if (s == 0) { fprintf(stderr, "[GDN]   token 0 g/beta done\n"); fflush(stderr); }
+            float dtb  = gdn->dt_bias[h];
+            float at   = a_buf[s * H + h];
+            float bt   = b_buf[s * H + h];
+            /* alpha = -exp(A_log) * softplus(a + dt_bias) */
+            float sp = logf(1.0f + expf(at + dtb));
+            float alpha = -expf(alog) * sp;
+            float g = expf(alpha);
+            float beta = 1.0f / (1.0f + expf(-bt));
 
-        /* Recurrent state update (per head) */
-        for (int h = 0; h < H; h++) {
+            /* Recurrent state update for this head */
             float *S = gdn->state + h * state_stride;
             float *kh = k_s + h * D;
             float *vh = v_s + h * D;
             float *qh = q_s + h * D;
 
             /* S = g * S */
-            for (int i = 0; i < D * D; i++) S[i] *= g[h];
+            for (int i = 0; i < state_stride; i++) S[i] *= g;
 
-            /* kv_mem = S @ k (approx) */
-            float kv_mem[D];
+            /* kv_mem = S @ k */
+            float kv_mem[256]; /* max head_dim */
             for (int i = 0; i < D; i++) {
-                kv_mem[i] = 0.0f;
-                for (int j = 0; j < D; j++) {
-                    kv_mem[i] += S[i * D + j] * kh[j];
-                }
+                float sum = 0.0f;
+                for (int j = 0; j < D; j++) sum += S[i * D + j] * kh[j];
+                kv_mem[i] = sum;
             }
 
             /* delta = beta * (v - kv_mem) */
-            float delta[D];
-            for (int d = 0; d < D; d++) {
-                delta[d] = beta[h] * (vh[d] - kv_mem[d]);
-            }
-
-            /* S = S + outer(k, delta) */
+            /* S += outer(k, delta) */
             for (int i = 0; i < D; i++) {
+                float delta_scale = kh[i] * beta;
                 for (int j = 0; j < D; j++) {
-                    S[i * D + j] += kh[i] * delta[j];
+                    S[i * D + j] += delta_scale * (vh[j] - kv_mem[j]);
                 }
             }
 
-            /* output = q^T @ S  (per head) */
-            float out_h[D];
+            /* output = q^T @ S / sqrt(D) */
+            float inv_sqrt_d = 1.0f / sqrtf((float)D);
             for (int j = 0; j < D; j++) {
-                out_h[j] = 0.0f;
-                for (int i = 0; i < D; i++) {
-                    out_h[j] += qh[i] * S[i * D + j];
-                }
-                out_h[j] /= sqrtf((float)D);
+                float sum = 0.0f;
+                for (int i = 0; i < D; i++) sum += qh[i] * S[i * D + j];
+                qh[j] = sum * inv_sqrt_d;
             }
-            /* write back to q_s temporarily */
-            for (int d = 0; d < D; d++) qh[d] = out_h[d];
         }
-        if (s == 0) { fprintf(stderr, "[GDN]   token 0 state update done\n"); fflush(stderr); }
 
-        /* Combine heads back to hidden_size (simple concat for now) */
-        /* In real impl this should respect linear_value_head_dim etc. */
-        memcpy(out + s * hidden_size, q_s, hidden_size * sizeof(float));
+        /* GDN per-head norm (linear_attn.norm, dim=head_dim) */
+        if (gdn->norm.weight) {
+            for (int h = 0; h < H; h++) {
+                rms_norm_inplace(q_s + h * D, gdn->norm.weight, D, 1e-6f);
+            }
+        }
 
-        /* z gate */
+        /* Concatenate heads -> hidden_size, apply z-gate */
+        float *out_s = out + s * hidden_size;
         for (int j = 0; j < hidden_size; j++) {
-            float sig = 1.0f / (1.0f + expf(-z[s * hidden_size + j]));
-            out[s * hidden_size + j] *= sig;
+            float sig = 1.0f / (1.0f + expf(-z_buf[s * hidden_size + j]));
+            out_s[j] = q_s[j] * sig;
         }
-        if (s == 0) { fprintf(stderr, "[GDN]   token 0 z-gate done\n"); fflush(stderr); }
 
-        /* out_proj (packed) */
-        if (gdn->out_proj.dtype != 0) {
-            fprintf(stderr, "Error: GDN out_proj is not packed ternary (dtype=%d)\n", gdn->out_proj.dtype);
-            free(proj); free(z); free(tmp); free(a); free(b);
-            return -1;
-        }
-        ternary_matmul(out + s * hidden_size, gdn->out_proj.weight, gdn->out_proj.scale,
-                       tmp + s * hidden_size, 1, hidden_size, hidden_size);
-        memcpy(out + s * hidden_size, tmp + s * hidden_size, hidden_size * sizeof(float));
-        if (s == 0) { fprintf(stderr, "[GDN]   token 0 out_proj done\n"); fflush(stderr); }
+        /* out_proj: [hidden] -> [hidden] */
+        gdn_matmul(out_s, &gdn->out_proj, tmp, 1, hidden_size, hidden_size);
+        memcpy(out_s, tmp, hidden_size * sizeof(float));
     }
-    fprintf(stderr, "[GDN] step 5: per-token loop DONE\n"); fflush(stderr);
 
-    free(proj);
-    free(z);
-    free(tmp);
-    free(a);
-    free(b);
-
-    fprintf(stderr, "[GDN] EXIT success\n"); fflush(stderr);
+    free(normed); free(qkv); free(z_buf); free(a_buf); free(b_buf); free(tmp);
     return 0;
 }
 

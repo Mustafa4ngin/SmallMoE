@@ -723,6 +723,7 @@ int tokenizer_decode(Tokenizer *tok,
  * ============================================================================ */
 
 int tokenizer_is_special(Tokenizer *tok, int token_id) {
-    if (token_id >= 151643 && token_id < tok->vocab_size) return 1;
+    /* Qwen3.5: special tokens start at 248044 (<|endoftext|>) */
+    if (token_id >= 248044 && token_id < tok->vocab_size) return 1;
     return 0;
 }

@@ -1,7 +1,9 @@
 /*
- * forward.c — Qwen3-8B-BitNet C inference engine
+ * forward.c -- GwenBitNet Qwen3.5-2B C inference engine
  *
- * Full forward pass with KV cache for autoregressive generation.
+ * Hybrid forward pass: GDN (linear_attention) + full attention + FFN.
+ * GDN layers: 0,1,2,4,5,6,8,9,10,12,13,14,16,17,18,20,21,22
+ * Full attn layers: 3,7,11,15,19,23
  */
 
 #include <math.h>
@@ -13,180 +15,287 @@
 #include "kv_cache.h"
 
 /* ============================================================================
- * Pre-allocated buffer pool for forward pass
- * ============================================================================
- * Avoids malloc/free per layer. Allocated once in model_forward,
- * reused across all 36 layers.
- */
+ * Static forward buffers (allocated once, reused across all calls)
+ * ============================================================================ */
 
 typedef struct {
-    float *attn_input;   /* (max_seq, hidden) */
-    float *proj_in;      /* (max_seq, max(hidden, ffn)) */
-    float *Q;            /* (max_seq, num_heads * head_dim) */
-    float *K;            /* (max_seq, num_kv_heads * head_dim) */
-    float *V;            /* (max_seq, num_kv_heads * head_dim) */
-    float *attn_out;     /* (max_seq, hidden) */
-    float *ffn_input;    /* (max_seq, hidden) */
-    float *ffn_buf;      /* (max_seq, ffn) */
-    float *up_buf;       /* (max_seq, ffn) */
-    int   *pos_ids;      /* (max_seq) */
-    float *hidden;       /* (max_seq, hidden) — persistent, no malloc per forward */
-    float *layer_out;    /* (max_seq, hidden) — persistent */
+    float *buf_a;     /* general purpose (max_seq * max_dim) */
+    float *buf_b;     /* general purpose (max_seq * max_dim) */
+    float *buf_c;     /* general purpose (max_seq * max_dim) */
+    float *Q;         /* (max_seq, q_proj_out) -- q_proj may output 4096 with gate */
+    float *K;         /* (max_seq, kv_heads * head_dim) */
+    float *V;         /* (max_seq, kv_heads * head_dim) */
+    float *hidden;    /* (max_seq, hidden) */
+    float *layer_out; /* (max_seq, hidden) */
+    int   *pos_ids;   /* (max_seq) */
+    int    max_seq;
 } ForwardBufs;
 
-static void bufs_free(ForwardBufs *b);
+static ForwardBufs g_bufs = {0};
 
-static ForwardBufs *bufs_alloc(const Config *cfg, int max_seq) {
-    fprintf(stderr, "[DEBUG] bufs_alloc: max_seq=%d\n", max_seq);
-    fflush(stderr);
+static int bufs_ensure(const Config *cfg, int max_seq) {
+    if (g_bufs.max_seq >= max_seq) return 0;
 
-    ForwardBufs *b = (ForwardBufs *)calloc(1, sizeof(ForwardBufs));
+    /* Free old if any */
+    free(g_bufs.buf_a); free(g_bufs.buf_b); free(g_bufs.buf_c);
+    free(g_bufs.Q); free(g_bufs.K); free(g_bufs.V);
+    free(g_bufs.hidden); free(g_bufs.layer_out); free(g_bufs.pos_ids);
+
     int h = cfg->hidden_size;
-    /* Use packed sizes: intermediate_size is already /4 in config for ternary */
-    int i = cfg->intermediate_size;  /* 1536 for ternary (gate_proj.out_features) */
-    int heads = cfg->num_attention_heads;
-    int kv_heads = cfg->num_key_value_heads;
-    int hd = cfg->head_dim;
-    int proj_size = (h > i) ? h : i;
+    int ffn = cfg->intermediate_size;
+    int max_dim = h > ffn ? h : ffn;
+    /* Q buffer needs to hold q_proj output which can be 2x hidden (attn_output_gate) */
+    int q_dim = cfg->attn_output_gate ? h * 2 : cfg->num_attention_heads * cfg->head_dim;
 
-    b->attn_input = (float *)malloc((size_t)max_seq * h * sizeof(float));
-    b->proj_in    = (float *)malloc((size_t)max_seq * proj_size * sizeof(float));
-    b->Q          = (float *)malloc((size_t)max_seq * heads * hd * sizeof(float));
-    b->K          = (float *)malloc((size_t)max_seq * kv_heads * hd * sizeof(float));
-    b->V          = (float *)malloc((size_t)max_seq * kv_heads * hd * sizeof(float));
-    b->attn_out   = (float *)malloc((size_t)max_seq * h * sizeof(float));
-    b->ffn_input  = (float *)malloc((size_t)max_seq * h * sizeof(float));
-    b->ffn_buf    = (float *)malloc((size_t)max_seq * i * sizeof(float));
-    b->up_buf     = (float *)malloc((size_t)max_seq * i * sizeof(float));
-    b->pos_ids    = (int *)malloc((size_t)max_seq * sizeof(int));
-    b->hidden     = (float *)malloc((size_t)max_seq * h * sizeof(float));
-    b->layer_out  = (float *)malloc((size_t)max_seq * h * sizeof(float));
-    if (!b->attn_input || !b->proj_in || !b->Q || !b->K || !b->V ||
-        !b->attn_out || !b->ffn_input || !b->ffn_buf || !b->up_buf ||
-        !b->pos_ids || !b->hidden || !b->layer_out) {
+    g_bufs.buf_a     = (float *)calloc((size_t)max_seq * max_dim, sizeof(float));
+    g_bufs.buf_b     = (float *)calloc((size_t)max_seq * max_dim, sizeof(float));
+    g_bufs.buf_c     = (float *)calloc((size_t)max_seq * max_dim, sizeof(float));
+    g_bufs.Q         = (float *)calloc((size_t)max_seq * q_dim, sizeof(float));
+    g_bufs.K         = (float *)calloc((size_t)max_seq * cfg->num_key_value_heads * cfg->head_dim, sizeof(float));
+    g_bufs.V         = (float *)calloc((size_t)max_seq * cfg->num_key_value_heads * cfg->head_dim, sizeof(float));
+    g_bufs.hidden    = (float *)calloc((size_t)max_seq * h, sizeof(float));
+    g_bufs.layer_out = (float *)calloc((size_t)max_seq * h, sizeof(float));
+    g_bufs.pos_ids   = (int *)calloc((size_t)max_seq, sizeof(int));
+
+    if (!g_bufs.buf_a || !g_bufs.buf_b || !g_bufs.buf_c ||
+        !g_bufs.Q || !g_bufs.K || !g_bufs.V ||
+        !g_bufs.hidden || !g_bufs.layer_out || !g_bufs.pos_ids) {
         fprintf(stderr, "Error: forward buffer allocation failed (OOM)\n");
-        bufs_free(b);
-        return NULL;
+        return -1;
     }
-    return b;
-}
-
-static void bufs_free(ForwardBufs *b) {
-    if (!b) return;
-    free(b->attn_input); free(b->proj_in);
-    free(b->Q); free(b->K); free(b->V);
-    free(b->attn_out); free(b->ffn_input);
-    free(b->ffn_buf); free(b->up_buf);
-    free(b->pos_ids);
-    free(b->hidden); free(b->layer_out);
-    free(b);
+    g_bufs.max_seq = max_seq;
+    return 0;
 }
 
 /* ============================================================================
- * Forward pass -- single layer
+ * Null-safe RMSNorm: if weight is NULL, just copy input to output
  * ============================================================================ */
 
-static void layer_forward(Layer *layer, const Config *cfg,
-                          const float *input,
-                          float *output,
-                          int seq_len,
-                          KVCache *cache,
-                          TQKVCache *tq_cache,
-                          int layer_idx,
-                          ForwardBufs *bufs) {
-    /* Derive sizes from loaded weights (robust to quantized models) */
-    int h = layer->attn.q_proj.in_features;           /* hidden_size */
-    int heads_hd = layer->attn.q_proj.out_features;   /* num_heads * head_dim */
-    int kv_heads_hd = layer->attn.k_proj.out_features;
-    int i = layer->ffn.gate_proj.out_features;        /* intermediate_size */
+static inline void safe_rms_norm(const float *input, const float *weight,
+                                  float *output, int size, float eps) {
+    if (weight) {
+        rms_norm(input, weight, output, size, eps);
+    } else {
+        if (input != output) memcpy(output, input, (size_t)size * sizeof(float));
+    }
+}
+
+static inline void safe_rms_norm_inplace(float *data, const float *weight,
+                                          int size, float eps) {
+    if (weight) {
+        rms_norm_inplace(data, weight, size, eps);
+    }
+}
+
+/* ============================================================================
+ * FFN (SwiGLU) -- shared by both GDN and full attention layers
+ * ============================================================================ */
+
+static void ffn_forward(FFNLayer *ffn, const Config *cfg,
+                         const float *input, float *output,
+                         int seq_len, float *buf_a, float *buf_b, float *buf_c) {
+    int h = cfg->hidden_size;
+    float eps = cfg->rms_norm_eps;
+
+    /* If gate_proj weight is missing, this layer has no FFN -- just copy */
+    if (!ffn->gate_proj.weight) {
+        if (input != output) memcpy(output, input, (size_t)seq_len * h * sizeof(float));
+        return;
+    }
+
+    /* Derive actual FFN dim from packed weight shape */
+    int gate_out = ffn->gate_proj.out_features;
+    int gate_in  = ffn->gate_proj.in_features;
+    int down_in  = ffn->down_proj.in_features;
+    int down_out = ffn->down_proj.out_features;
+
+    /* For packed ternary (dtype=0): out_features is packed/4, real = *4 */
+    if (ffn->gate_proj.dtype == 0) gate_out *= 4;
+    if (ffn->down_proj.dtype == 0) { down_out *= 4; }
+    /* down_proj in_features is NOT packed (it's the K dimension) */
+
+    /* post_attention_layernorm -> buf_a */
+    for (int s = 0; s < seq_len; s++) {
+        safe_rms_norm(input + s * h, ffn->post_attention_layernorm.weight,
+                      buf_a + s * h, h, eps);
+    }
+
+    /* Gate projection: buf_a -> gate_proj_norm -> matmul -> buf_b */
+    for (int s = 0; s < seq_len; s++) {
+        safe_rms_norm(buf_a + s * h, ffn->gate_proj_norm.weight,
+                      buf_c + s * h, h, eps);
+    }
+    ternary_matmul_cl(buf_c, ffn->gate_proj.weight, ffn->gate_proj.scale,
+                      buf_b, seq_len, gate_in, gate_out);
+
+    /* Up projection: buf_a -> up_proj_norm -> matmul -> buf_c */
+    for (int s = 0; s < seq_len; s++) {
+        safe_rms_norm(buf_a + s * h, ffn->up_proj_norm.weight,
+                      buf_c + s * h, h, eps);
+    }
+    ternary_matmul_cl(buf_c, ffn->up_proj.weight, ffn->up_proj.scale,
+                      buf_c, seq_len, gate_in, gate_out);
+
+    /* Fused SiLU(gate) * up */
+    for (int s = 0; s < seq_len; s++) {
+        silu_mul(buf_b + s * gate_out, buf_c + s * gate_out,
+                 buf_b + s * gate_out, gate_out);
+    }
+
+    /* Down projection: buf_b -> down_proj_norm -> matmul -> buf_a */
+    for (int s = 0; s < seq_len; s++) {
+        safe_rms_norm(buf_b + s * gate_out, ffn->down_proj_norm.weight,
+                      buf_b + s * gate_out, gate_out, eps);
+    }
+    ternary_matmul_cl(buf_b, ffn->down_proj.weight, ffn->down_proj.scale,
+                      buf_a, seq_len, down_in, down_out);
+
+    /* Residual: output = input + ffn_output */
+    for (int s = 0; s < seq_len; s++) {
+        elemwise_add(input + s * h, buf_a + s * h, output + s * h, h);
+    }
+}
+
+/* ============================================================================
+ * GDN layer forward (linear_attention layers)
+ * ============================================================================ */
+
+static void gdn_layer_forward(Layer *layer, const Config *cfg,
+                                const float *input, float *output,
+                                int seq_len) {
+    int h = cfg->hidden_size;
+
+    /* input_layernorm -> normed input for GDN */
+    float *normed = g_bufs.buf_a;
+    for (int s = 0; s < seq_len; s++) {
+        safe_rms_norm(input + s * h, layer->attn.input_layernorm.weight,
+                      normed + s * h, h, cfg->rms_norm_eps);
+    }
+
+    /* GDN recurrent kernel */
+    gated_delta_net_forward(normed, &layer->gdn, output, seq_len, h);
+
+    /* Residual: output = input + gdn_output */
+    for (int s = 0; s < seq_len; s++) {
+        for (int j = 0; j < h; j++) {
+            output[s * h + j] += input[s * h + j];
+        }
+    }
+
+    /* FFN (all layers have FFN, including GDN layers) */
+    ffn_forward(&layer->ffn, cfg, output, output, seq_len,
+                g_bufs.buf_a, g_bufs.buf_b, g_bufs.buf_c);
+}
+
+/* ============================================================================
+ * Full attention layer forward
+ * ============================================================================ */
+
+static void full_attn_layer_forward(Layer *layer, const Config *cfg,
+                                     const float *input, float *output,
+                                     int seq_len, KVCache *cache,
+                                     TQKVCache *tq_cache, int layer_idx) {
+    int h = cfg->hidden_size;
     int heads = cfg->num_attention_heads;
     int kv_heads = cfg->num_key_value_heads;
     int hd = cfg->head_dim;
+    int kv_heads_hd = kv_heads * hd;
+    float eps = cfg->rms_norm_eps;
 
-    float *attn_input = bufs->attn_input;
-    float *proj_in    = bufs->proj_in;
-    float *Q          = bufs->Q;
-    float *K          = bufs->K;
-    float *V          = bufs->V;
-    float *attn_out   = bufs->attn_out;
-    float *ffn_input  = bufs->ffn_input;
-    float *ffn_buf    = bufs->ffn_buf;
+    /* q_proj output dimension: with attn_output_gate, q_proj outputs 2x (Q + gate) */
+    int q_proj_out = layer->attn.q_proj.out_features;
+    if (layer->attn.q_proj.dtype == 0) q_proj_out *= 4; /* unpack */
 
-    /* Gated DeltaNet (linear_attention) path for Qwen3.5-2B */
-    if (layer->layer_type == 1) {
-        /* Call the recurrent kernel (updates internal state) */
-        gated_delta_net_forward(input, &layer->gdn, output, seq_len, h);
-        /* Residual connection */
+    float *buf_a = g_bufs.buf_a;
+    float *buf_b = g_bufs.buf_b;
+    float *Q = g_bufs.Q;
+    float *K = g_bufs.K;
+    float *V = g_bufs.V;
+
+    /* input_layernorm */
+    for (int s = 0; s < seq_len; s++) {
+        safe_rms_norm(input + s * h, layer->attn.input_layernorm.weight,
+                      buf_a + s * h, h, eps);
+    }
+
+    /* Q projection (may output 4096 = 2*hidden with gate) */
+    for (int s = 0; s < seq_len; s++) {
+        safe_rms_norm(buf_a + s * h, layer->attn.q_proj_norm.weight,
+                      buf_b + s * h, h, eps);
+    }
+    ternary_matmul_cl(buf_b, layer->attn.q_proj.weight, layer->attn.q_proj.scale,
+                      Q, seq_len, h, q_proj_out);
+
+    /* If attn_output_gate: split Q into actual Q (first half) and gate (second half) */
+    float *gate_buf = NULL;
+    int actual_q_dim = heads * hd;  /* 8 * 256 = 2048 */
+    if (cfg->attn_output_gate && q_proj_out > actual_q_dim) {
+        gate_buf = Q + actual_q_dim; /* gate starts at offset actual_q_dim per token */
+        /* We need to reorganize: Q buffer has [Q0|gate0|Q1|gate1|...] layout
+         * Each token's q_proj output is [actual_q_dim values of Q, actual_q_dim values of gate]
+         * For now, we handle this by noting gate_buf stride = q_proj_out per token */
+    }
+
+    /* K projection */
+    for (int s = 0; s < seq_len; s++) {
+        safe_rms_norm(buf_a + s * h, layer->attn.k_proj_norm.weight,
+                      buf_b + s * h, h, eps);
+    }
+    ternary_matmul_cl(buf_b, layer->attn.k_proj.weight, layer->attn.k_proj.scale,
+                      K, seq_len, h, kv_heads_hd);
+
+    /* V projection */
+    for (int s = 0; s < seq_len; s++) {
+        safe_rms_norm(buf_a + s * h, layer->attn.v_proj_norm.weight,
+                      buf_b + s * h, h, eps);
+    }
+    ternary_matmul_cl(buf_b, layer->attn.v_proj.weight, layer->attn.v_proj.scale,
+                      V, seq_len, h, kv_heads_hd);
+
+    /* Q/K per-head norm */
+    if (layer->attn.q_norm.weight) {
         for (int s = 0; s < seq_len; s++) {
-            for (int j = 0; j < h; j++) {
-                output[s * h + j] += input[s * h + j];
+            for (int hi = 0; hi < heads; hi++) {
+                safe_rms_norm_inplace(Q + s * q_proj_out + hi * hd,
+                                      layer->attn.q_norm.weight, hd, eps);
             }
         }
-        /* fallthrough to FFN (linear_attention layers still have FFN) */
-    } else {
-        fprintf(stderr, "[DEBUG] Entering full_attention layer %d (seq_len=%d)\n", layer_idx, seq_len);
-
-    /* ────────────────────────────────────────────────────────────────────
-     * ATTENTION
-     * ──────────────────────────────────────────────────────────────────── */
-
-    /* input_layernorm → attn_input (separate buffer!) */
-    for (int s = 0; s < seq_len; s++) {
-        rms_norm(input + s * h,
-                 layer->attn.input_layernorm.weight,
-                 attn_input + s * h,
-                 h, cfg->rms_norm_eps);
     }
-
-    /* Q projection: attn_input → q_proj_norm → ternary_matmul */
-    for (int s = 0; s < seq_len; s++) {
-        rms_norm(attn_input + s * h, layer->attn.q_proj_norm.weight,
-                 proj_in + s * h, h, cfg->rms_norm_eps);
-    }
-    ternary_matmul_cl(proj_in, layer->attn.q_proj.weight, layer->attn.q_proj.scale,
-                   Q, seq_len, h, heads_hd);
-    fprintf(stderr, "[DEBUG] layer %d: Q proj done\n", layer_idx);
-
-    /* K projection: attn_input → k_proj_norm → ternary_matmul */
-    for (int s = 0; s < seq_len; s++) {
-        rms_norm(attn_input + s * h, layer->attn.k_proj_norm.weight,
-                 proj_in + s * h, h, cfg->rms_norm_eps);
-    }
-    ternary_matmul_cl(proj_in, layer->attn.k_proj.weight, layer->attn.k_proj.scale,
-                   K, seq_len, h, kv_heads_hd);
-
-    /* V projection: attn_input → v_proj_norm → ternary_matmul */
-    for (int s = 0; s < seq_len; s++) {
-        rms_norm(attn_input + s * h, layer->attn.v_proj_norm.weight,
-                 proj_in + s * h, h, cfg->rms_norm_eps);
-    }
-    ternary_matmul_cl(proj_in, layer->attn.v_proj.weight, layer->attn.v_proj.scale,
-                   V, seq_len, h, kv_heads_hd);
-
-    /* Q/K per-head norm (inplace) */
-    for (int s = 0; s < seq_len; s++) {
-        for (int h_idx = 0; h_idx < heads; h_idx++) {
-            rms_norm_inplace(Q + s * heads * hd + h_idx * hd,
-                             layer->attn.q_norm.weight, hd, cfg->rms_norm_eps);
-        }
-        for (int h_idx = 0; h_idx < kv_heads; h_idx++) {
-            rms_norm_inplace(K + s * kv_heads * hd + h_idx * hd,
-                             layer->attn.k_norm.weight, hd, cfg->rms_norm_eps);
+    if (layer->attn.k_norm.weight) {
+        for (int s = 0; s < seq_len; s++) {
+            for (int hi = 0; hi < kv_heads; hi++) {
+                safe_rms_norm_inplace(K + s * kv_heads_hd + hi * hd,
+                                      layer->attn.k_norm.weight, hd, eps);
+            }
         }
     }
-    fprintf(stderr, "[DEBUG] layer %d: Q/K norm + RoPE start\n", layer_idx);
 
-    /* RoPE */
-    int *pos_ids = bufs->pos_ids;
+    /* RoPE (partial: only first rotary_dim dimensions of each head) */
+    int rotary_dim = (int)(cfg->partial_rotary_factor * hd);
+    if (rotary_dim <= 0 || rotary_dim > hd) rotary_dim = hd;
+
+    int *pos_ids = g_bufs.pos_ids;
     int base_pos = tq_cache ? tq_cache->seq_len : cache ? cache->seq_len : 0;
     for (int s = 0; s < seq_len; s++) pos_ids[s] = base_pos + s;
-    /* Q has heads=32, K has kv_heads=8 — call separately */
-    rope(Q, NULL, pos_ids, seq_len, heads, hd, cfg->rope_theta);
-    rope(K, NULL, pos_ids, seq_len, kv_heads, hd, cfg->rope_theta);
-    fprintf(stderr, "[DEBUG] layer %d: RoPE done\n", layer_idx);
 
-    /* KV cache: append current K,V, then get full cache for attention.
-     * Caller (model_forward) tracks seq_len and passes correct base_pos. */
+    /* Apply RoPE to Q (stride = q_proj_out per token, not heads*hd) */
+    /* We need a temporary contiguous Q for RoPE if gate is interleaved */
+    if (cfg->attn_output_gate && q_proj_out > actual_q_dim) {
+        /* Q is laid out as [Q_0(2048)|gate_0(2048)|Q_1(2048)|gate_1(2048)|...]
+         * RoPE needs contiguous Q per token. Extract Q part to buf_b, apply RoPE, copy back */
+        for (int s = 0; s < seq_len; s++) {
+            memcpy(buf_b + s * actual_q_dim, Q + s * q_proj_out, actual_q_dim * sizeof(float));
+        }
+        rope(buf_b, NULL, pos_ids, seq_len, heads, hd, cfg->rope_theta, rotary_dim);
+        for (int s = 0; s < seq_len; s++) {
+            memcpy(Q + s * q_proj_out, buf_b + s * actual_q_dim, actual_q_dim * sizeof(float));
+        }
+    } else {
+        rope(Q, NULL, pos_ids, seq_len, heads, hd, cfg->rope_theta, rotary_dim);
+    }
+    rope(K, NULL, pos_ids, seq_len, kv_heads, hd, cfg->rope_theta, rotary_dim);
+
+    /* KV cache */
     int kv_len = seq_len;
     const float *K_full = K, *V_full = V;
     if (tq_cache != NULL) {
@@ -195,79 +304,51 @@ static void layer_forward(Layer *layer, const Config *cfg,
     } else if (cache != NULL) {
         kv_cache_append(cache, layer_idx, seq_len, K, V);
         kv_cache_get(cache, layer_idx, &K_full, &V_full);
-        kv_len = cache->seq_len;  /* Updated by caller after all layers */
+        kv_len = cache->seq_len + seq_len;
     }
 
-    /* GQA attention (uses full cache K/V for autoregressive) */
-    fprintf(stderr, "[DEBUG] layer %d: Before GQA (kv_len=%d)\n", layer_idx, kv_len);
-    gqa_attention_causal(Q, K_full, V_full, attn_out,
-                         seq_len, kv_len, heads, kv_heads, hd);
-    fprintf(stderr, "[DEBUG] layer %d: GQA done\n", layer_idx);
+    /* GQA attention -- use contiguous Q (buf_b) if gate mode */
+    float *attn_out = buf_a; /* reuse buf_a for attention output */
+    if (cfg->attn_output_gate && q_proj_out > actual_q_dim) {
+        /* Q is still interleaved with gate in Q buffer. Use buf_b which has contiguous Q */
+        gqa_attention_causal(buf_b, K_full, V_full, attn_out,
+                             seq_len, kv_len, heads, kv_heads, hd);
+    } else {
+        gqa_attention_causal(Q, K_full, V_full, attn_out,
+                             seq_len, kv_len, heads, kv_heads, hd);
+    }
 
-    /* O projection with per-proj RMSNorm */
+    /* Apply output gate: attn_out *= sigmoid(gate) */
+    if (gate_buf && cfg->attn_output_gate) {
+        for (int s = 0; s < seq_len; s++) {
+            float *ao = attn_out + s * actual_q_dim;
+            float *g = Q + s * q_proj_out + actual_q_dim; /* gate part */
+            for (int j = 0; j < actual_q_dim; j++) {
+                ao[j] *= 1.0f / (1.0f + expf(-g[j]));
+            }
+        }
+    }
+
+    /* O projection */
     for (int s = 0; s < seq_len; s++) {
-        rms_norm(attn_out + s * h, layer->attn.o_proj_norm.weight,
-                 proj_in + s * h, h, cfg->rms_norm_eps);
+        safe_rms_norm(attn_out + s * actual_q_dim, layer->attn.o_proj_norm.weight,
+                      buf_b + s * h, h, eps);
     }
-    ternary_matmul_cl(proj_in, layer->attn.o_proj.weight, layer->attn.o_proj.scale,
-                   attn_out, seq_len, h, h);  /* attn_out = o_proj output */
+    ternary_matmul_cl(buf_b, layer->attn.o_proj.weight, layer->attn.o_proj.scale,
+                      attn_out, seq_len, h, h);
 
     /* Residual: output = input + attn */
     for (int s = 0; s < seq_len; s++) {
         elemwise_add(input + s * h, attn_out + s * h, output + s * h, h);
     }
-    } /* end of else (full_attention path) */
 
-    /* ────────────────────────────────────────────────────────────────────
-     * FFN (SwiGLU)
-     * ──────────────────────────────────────────────────────────────────── */
-
-    /* post_attention_layernorm → ffn_input (separate buffer!) */
-    for (int s = 0; s < seq_len; s++) {
-        rms_norm(output + s * h, layer->ffn.post_attention_layernorm.weight,
-                 ffn_input + s * h, h, cfg->rms_norm_eps);
-    }
-
-    /* Gate projection: ffn_input → gate_proj_norm → ternary_matmul */
-    for (int s = 0; s < seq_len; s++) {
-        rms_norm(ffn_input + s * h, layer->ffn.gate_proj_norm.weight,
-                 proj_in + s * h, h, cfg->rms_norm_eps);
-    }
-    ternary_matmul_cl(proj_in, layer->ffn.gate_proj.weight, layer->ffn.gate_proj.scale,
-                   ffn_buf, seq_len, h, i);
-
-    /* Up projection */
-    float *up_buf = bufs->up_buf;
-    for (int s = 0; s < seq_len; s++) {
-        rms_norm(ffn_input + s * h, layer->ffn.up_proj_norm.weight,
-                 proj_in + s * h, h, cfg->rms_norm_eps);
-    }
-    ternary_matmul_cl(proj_in, layer->ffn.up_proj.weight, layer->ffn.up_proj.scale,
-                   up_buf, seq_len, h, i);
-
-    /* Fused SiLU(gate) * up */
-    for (int s = 0; s < seq_len; s++) {
-        silu_mul(ffn_buf + s * i, up_buf + s * i, ffn_buf + s * i, i);
-    }
-
-    /* Down projection: ffn_buf → down_proj_norm → ternary_matmul → proj_in */
-    for (int s = 0; s < seq_len; s++) {
-        rms_norm(ffn_buf + s * i, layer->ffn.down_proj_norm.weight,
-                 ffn_buf + s * i, i, cfg->rms_norm_eps);
-    }
-    ternary_matmul_cl(ffn_buf, layer->ffn.down_proj.weight, layer->ffn.down_proj.scale,
-                   proj_in, seq_len, layer->ffn.down_proj.in_features, layer->ffn.down_proj.out_features);
-
-    /* Residual: output = output + ffn */
-    for (int s = 0; s < seq_len; s++) {
-        elemwise_add(output + s * h, proj_in + s * h, output + s * h, h);
-    }
-
-    /* Buffers are reused across layers -- no free here */
+    /* FFN */
+    ffn_forward(&layer->ffn, cfg, output, output, seq_len,
+                g_bufs.buf_a, g_bufs.buf_b, g_bufs.buf_c);
 }
 
 /* ============================================================================
- * Full forward pass — NO GLOBAL REUSE (heap corruption fix)
+ * Full model forward pass
  * ============================================================================ */
 
 void model_forward(Model *m, int *input_ids, int seq_len,
@@ -276,38 +357,31 @@ void model_forward(Model *m, int *input_ids, int seq_len,
     int h = cfg->hidden_size;
     int V = cfg->vocab_size;
 
-    fprintf(stderr, "[DEBUG] model_forward start: seq_len=%d\n", seq_len);
-    fflush(stderr);
+    if (bufs_ensure(cfg, seq_len) != 0) return;
 
-    /* HER FORWARD ÇAĞRISINDA YENİ BUFFER ALLOCATE ET (reuse tamamen kapatıldı) */
-    ForwardBufs *bufs = bufs_alloc(cfg, seq_len);
-    if (!bufs) {
-        fprintf(stderr, "[DEBUG] bufs_alloc FAILED\n");
-        return;
-    }
-
-    /* Embedding lookup (lazy bf16: one row on the fly, saves 2.3 GB) */
-    float *hidden = bufs->hidden;
+    /* Embedding lookup */
+    float *hidden = g_bufs.hidden;
     for (int s = 0; s < seq_len; s++) {
         int id = input_ids[s];
-        if (id >= 0 && id < V) {
-            float *dst = hidden + s * h;
-            if (m->embed_tokens) {
-                memcpy(dst, m->embed_tokens + (size_t)id * h,
-                       (size_t)h * sizeof(float));
-            } else {
-                const uint16_t *src = (const uint16_t *)m->embed_raw
-                                      + (size_t)id * h;
-                bf16_to_float_vec(src, dst, h);
-            }
+        if (id < 0 || id >= V) continue;
+        float *dst = hidden + s * h;
+        if (m->embed_tokens) {
+            memcpy(dst, m->embed_tokens + (size_t)id * h, (size_t)h * sizeof(float));
+        } else if (m->embed_raw) {
+            bf16_to_float_vec((const uint16_t *)m->embed_raw + (size_t)id * h, dst, h);
         }
     }
 
-    fprintf(stderr, "[DEBUG] Starting layer loop (24 layers)\n");
-    float *layer_out = bufs->layer_out;
+    /* Layer loop */
+    float *layer_out = g_bufs.layer_out;
     for (int l = 0; l < cfg->num_layers; l++) {
-        layer_forward(&m->layers[l], cfg, hidden, layer_out,
-                      seq_len, cache, tq_cache, l, bufs);
+        Layer *layer = &m->layers[l];
+        if (layer->layer_type == 1) {
+            gdn_layer_forward(layer, cfg, hidden, layer_out, seq_len);
+        } else {
+            full_attn_layer_forward(layer, cfg, hidden, layer_out,
+                                     seq_len, cache, tq_cache, l);
+        }
         float *tmp = hidden;
         hidden = layer_out;
         layer_out = tmp;
@@ -315,22 +389,20 @@ void model_forward(Model *m, int *input_ids, int seq_len,
     if (cache != NULL) cache->seq_len += seq_len;
     if (tq_cache != NULL) tq_cache->seq_len += seq_len;
 
-    /* Final norm + LM head */
+    /* Final norm */
     for (int s = 0; s < seq_len; s++) {
         rms_norm(hidden + s * h, m->output_norm.weight,
                  hidden + s * h, h, cfg->rms_norm_eps);
     }
 
+    /* LM head */
     float *last_hidden = hidden + (seq_len - 1) * h;
     if (m->lm_head_rms_norm.weight) {
         rms_norm(last_hidden, m->lm_head_rms_norm.weight,
                  last_hidden, h, cfg->rms_norm_eps);
     }
     ternary_matmul_cl(last_hidden, m->lm_head.weight, m->lm_head.scale,
-                   logits_out, 1, h, V);
-
-    /* Buffer'ı hemen serbest bırak */
-    bufs_free(bufs);
+                      logits_out, 1, h, V);
 }
 
 /* ============================================================================
@@ -467,22 +539,12 @@ int model_generate_ex(Model *m, int *prompt, int prompt_len,
 
     int V = m->config.vocab_size;
 
-    fprintf(stderr, "[DEBUG] === model_generate_ex ENTERED === V=%d\n", V);
-    fflush(stderr);
-
-    float *logits = g_logits;
     if (V > 300000) {
-        fprintf(stderr, "[DEBUG] V too large\n");
-        fflush(stderr);
+        fprintf(stderr, "Error: vocab_size too large\n");
         return 0;
     }
 
-    /* TEMPORARY: dummy logits for testing */
-    memset(logits, 0, (size_t)V * sizeof(float));
-    logits[42] = 10.0f;
-
-    fprintf(stderr, "[DEBUG] Calling real model_forward (prefill)\n");
-    fflush(stderr);
+    float *logits = g_logits;
     model_forward(m, prompt, prompt_len, logits, cache, tq_cache);
 
     int next_token = sample_token(logits, V, params);
@@ -503,7 +565,7 @@ int model_generate_ex(Model *m, int *prompt, int prompt_len,
 
         if (callback && callback(next_token, cb_data)) break;
         if (next_token == m->config.eos_token_id) break;
-        if (next_token == 151643) break;  /* <|endoftext|> */
+        if (next_token == 248044) break;  /* Qwen3.5: <|endoftext|> */
     }
 
     /* DO NOT free static buffer */

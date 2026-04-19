@@ -81,7 +81,8 @@ void rope(
     int          seq_len,
     int          num_heads,     /* for Q (or num_kv_heads for K) */
     int          head_dim,
-    float        theta
+    float        theta,
+    int          rotary_dim     /* dims to rotate (0 = all). Qwen3.5: head_dim*0.25=64 */
 );
 
 /* Per-head variant (for GQA: q has more heads than k) */

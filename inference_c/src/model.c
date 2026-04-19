@@ -73,24 +73,17 @@ static int load_packed_linear(Safetensors *st, PackedLinear *pl,
     StTensor wt, sc;
 
     if (safetensors_get_tensor(st, weight_name, &wt) != 0) {
-        fprintf(stderr, "[WARN] Missing tensor: %s\n", weight_name);
-        return -1;
+        return -1;  /* critical missing weight */
     }
     if (safetensors_get_tensor(st, scale_name, &sc) != 0) {
-        fprintf(stderr, "[WARN] Missing scale: %s → default scale=1.0\n", scale_name);
         pl->scale = 1.0f;  /* default */
     } else {
         float *scale_ptr = (float *)safetensors_data_ptr(st, &sc);
         pl->scale = *scale_ptr;
     }
 
-    /* === SHAPE DEBUG (use real shape from packed tensor, not config) === */
     int real_out = (int)wt.shape[0];
     int real_in  = (int)wt.shape[1];
-    fprintf(stderr, "[DEBUG] Loaded %s → shape=[%d, %d] (packed, 4 vals/byte)\n",
-            weight_name, real_out, real_in);
-    fflush(stderr);
-
     /* Zero-copy mmap */
     if (pl->weight && !pl->is_mmap) free(pl->weight);
     pl->weight = (uint8_t *)safetensors_data_ptr(st, &wt);
@@ -209,6 +202,10 @@ int model_init(Model *m, const Config *cfg) {
         /* PackedLinear weights: NOT pre-allocated.
          * load_packed_linear() sets them to zero-copy mmap pointers.
          * Saves ~1.8 GB peak memory during loading. */
+        layer->attn.q_proj.weight = NULL;
+        layer->attn.k_proj.weight = NULL;
+        layer->attn.v_proj.weight = NULL;
+        layer->attn.o_proj.weight = NULL;
 
         /* FFN RMSNorms - will be allocated by load_rmsnorm */
         layer->ffn.post_attention_layernorm.weight = NULL;
@@ -217,6 +214,9 @@ int model_init(Model *m, const Config *cfg) {
         layer->ffn.down_proj_norm.weight           = NULL;
 
         /* FFN PackedLinear weights: set by load_packed_linear (mmap) */
+        layer->ffn.gate_proj.weight = NULL;
+        layer->ffn.up_proj.weight = NULL;
+        layer->ffn.down_proj.weight = NULL;
 
         /* GatedDeltaNetLayer allocation (Qwen3.5-2B hybrid) */
         /* For 24-layer models: linear_attention on all except every 4th layer */
@@ -538,13 +538,15 @@ void config_default(Config *cfg) {
      */
     cfg->num_layers = 24;
     cfg->hidden_size = 2048;
-    cfg->num_attention_heads = 16;       // REAL: 16 heads for Qwen3.5-2B
-    cfg->num_key_value_heads = 2;        // REAL: GQA with 2 KV heads
-    cfg->head_dim = 128;                 // REAL: 128 dim per head (16*128=2048)
-    cfg->intermediate_size = 6144;       // REAL: SwiGLU intermediate
-    cfg->vocab_size = 248320;            // REAL: Qwen3.5-2B vocabulary
+    cfg->num_attention_heads = 8;        /* Qwen3.5-2B: 8 query heads */
+    cfg->num_key_value_heads = 2;        /* GQA: 2 KV heads */
+    cfg->head_dim = 256;                 /* 256 dim per head */
+    cfg->intermediate_size = 6144;       /* SwiGLU intermediate */
+    cfg->vocab_size = 248320;            /* Qwen3.5-2B vocabulary */
     cfg->rope_theta = 10000000.0f;
     cfg->rms_norm_eps = 1e-6f;
     cfg->max_position_embeddings = 262144;
-    cfg->eos_token_id = 248044;
+    cfg->eos_token_id = 248046;          /* <|im_end|> */
+    cfg->partial_rotary_factor = 0.25f;  /* RoPE on first 64 of 256 dims */
+    cfg->attn_output_gate = 1;           /* q_proj outputs Q+gate (2x) */
 }

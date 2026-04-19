@@ -28,6 +28,8 @@ typedef struct {
     float rms_norm_eps;          /* 1e-6 */
     int max_position_embeddings; /* 40960 */
     int eos_token_id;            /* 151645 */
+    float partial_rotary_factor; /* 0.25 for Qwen3.5 (apply RoPE to first 25% of head_dim) */
+    int   attn_output_gate;      /* 1 = q_proj outputs Q+gate (2x width), Qwen3.5 style */
 } Config;
 
 /* ============================================================================

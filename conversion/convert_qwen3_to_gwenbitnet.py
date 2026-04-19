@@ -60,7 +60,10 @@ PROJECTIONS_NEEDING_RMS = [
 def load_safetensors(input_path: Path) -> dict[str, torch.Tensor]:
     """Load all tensors from safetensors file(s)."""
     state = {}
-    safetensor_files = sorted(input_path.glob("*.safetensors"))
+    # Support both *.safetensors and model.safetensors-*-of-*.safetensors patterns
+    safetensor_files = sorted(list(input_path.glob("*.safetensors")) + list(input_path.glob("model.safetensors-*-of-*.safetensors")))
+    # Deduplicate
+    safetensor_files = sorted(set(safetensor_files), key=lambda p: p.name)
     if not safetensor_files:
         raise FileNotFoundError(f"No .safetensors files in {input_path}")
 
@@ -92,14 +95,22 @@ def convert(args):
     mapped = 0
     initialized = 0
 
-    # Map global tensors
+    # Map global tensors (handle both 'model.*' and 'model.language_model.*' prefixes)
     for qwen_key, gwen_key in QWEN3_TO_GWENBITNET.items():
+        # Try exact match first
         if qwen_key in qwen_state:
             gwenbitnet_state[gwen_key] = qwen_state[qwen_key].float()
             mapped += 1
             print(f"  MAP {qwen_key} -> {gwen_key}")
+        # Try with 'model.language_model.' prefix (Qwen3.5 multimodal)
+        elif qwen_key.startswith("model."):
+            alt_key = qwen_key.replace("model.", "model.language_model.", 1)
+            if alt_key in qwen_state:
+                gwenbitnet_state[gwen_key] = qwen_state[alt_key].float()
+                mapped += 1
+                print(f"  MAP {alt_key} -> {gwen_key}")
 
-    # Map per-layer tensors
+    # Map per-layer tensors (handle both 'model.layers.*' and 'model.language_model.layers.*' prefixes)
     for layer_idx in range(num_layers):
         qwen_prefix = f"model.layers.{layer_idx}."
         gwen_prefix = f"model.layers.{layer_idx}."
@@ -108,18 +119,30 @@ def convert(args):
             qwen_key = qwen_prefix + qwen_suffix
             gwen_key = gwen_prefix + gwen_suffix
 
+            # Try exact match first
             if qwen_key in qwen_state:
                 gwenbitnet_state[gwen_key] = qwen_state[qwen_key].float()
                 mapped += 1
+            # Try with 'model.language_model.' prefix (Qwen3.5 multimodal)
+            else:
+                alt_key = qwen_key.replace("model.layers.", "model.language_model.layers.", 1)
+                if alt_key in qwen_state:
+                    gwenbitnet_state[gwen_key] = qwen_state[alt_key].float()
+                    mapped += 1
 
         # Initialize per-linear RMSNorm weights (ones) for BitLinear projections
         if use_per_linear_rms:
             for proj in PROJECTIONS_NEEDING_RMS:
                 rms_key = gwen_prefix + proj + ".rms_norm.weight"
-                # Get input dimension from the projection weight
+                # Get input dimension from the projection weight (try both prefixes)
                 proj_weight_key = qwen_prefix + proj + ".weight"
+                alt_proj_weight_key = qwen_prefix.replace("model.layers.", "model.language_model.layers.", 1) + proj + ".weight"
                 if proj_weight_key in qwen_state:
                     in_features = qwen_state[proj_weight_key].shape[1]
+                    gwenbitnet_state[rms_key] = torch.ones(in_features)
+                    initialized += 1
+                elif alt_proj_weight_key in qwen_state:
+                    in_features = qwen_state[alt_proj_weight_key].shape[1]
                     gwenbitnet_state[rms_key] = torch.ones(in_features)
                     initialized += 1
 

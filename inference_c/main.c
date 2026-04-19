@@ -31,8 +31,8 @@ typedef struct {
     struct timespec start_time;
 } StreamState;
 
-#define TOKEN_THINK_OPEN  151667
-#define TOKEN_THINK_CLOSE 151668
+#define TOKEN_THINK_OPEN  248068   /* Qwen3.5: <think> */
+#define TOKEN_THINK_CLOSE 248069   /* Qwen3.5: </think> */
 
 static int stream_callback(int token_id, void *user_data) {
     StreamState *st = (StreamState *)user_data;
@@ -263,9 +263,6 @@ int main(int argc, char **argv) {
                                         cfg.num_key_value_heads, cfg.head_dim);
         fprintf(stderr, "KV cache: f32 (%.1f MB)\n", mem / 1048576.0);
     }
-
-    fprintf(stderr, "[DEBUG] About to call model_generate_ex\n");
-    fflush(stderr);
 
     /* Sampling params */
     SampleParams sparams;
