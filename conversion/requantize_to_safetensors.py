@@ -90,6 +90,15 @@ def convert(args):
         state_dict = torch.load(args.input, map_location="cpu", weights_only=True)
     print(f"  {len(state_dict)} tensors")
 
+    # Read intermediate_size from config (for FFN pruning)
+    intermediate_size = None
+    if args.config:
+        with open(args.config) as f:
+            cfg = json.load(f)
+        intermediate_size = cfg.get("intermediate_size")
+        if intermediate_size:
+            print(f"[INFO] Using intermediate_size={intermediate_size} from config (will prune FFN if needed)")
+
     output_tensors = {}
     stats = {"packed": 0, "norm": 0, "other": 0}
 
@@ -106,6 +115,15 @@ def convert(args):
         is_norm = any(kw in name for kw in NORM_KEYWORDS)
 
         if is_ternary:
+            # Prune FFN if intermediate_size is set and tensor is larger
+            if intermediate_size and "mlp" in name:
+                if tensor.shape[0] > intermediate_size:
+                    print(f"[INFO] Pruning {name}: {tensor.shape} -> [{intermediate_size}, {tensor.shape[1]}]")
+                    tensor = tensor[:intermediate_size, :]
+                elif tensor.shape[1] > intermediate_size:
+                    print(f"[INFO] Pruning {name}: {tensor.shape} -> [{tensor.shape[0]}, {intermediate_size}]")
+                    tensor = tensor[:, :intermediate_size]
+            
             # Quantize + pack
             ternary, scale = quantize_ternary(tensor.float())
             packed = pack_ternary(ternary)
