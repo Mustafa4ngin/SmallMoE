@@ -42,7 +42,8 @@ static ForwardBufs *bufs_alloc(const Config *cfg, int max_seq) {
 
     ForwardBufs *b = (ForwardBufs *)calloc(1, sizeof(ForwardBufs));
     int h = cfg->hidden_size;
-    int i = cfg->intermediate_size;
+    /* Use packed sizes: intermediate_size is already /4 in config for ternary */
+    int i = cfg->intermediate_size;  /* 1536 for ternary (gate_proj.out_features) */
     int heads = cfg->num_attention_heads;
     int kv_heads = cfg->num_key_value_heads;
     int hd = cfg->head_dim;
@@ -283,16 +284,18 @@ void model_forward(Model *m, int *input_ids, int seq_len,
     fprintf(stderr, "[DEBUG] model_forward start: seq_len=%d\n", seq_len);
     fflush(stderr);
 
-    /* Reuse buffer pool if large enough, otherwise reallocate */
-    if (!g_bufs || seq_len > g_bufs_seq) {
-        if (g_bufs) bufs_free(g_bufs);
-        g_bufs = bufs_alloc(cfg, seq_len);
-        if (!g_bufs) {
-            fprintf(stderr, "[DEBUG] bufs_alloc FAILED\n");
-            return;
-        }
-        g_bufs_seq = seq_len;
+    /* HER ZAMAN yeni buffer allocate et (reuse'u kapat — heap corruption önlemek için) */
+    if (g_bufs) {
+        bufs_free(g_bufs);
+        g_bufs = NULL;
     }
+    g_bufs = bufs_alloc(cfg, seq_len);
+    if (!g_bufs) {
+        fprintf(stderr, "[DEBUG] bufs_alloc FAILED\n");
+        return;
+    }
+    g_bufs_seq = seq_len;
+
     ForwardBufs *bufs = g_bufs;
 
     /* Embedding lookup (lazy bf16: one row on the fly, saves 2.3 GB) */
@@ -312,20 +315,15 @@ void model_forward(Model *m, int *input_ids, int seq_len,
         }
     }
 
-    /* 36 layers (persistent buffers, no malloc per forward).
-     * All layers append to the same cache position (base_pos).
-     * Update cache seq_len once after all layers complete. */
     fprintf(stderr, "[DEBUG] Starting layer loop (24 layers)\n");
     float *layer_out = bufs->layer_out;
     for (int l = 0; l < cfg->num_layers; l++) {
         layer_forward(&m->layers[l], cfg, hidden, layer_out,
                       seq_len, cache, tq_cache, l, bufs);
-        /* Swap buffers */
         float *tmp = hidden;
         hidden = layer_out;
         layer_out = tmp;
     }
-    /* Update cache seq_len after all layers appended to same position */
     if (cache != NULL) cache->seq_len += seq_len;
     if (tq_cache != NULL) tq_cache->seq_len += seq_len;
 
@@ -335,7 +333,12 @@ void model_forward(Model *m, int *input_ids, int seq_len,
                  hidden + s * h, h, cfg->rms_norm_eps);
     }
 
-    /* LM head: rms_norm → ternary_matmul → logits (only last token) */
+    /* Final norm + LM head */
+    for (int s = 0; s < seq_len; s++) {
+        rms_norm(hidden + s * h, m->output_norm.weight,
+                 hidden + s * h, h, cfg->rms_norm_eps);
+    }
+
     float *last_hidden = hidden + (seq_len - 1) * h;
     if (m->lm_head_rms_norm.weight) {
         rms_norm(last_hidden, m->lm_head_rms_norm.weight,
@@ -343,8 +346,6 @@ void model_forward(Model *m, int *input_ids, int seq_len,
     }
     ternary_matmul_cl(last_hidden, m->lm_head.weight, m->lm_head.scale,
                    logits_out, 1, h, V);
-
-    /* hidden/layer_out persist in g_bufs — no free */
 }
 
 /* ============================================================================
