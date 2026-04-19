@@ -39,11 +39,12 @@ typedef struct {
  */
 
 typedef struct {
-    uint8_t *weight;    /* packed: (out_features/4) x in_features bytes */
-    float    scale;     /* per-tensor scale */
+    uint8_t *weight;    /* packed: (out_features/4) x in_features bytes, OR bf16/f32 data */
+    float    scale;     /* per-tensor scale (ignored for bf16/f32) */
     int      out_features;
     int      in_features;
     int      is_mmap;   /* 1 if weight points into mmap'd region (don't free) */
+    int      dtype;     /* 0 = packed ternary (uint8), 1 = bf16, 2 = f32 */
 } PackedLinear;
 
 /* ============================================================================

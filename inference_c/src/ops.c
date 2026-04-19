@@ -1398,16 +1398,33 @@ int gated_delta_net_forward(const float *x, struct GatedDeltaNetLayer *gdn,
     }
 
     /* 2. in_proj_qkv (packed ternary) */
+    /* dtype=0 means packed ternary (uint8); dtype!=0 means bf16/f32 (unsupported here) */
+    if (gdn->in_proj_qkv.dtype != 0) {
+        fprintf(stderr, "Error: GDN in_proj_qkv is not packed ternary (dtype=%d)\n", gdn->in_proj_qkv.dtype);
+        free(proj); free(z); free(tmp); free(a); free(b);
+        return -1;
+    }
     ternary_matmul(tmp, gdn->in_proj_qkv.weight, gdn->in_proj_qkv.scale,
                    proj, seq_len, hidden_size, 3 * hidden_size);
 
     /* 3. in_proj_z */
+    if (gdn->in_proj_z.dtype != 0) {
+        fprintf(stderr, "Error: GDN in_proj_z is not packed ternary (dtype=%d)\n", gdn->in_proj_z.dtype);
+        free(proj); free(z); free(tmp); free(a); free(b);
+        return -1;
+    }
     ternary_matmul(tmp, gdn->in_proj_z.weight, gdn->in_proj_z.scale,
                    z, seq_len, hidden_size, hidden_size);
 
     /* 4. in_proj_a and in_proj_b (for alpha/beta) */
     float *a = (float *)malloc((size_t)seq_len * H * sizeof(float));
     float *b = (float *)malloc((size_t)seq_len * H * sizeof(float));
+    if (gdn->in_proj_a.dtype != 0 || gdn->in_proj_b.dtype != 0) {
+        fprintf(stderr, "Error: GDN in_proj_a/b is not packed ternary (dtype a=%d b=%d)\n",
+                gdn->in_proj_a.dtype, gdn->in_proj_b.dtype);
+        free(proj); free(z); free(tmp); free(a); free(b);
+        return -1;
+    }
     ternary_matmul(tmp, gdn->in_proj_a.weight, gdn->in_proj_a.scale, a, seq_len, hidden_size, H);
     ternary_matmul(tmp, gdn->in_proj_b.weight, gdn->in_proj_b.scale, b, seq_len, hidden_size, H);
 
@@ -1502,6 +1519,11 @@ int gated_delta_net_forward(const float *x, struct GatedDeltaNetLayer *gdn,
         }
 
         /* out_proj (packed) */
+        if (gdn->out_proj.dtype != 0) {
+            fprintf(stderr, "Error: GDN out_proj is not packed ternary (dtype=%d)\n", gdn->out_proj.dtype);
+            free(proj); free(z); free(tmp); free(a); free(b);
+            return -1;
+        }
         ternary_matmul(out + s * hidden_size, gdn->out_proj.weight, gdn->out_proj.scale,
                        tmp + s * hidden_size, 1, hidden_size, hidden_size);
         memcpy(out + s * hidden_size, tmp + s * hidden_size, hidden_size * sizeof(float));

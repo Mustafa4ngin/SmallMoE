@@ -105,6 +105,18 @@ static int load_packed_linear(Safetensors *st, PackedLinear *pl,
     pl->out_features = real_out;   /* use real shape */
     pl->in_features  = real_in;
 
+    /* Detect dtype from safetensors tensor dtype */
+    /* StDtype: 0=f32, 1=f16, 2=bf16, 7=u8 (packed ternary) */
+    if (wt.dtype == 2) {        /* bf16 */
+        pl->dtype = 1;
+    } else if (wt.dtype == 0) { /* f32 */
+        pl->dtype = 2;
+    } else if (wt.dtype == 7) { /* u8 (packed ternary) */
+        pl->dtype = 0;
+    } else {
+        pl->dtype = 0;  /* default: assume packed ternary */
+    }
+
     return 0;
 }
 
@@ -431,7 +443,7 @@ int model_load(Model *m, const char *path) {
             /* GDN recurrent parameters (A_log, dt_bias, conv1d) - fp32 arrays, not PackedLinear */
             /* These are CRITICAL for GDN to function. If not loaded, fall back to full_attention. */
             int gdn_param_size = layer->gdn.num_heads * sizeof(float);
-            int conv_size = 2048 * layer->gdn.conv_kernel_size * sizeof(float);
+            int conv_size = h * layer->gdn.conv_kernel_size * sizeof(float);  /* h = hidden_size from cfg */
             
             /* Try to load A_log (log of decay parameter) */
             snprintf(gdn_name, sizeof(gdn_name), "model.layers.%d.linear_attn.A_log", l);
@@ -485,7 +497,7 @@ int model_load(Model *m, const char *path) {
                     if (conv_t.dtype == ST_DTYPE_F32) {
                         memcpy(layer->gdn.conv1d_weight, src, conv_size);
                     } else if (conv_t.dtype == ST_DTYPE_BF16) {
-                        for (int i = 0; i < 2048 * layer->gdn.conv_kernel_size; i++) {
+                        for (int i = 0; i < h * layer->gdn.conv_kernel_size; i++) {
                             uint16_t bf = ((uint16_t *)src)[i];
                             uint32_t f = (uint32_t)bf << 16;
                             memcpy(&layer->gdn.conv1d_weight[i], &f, 4);

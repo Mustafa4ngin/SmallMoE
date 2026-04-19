@@ -23,17 +23,21 @@ from safetensors.torch import save_file
 
 
 # Weight names that should be packed as ternary
-# Standard attention/FFN projections (NOT GDN — GDN projections are bf16 for compatibility)
+# Standard attention/FFN projections
 TERNARY_SUFFIXES = (
     "q_proj.weight", "k_proj.weight", "v_proj.weight", "o_proj.weight",
     "gate_proj.weight", "up_proj.weight", "down_proj.weight",
     "lm_head.weight",
+    # GDN (linear_attn) projections — Qwen3.5: 16/32/64 out_features are 4-divisible
+    "in_proj_qkv.weight", "in_proj_a.weight", "in_proj_b.weight", "in_proj_z.weight",
+    "out_proj.weight",
 )
 
 # Gated DeltaNet (linear_attn) special tensors — fp32 parameters (NOT ternary)
-# A_log, dt_bias, conv1d.weight: fp32 decay/bias/conv kernels → keep original dtype
-# norm.weight: bf16 (caught by NORM_KEYWORDS)
-# in_proj_*/out_proj: These ARE ternary-packed (Qwen3.5: 16/32/64 heads → %4=0)
+# A_log, dt_bias: fp32 decay parameters for recurrent state update
+# conv1d.weight: fp32 convolution kernel (k=4)
+# norm.weight: bf16 (caught by NORM_KEYWORDS, not in GDN_SPECIAL)
+# in_proj_*/out_proj: NOT in GDN_SPECIAL — they are ternary-packed via TERNARY_SUFFIXES
 GDN_SPECIAL = (
     "A_log", "dt_bias", "conv1d.weight",
 )
