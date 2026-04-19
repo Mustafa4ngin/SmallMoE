@@ -116,13 +116,17 @@ def convert(args):
 
         if is_ternary:
             # Prune FFN if intermediate_size is set and tensor is larger
+            # gate_proj/up_proj: out_features (dim 0) = intermediate_size
+            # down_proj: in_features (dim 1) = intermediate_size
             if intermediate_size and "mlp" in name:
-                if tensor.shape[0] > intermediate_size:
-                    print(f"[INFO] Pruning {name}: {tensor.shape} -> [{intermediate_size}, {tensor.shape[1]}]")
-                    tensor = tensor[:intermediate_size, :]
-                elif tensor.shape[1] > intermediate_size:
-                    print(f"[INFO] Pruning {name}: {tensor.shape} -> [{tensor.shape[0]}, {intermediate_size}]")
-                    tensor = tensor[:, :intermediate_size]
+                if "down_proj" in name:
+                    if tensor.shape[1] > intermediate_size:
+                        print(f"[INFO] Pruning {name}: {tensor.shape} -> [{tensor.shape[0]}, {intermediate_size}]")
+                        tensor = tensor[:, :intermediate_size]
+                else:
+                    if tensor.shape[0] > intermediate_size:
+                        print(f"[INFO] Pruning {name}: {tensor.shape} -> [{intermediate_size}, {tensor.shape[1]}]")
+                        tensor = tensor[:intermediate_size, :]
             
             # Quantize + pack
             ternary, scale = quantize_ternary(tensor.float())
