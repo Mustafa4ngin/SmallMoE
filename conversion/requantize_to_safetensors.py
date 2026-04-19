@@ -23,14 +23,15 @@ from safetensors.torch import save_file
 
 
 # Weight names that should be packed as ternary
+# Includes standard attention/FFN projections AND Gated DeltaNet (linear_attn) projections
 TERNARY_SUFFIXES = (
     "q_proj.weight", "k_proj.weight", "v_proj.weight", "o_proj.weight",
     "gate_proj.weight", "up_proj.weight", "down_proj.weight",
     "lm_head.weight",
+    # Gated DeltaNet (linear attention) projections for Qwen3.5 hybrid models
+    "in_proj_qkv.weight", "in_proj_z.weight", "in_proj_a.weight", "in_proj_b.weight",
+    "out_proj.weight",
 )
-
-# Hybrid model (Qwen3.5 linear_attn) handling — SKIP these (GDN disabled in engine)
-LINEAR_ATTN_PREFIX = "linear_attn."
 
 # Weight names that are per-linear RMSNorm (keep as bf16)
 NORM_KEYWORDS = ("norm", "layernorm")
@@ -121,9 +122,10 @@ def convert(args):
         # Skip LoRA artifacts if any remain
         if "lora_A" in name or "lora_B" in name or "lora_dropout" in name:
             continue
-        # Skip any linear_attn tensors (GDN disabled in engine)
-        if "linear_attn" in name:
-            continue
+        # NOTE: linear_attn (Gated DeltaNet) tensors are NO LONGER skipped.
+        # Engine supports GDN (gated_delta_net_forward + model_load loading).
+        # Keeping linear_attn tensors allows hybrid Qwen3.5 models to use
+        # linear attention path for ~75% of layers (3/4 pattern).
 
         # Determine if this is a ternary weight
         is_ternary = name.endswith(TERNARY_SUFFIXES)
@@ -149,7 +151,7 @@ def convert(args):
                     print(f"[INFO] Pruning {name}: {tensor.shape} -> [{vocab_size}, {tensor.shape[1]}]")
                     tensor = tensor[:vocab_size, :]
             
-            # Quantize + pack
+            # Quantize + pGack
             ternary, scale = quantize_ternary(tensor.float())
             packed = pack_ternary(ternary)
             output_tensors[name] = packed
