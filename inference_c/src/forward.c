@@ -267,13 +267,8 @@ static void layer_forward(Layer *layer, const Config *cfg,
 }
 
 /* ============================================================================
- * Full forward pass
+ * Full forward pass — NO GLOBAL REUSE (heap corruption fix)
  * ============================================================================ */
-
-/* Persistent buffer pool: allocated once for max decode (seq_len=1),
- * re-allocated only if prefill needs larger buffers. */
-static ForwardBufs *g_bufs = NULL;
-static int g_bufs_seq = 0;
 
 void model_forward(Model *m, int *input_ids, int seq_len,
                    float *logits_out, KVCache *cache, TQKVCache *tq_cache) {
@@ -284,19 +279,12 @@ void model_forward(Model *m, int *input_ids, int seq_len,
     fprintf(stderr, "[DEBUG] model_forward start: seq_len=%d\n", seq_len);
     fflush(stderr);
 
-    /* HER ZAMAN yeni buffer allocate et (reuse'u kapat — heap corruption önlemek için) */
-    if (g_bufs) {
-        bufs_free(g_bufs);
-        g_bufs = NULL;
-    }
-    g_bufs = bufs_alloc(cfg, seq_len);
-    if (!g_bufs) {
+    /* HER FORWARD ÇAĞRISINDA YENİ BUFFER ALLOCATE ET (reuse tamamen kapatıldı) */
+    ForwardBufs *bufs = bufs_alloc(cfg, seq_len);
+    if (!bufs) {
         fprintf(stderr, "[DEBUG] bufs_alloc FAILED\n");
         return;
     }
-    g_bufs_seq = seq_len;
-
-    ForwardBufs *bufs = g_bufs;
 
     /* Embedding lookup (lazy bf16: one row on the fly, saves 2.3 GB) */
     float *hidden = bufs->hidden;
@@ -327,12 +315,6 @@ void model_forward(Model *m, int *input_ids, int seq_len,
     if (cache != NULL) cache->seq_len += seq_len;
     if (tq_cache != NULL) tq_cache->seq_len += seq_len;
 
-    /* Final norm */
-    for (int s = 0; s < seq_len; s++) {
-        rms_norm(hidden + s * h, m->output_norm.weight,
-                 hidden + s * h, h, cfg->rms_norm_eps);
-    }
-
     /* Final norm + LM head */
     for (int s = 0; s < seq_len; s++) {
         rms_norm(hidden + s * h, m->output_norm.weight,
@@ -346,6 +328,9 @@ void model_forward(Model *m, int *input_ids, int seq_len,
     }
     ternary_matmul_cl(last_hidden, m->lm_head.weight, m->lm_head.scale,
                    logits_out, 1, h, V);
+
+    /* Buffer'ı hemen serbest bırak */
+    bufs_free(bufs);
 }
 
 /* ============================================================================
