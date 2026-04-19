@@ -30,12 +30,12 @@ TERNARY_SUFFIXES = (
     "lm_head.weight",
 )
 
-# Gated DeltaNet (linear_attn) special tensors — NOT ternary, keep original dtype
-# These are fp32 parameters (decay, bias) or bf16 projections (in_proj_* may not be %4)
+# Gated DeltaNet (linear_attn) special tensors — fp32 parameters (NOT ternary)
+# A_log, dt_bias, conv1d.weight: fp32 decay/bias/conv kernels → keep original dtype
+# norm.weight: bf16 (caught by NORM_KEYWORDS)
+# in_proj_*/out_proj: These ARE ternary-packed (Qwen3.5: 16/32/64 heads → %4=0)
 GDN_SPECIAL = (
-    "A_log", "dt_bias", "conv1d.weight", "norm.weight",
-    "in_proj_qkv.weight", "in_proj_z.weight", "in_proj_a.weight", "in_proj_b.weight",
-    "out_proj.weight",
+    "A_log", "dt_bias", "conv1d.weight",
 )
 
 # Weight names that are per-linear RMSNorm (keep as bf16)
