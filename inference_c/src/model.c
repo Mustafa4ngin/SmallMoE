@@ -180,9 +180,6 @@ int model_init(Model *m, const Config *cfg) {
     /* Allocate per-layer buffers */
     for (int l = 0; l < cfg->num_layers; l++) {
         Layer *layer = &m->layers[l];
-        int h = cfg->hidden_size;
-        int hd = cfg->head_dim;
-
         /* RMSNorm weights: NOT pre-allocated here.
          * load_rmsnorm() allocates based on ACTUAL tensor size from safetensors.
          * This makes the engine robust to any model size (quantized or real).
@@ -327,8 +324,6 @@ int model_load(Model *m, const char *path) {
     Config *cfg = &m->config;
     int h = cfg->hidden_size;
     int i = cfg->intermediate_size;
-    int heads = cfg->num_attention_heads;
-    int kv_heads = cfg->num_key_value_heads;
     int hd = cfg->head_dim;
     int V = cfg->vocab_size;
 
