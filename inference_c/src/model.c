@@ -231,19 +231,12 @@ int model_init(Model *m, const Config *cfg) {
         }
     }
 
-    /* Verify per-layer allocations */
+    /* Note: RMSNorm weights are intentionally NULL here.
+     * load_rmsnorm() will allocate them based on actual tensor sizes from safetensors.
+     * No verification of RMSNorms needed — load_rmsnorm handles allocation.
+     * Only verify GatedDeltaNetLayer allocations for linear_attention layers. */
     for (int l2 = 0; l2 < cfg->num_layers; l2++) {
         Layer *chk = &m->layers[l2];
-        if (!chk->attn.input_layernorm.weight || !chk->attn.q_proj_norm.weight ||
-            !chk->attn.k_proj_norm.weight || !chk->attn.v_proj_norm.weight ||
-            !chk->attn.o_proj_norm.weight || !chk->attn.q_norm.weight ||
-            !chk->attn.k_norm.weight || !chk->ffn.post_attention_layernorm.weight ||
-            !chk->ffn.gate_proj_norm.weight || !chk->ffn.up_proj_norm.weight ||
-            !chk->ffn.down_proj_norm.weight) {
-            fprintf(stderr, "Error: model_init layer %d alloc failed\n", l2);
-            return -1;
-        }
-        /* Verify GatedDeltaNetLayer allocations for linear_attention layers */
         if (chk->layer_type == 1) {
             if (!chk->gdn.A_log || !chk->gdn.dt_bias || !chk->gdn.conv1d_weight ||
                 !chk->gdn.state) {
@@ -253,16 +246,13 @@ int model_init(Model *m, const Config *cfg) {
         }
     }
 
-    /* Final norm */
-    m->output_norm.weight = (float *)malloc(cfg->hidden_size * sizeof(float));
+    /* Final norm and LM head RMSNorm: NOT pre-allocated.
+     * load_rmsnorm() will allocate based on actual tensor size. */
+    m->output_norm.weight = NULL;
+    m->lm_head_rms_norm.weight = NULL;
 
-    /* LM head (RMSNorm only; packed weight set by load_packed_linear) */
-    m->lm_head_rms_norm.weight = (float *)malloc(cfg->hidden_size * sizeof(float));
-
-    if (!m->output_norm.weight || !m->lm_head_rms_norm.weight) {
-        fprintf(stderr, "Error: model_init final norm alloc failed\n");
-        return -1;
-    }
+    /* Note: output_norm and lm_head_rms_norm are intentionally NULL.
+     * load_rmsnorm() will allocate them in model_load based on actual tensor sizes. */
 
     return 0;
 }
