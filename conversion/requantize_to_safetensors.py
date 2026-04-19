@@ -90,14 +90,29 @@ def convert(args):
         state_dict = torch.load(args.input, map_location="cpu", weights_only=True)
     print(f"  {len(state_dict)} tensors")
 
-    # Read intermediate_size from config (for FFN pruning)
+    # Read sizes from config (pruning DISABLED by default for quality)
+    # Pruning destroys model quality (e.g., 6144→1536 = 75% FFN capacity loss)
+    # Only enable if explicitly needed for memory-constrained quantized models
     intermediate_size = None
+    vocab_size = None
+    prune_ffn = False  # DEFAULT: NO PRUNING (harika proje için)
+    prune_vocab = False
     if args.config:
         with open(args.config) as f:
             cfg = json.load(f)
         intermediate_size = cfg.get("intermediate_size")
-        if intermediate_size:
-            print(f"[INFO] Using intermediate_size={intermediate_size} from config (will prune FFN if needed)")
+        vocab_size = cfg.get("vocab_size")
+        # Pruning only if config has "_prune_*": true (opt-in, not default)
+        prune_ffn = cfg.get("_prune_ffn", False)
+        prune_vocab = cfg.get("_prune_vocab", False)
+        if prune_ffn and intermediate_size:
+            print(f"[INFO] FFN pruning enabled (intermediate_size={intermediate_size})")
+        elif intermediate_size:
+            print(f"[INFO] Using intermediate_size={intermediate_size} from config (FFN pruning DISABLED for quality)")
+        if prune_vocab and vocab_size:
+            print(f"[INFO] Vocab pruning enabled (vocab_size={vocab_size})")
+        elif vocab_size:
+            print(f"[INFO] Using vocab_size={vocab_size} from config (vocab pruning DISABLED for quality)")
 
     output_tensors = {}
     stats = {"packed": 0, "norm": 0, "other": 0}
@@ -115,10 +130,9 @@ def convert(args):
         is_norm = any(kw in name for kw in NORM_KEYWORDS)
 
         if is_ternary:
-            # Prune FFN if intermediate_size is set and tensor is larger
-            # gate_proj/up_proj: out_features (dim 0) = intermediate_size
-            # down_proj: in_features (dim 1) = intermediate_size
-            if intermediate_size and "mlp" in name:
+            # Prune FFN only if prune_ffn=True (opt-in, disabled by default for quality)
+            # Pruning destroys model capacity (e.g., 6144→1536 = 75% loss)
+            if prune_ffn and intermediate_size and "mlp" in name:
                 if "down_proj" in name:
                     if tensor.shape[1] > intermediate_size:
                         print(f"[INFO] Pruning {name}: {tensor.shape} -> [{tensor.shape[0]}, {intermediate_size}]")
@@ -127,6 +141,13 @@ def convert(args):
                     if tensor.shape[0] > intermediate_size:
                         print(f"[INFO] Pruning {name}: {tensor.shape} -> [{intermediate_size}, {tensor.shape[1]}]")
                         tensor = tensor[:intermediate_size, :]
+            
+            # Prune lm_head vocab only if prune_vocab=True (opt-in)
+            # Pruning vocab (e.g., 248320→62080) limits output tokens → BROKEN model
+            if prune_vocab and vocab_size and name == "lm_head.weight":
+                if tensor.shape[0] > vocab_size:
+                    print(f"[INFO] Pruning {name}: {tensor.shape} -> [{vocab_size}, {tensor.shape[1]}]")
+                    tensor = tensor[:vocab_size, :]
             
             # Quantize + pack
             ternary, scale = quantize_ternary(tensor.float())
