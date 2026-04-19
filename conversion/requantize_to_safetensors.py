@@ -151,20 +151,29 @@ def convert(args):
                     print(f"[INFO] Pruning {name}: {tensor.shape} -> [{vocab_size}, {tensor.shape[1]}]")
                     tensor = tensor[:vocab_size, :]
             
-            # Quantize + pGack
-            ternary, scale = quantize_ternary(tensor.float())
-            packed = pack_ternary(ternary)
-            output_tensors[name] = packed
-            output_tensors[name.replace(".weight", ".weight_scale")] = torch.tensor([scale], dtype=torch.float32)
-            stats["packed"] += 1
-            print(f"  PACK {name}: {tensor.shape} -> {packed.shape}, scale={scale:.4f}")
+            # Quantize + pack (requires out_features % 4 == 0 for 4-trit packing)
+            # GDN projections (in_proj_a/b typically [hidden, num_heads] or [num_heads, hidden])
+            # must have dimension divisible by 4, otherwise skip packing
+            if tensor.shape[0] % 4 != 0:
+                # Cannot pack — keep as bf16 (will cause issues in engine, but at least doesn't crash converter)
+                print(f"[WARN] Cannot pack {name}: out_features={tensor.shape[0]} not divisible by 4, keeping bf16")
+                output_tensors[name] = tensor.to(torch.bfloat16)
+                stats["other"] += 1
+            else:
+                ternary, scale = quantize_ternary(tensor.float())
+                packed = pack_ternary(ternary)
+                output_tensors[name] = packed
+                output_tensors[name.replace(".weight", ".weight_scale")] = torch.tensor([scale], dtype=torch.float32)
+                stats["packed"] += 1
+                print(f"  PACK {name}: {tensor.shape} -> {packed.shape}, scale={scale:.4f}")
         elif is_norm or tensor.dim() == 1:
-            # Keep norms as bf16
+            # Keep norms as bf16 (includes linear_attn.norm.weight for GDN)
             output_tensors[name] = tensor.to(torch.bfloat16)
             stats["norm"] += 1
         else:
-            # Embeddings etc. — keep as bf16
-            output_tensors[name] = tensor.to(torch.bfloat16)
+            # Non-weight tensors: A_log, dt_bias, conv1d.weight (GDN params) — keep original dtype
+            # These are fp32 parameters (decay rates, biases, conv kernels), NOT ternary weights
+            output_tensors[name] = tensor  # preserve original dtype (fp32/bf16)
             stats["other"] += 1
 
     print(f"\nPacked: {stats['packed']}, Norms: {stats['norm']}, Other: {stats['other']}")
