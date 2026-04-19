@@ -2,8 +2,8 @@
     "_stage": "pretrain",
     "_description": "Stage 1: Multilingual pretraining — next-token prediction on text + code",
 
-    "model_config": "configs/gwen_bitnet_4b_config.json",
-    "tokenizer_name": "Qwen/Qwen3-4B",
+    "model_config": "configs/gwen_bitnet_2b_config.json",
+    "tokenizer_name": "Qwen/Qwen3.5-2B",
     "tokenizer_path": "/home/m_engin2172/tokenizer_local",
 
     "stage": "pretrain",
@@ -32,7 +32,7 @@
     "num_workers": 0,
 
     "wandb_project": "gwen-bitnet",
-    "run_name": "4B-pretrain-multilingual",
+    "run_name": "2B-pretrain-multilingual",
 
     "_dataset_note": "FineWeb-Edu + DCLM + Lumees TR 100B + Cosmos TR + CulturaX + FineWeb-2 (20+ langs) + code. See training/data.py PRETRAIN_SOURCES."
 }

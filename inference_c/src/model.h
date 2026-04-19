@@ -1,5 +1,5 @@
 /*
- * model.h — Qwen3-8B-BitNet C inference engine
+ * model.h -- Qwen3.5-2B GwenBitNet C inference engine
  *
  * Struct definitions for model, config, layers, and weights.
  * All weights are stored in packed format (uint8 for ternary).
@@ -17,17 +17,17 @@
  * ============================================================================ */
 
 typedef struct {
-    int num_layers;              /* 36 */
-    int hidden_size;             /* 4096 */
-    int num_attention_heads;     /* 32 */
-    int num_key_value_heads;     /* 8 */
-    int head_dim;                /* 128 */
-    int intermediate_size;       /* 12288 */
-    int vocab_size;              /* 151936 */
-    float rope_theta;            /* 1000000.0 */
+    int num_layers;              /* 24 */
+    int hidden_size;             /* 2048 */
+    int num_attention_heads;     /* 8 */
+    int num_key_value_heads;     /* 2 */
+    int head_dim;                /* 256 */
+    int intermediate_size;       /* 6144 */
+    int vocab_size;              /* 248320 */
+    float rope_theta;            /* 10000000.0 */
     float rms_norm_eps;          /* 1e-6 */
-    int max_position_embeddings; /* 40960 */
-    int eos_token_id;            /* 151645 */
+    int max_position_embeddings; /* 262144 */
+    int eos_token_id;            /* 248046 */
     float partial_rotary_factor; /* 0.25 for Qwen3.5 (apply RoPE to first 25% of head_dim) */
     int   attn_output_gate;      /* 1 = q_proj outputs Q+gate (2x width), Qwen3.5 style */
 } Config;

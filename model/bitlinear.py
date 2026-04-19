@@ -87,7 +87,7 @@ class BitLinear(nn.Module):
         - Activations are quantized to int8 on-the-fly
 
     If use_rms_norm=True, an RMSNorm is applied to the input before
-    quantization (codys12/Qwen3-8B-BitNet style).
+    quantization (GwenBitNet ternary style).
     """
 
     def __init__(

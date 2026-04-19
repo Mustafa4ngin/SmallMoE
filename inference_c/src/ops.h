@@ -1,5 +1,5 @@
 /*
- * ops.h — Qwen3-8B-BitNet C inference engine
+ * ops.h -- Qwen3.5-2B GwenBitNet C inference engine
  *
  * Core mathematical operations — all with explicit size parameters.
  * No struct dependencies. In-place or output-buffer variants.

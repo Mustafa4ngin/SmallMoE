@@ -2,8 +2,8 @@
     "_stage": "distill_pretrain",
     "_description": "BitDistill Stage 2: Continual pre-training to warm up ternary weights (~10B tokens)",
 
-    "model_config": "configs/gwen_bitnet_4b_config.json",
-    "tokenizer_name": "Qwen/Qwen3-4B",
+    "model_config": "configs/gwen_bitnet_2b_config.json",
+    "tokenizer_name": "Qwen/Qwen3.5-2B",
     "tokenizer_path": "/home/m_engin2172/tokenizer_local",
 
     "stage": "pretrain",
@@ -30,7 +30,7 @@
     "num_workers": 2,
 
     "wandb_project": "gwen-bitnet",
-    "run_name": "4B-distill-pretrain",
+    "run_name": "2B-distill-pretrain",
 
     "_note": "SPMD: global=128, eff=512, ~210B tokens. No teacher — causal LM warmup."
 }

@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 /*
- * ops.c — Qwen3-8B-BitNet C inference engine
+ * ops.c -- Qwen3.5-2B GwenBitNet C inference engine
  *
  * Core mathematical operations implementation.
  */
@@ -78,10 +78,10 @@ static cl_kernel g_cl_matmul = NULL;
 static int g_use_gpu = 0;
 
 /* OpenCL kernel: each work-item processes 4 neurons sharing one packed row.
- * inv_scale = 1/weight_scale (computed on host). */
+ * wscale = weight_scale (dequant: output = acc * weight_scale). */
 static const char* g_cl_kernel_src =
 "__kernel void ternary_matmul(__global const float* input,\n"
-"  __global const uchar* wpacked, float inv_scale,\n"
+"  __global const uchar* wpacked, float wscale,\n"
 "  __global float* output, int K, int quarter) {\n"
 "  int pr = get_global_id(0);\n"
 "  if (pr >= quarter) return;\n"
@@ -95,10 +95,10 @@ static const char* g_cl_kernel_src =
 "    a2 += x * (float)((int)(b>>4  & 3) - 1);\n"
 "    a3 += x * (float)((int)(b>>6      ) - 1);\n"
 "  }\n"
-"  output[pr]             = a0 * inv_scale;\n"
-"  output[pr + quarter]   = a1 * inv_scale;\n"
-"  output[pr + quarter*2] = a2 * inv_scale;\n"
-"  output[pr + quarter*3] = a3 * inv_scale;\n"
+"  output[pr]             = a0 * wscale;\n"
+"  output[pr + quarter]   = a1 * wscale;\n"
+"  output[pr + quarter*2] = a2 * wscale;\n"
+"  output[pr + quarter*3] = a3 * wscale;\n"
 "}\n";
 
 /* Persistent GPU buffers (grow-only, freed at shutdown) */
@@ -470,7 +470,7 @@ typedef struct {
     const int8_t  *input_q;        /* pre-quantized input row (K) */
     const uint8_t *weight_packed;  /* (N/4, K) */
     float         *output;         /* output row (N) */
-    float          dequant_scale;  /* 1.0 / (input_scale * weight_scale) */
+    float          dequant_scale;  /* weight_scale / input_scale */
     int            K;
     int            N;
     int            n_start;        /* output neuron range */
@@ -694,7 +694,7 @@ void ternary_matmul(
      * 1. Pre-quantize input to int8 ONCE per row (outside N loop)
      * 2. Integer accumulation (no bf16 per-element in inner loop)
      * 3. Multi-threaded across output neurons
-     * 4. Single dequant at the end: output = acc / (input_scale * weight_scale)
+     * 4. Single dequant at the end: output = acc * weight_scale / input_scale
      */
     /* file-scope: freed by ops_thread_pool_shutdown.
      * Protected by g_buffer_mtx for thread-safety. */
@@ -765,7 +765,7 @@ void ternary_matmul(
         }
 #endif
 
-        float dequant_scale = 1.0f / (input_scale * scale);
+        float dequant_scale = scale / input_scale;
         float *out_row = output + m * N;
 
         /* Dispatch to thread pool (falls back to single-threaded if no pool) */
@@ -1338,11 +1338,11 @@ int ternary_matmul_cl(const float *input, const uint8_t *weight_packed, float sc
     /* Upload input (small: 4096 floats = 16 KB) */
     clEnqueueWriteBuffer(g_cl_queue, g_cl_input_buf, 0, 0, K * sizeof(float), input, 0, NULL, NULL);
 
-    /* GPU kernel uses inv_scale = 1/weight_scale */
-    float inv_scale = (scale > 1e-10f) ? 1.0f / scale : 0.0f;
+    /* GPU kernel uses wscale = weight_scale for dequantization */
+    float wscale = scale;
     clSetKernelArg(g_cl_matmul, 0, sizeof(cl_mem), &g_cl_input_buf);
     clSetKernelArg(g_cl_matmul, 1, sizeof(cl_mem), &cl_w);
-    clSetKernelArg(g_cl_matmul, 2, sizeof(float), &inv_scale);
+    clSetKernelArg(g_cl_matmul, 2, sizeof(float), &wscale);
     clSetKernelArg(g_cl_matmul, 3, sizeof(cl_mem), &g_cl_output_buf);
     clSetKernelArg(g_cl_matmul, 4, sizeof(int), &K);
     clSetKernelArg(g_cl_matmul, 5, sizeof(int), &quarter);

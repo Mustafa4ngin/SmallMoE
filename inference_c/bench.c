@@ -143,13 +143,30 @@ int main(int argc, char **argv) {
     fp = fopen(model_path, "rb");
     if (fp) { fseek(fp, 0, SEEK_END); model_file_size = ftell(fp); fclose(fp); }
     printf("  Weight file:  %.1f MB\n", model_file_size / 1e6);
-    printf("  Parameters:   ~8B (ternary 1.58-bit)\n");
+    /* Estimate parameter count from config */
+    long long est_params = 0;
+    {
+        int q_dim  = cfg.num_attention_heads * cfg.head_dim;
+        int kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+        est_params += (long long)cfg.vocab_size * cfg.hidden_size * 2; /* embed + lm_head */
+        est_params += (long long)cfg.num_layers * (
+            (long long)cfg.hidden_size * (q_dim + 2 * kv_dim + q_dim) +
+            (long long)cfg.hidden_size * cfg.intermediate_size * 3 +
+            (long long)cfg.hidden_size * 4
+        );
+    }
+    printf("  Parameters:   ~%.1fB (ternary 1.58-bit)\n", est_params / 1e9);
     printf("  Effective:    %.1f MB (packed ternary)\n", model_file_size / 1e6);
 
-    /* Prompt (defined early so KV cache can be sized tightly) */
-    int prompt[] = {151644, 872, 198, 3838, 374, 279, 6722, 315, 17009, 30,
-                    151645, 198, 151644, 77091, 198};
-    int prompt_len = 15;
+    /* Encode benchmark prompt using tokenizer */
+    const char *prompt_text = "What is the capital of France?";
+    int prompt[256];
+    int prompt_len = tokenizer_encode(&tok, prompt_text, prompt, 256);
+    if (prompt_len <= 0) {
+        /* Fallback: use small valid token IDs */
+        for (int i = 0; i < 15; i++) prompt[i] = i + 1;
+        prompt_len = 15;
+    }
 
     /* KV cache */
     KVCache cache;
@@ -228,7 +245,7 @@ int main(int argc, char **argv) {
     printf("\n========================================\n");
     printf("  SUMMARY\n");
     printf("========================================\n");
-    printf("  Model:        Qwen3-8B-BitNet (ternary)\n");
+    printf("  Model:        GwenBitNet %dL-%d (ternary)\n", cfg.num_layers, cfg.hidden_size);
     printf("  Size:         %.1f MB\n", model_file_size / 1e6);
     printf("  Peak RAM:     %ld MB\n", ru_after.ru_maxrss / 1024);
     printf("  Threads:      %d\n", num_threads);

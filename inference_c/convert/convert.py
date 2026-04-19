@@ -30,8 +30,8 @@ Binary format:
     [1 byte]  is_special flag
 
 Usage:
-    python convert/convert.py /path/to/Qwen3-8B-BitNet
-    # Produces: /path/to/Qwen3-8B-BitNet/tokenizer.bin
+    python convert/convert.py /path/to/Qwen3.5-2B
+    # Produces: /path/to/Qwen3.5-2B/tokenizer.bin
 """
 
 import argparse
@@ -96,8 +96,8 @@ def convert(model_dir: Path):
         if at.get("special", False):
             special_tokens[at["content"]] = at["id"]
 
-    bos_id = special_tokens.get("<|endoftext|>", 151643)
-    eos_id = special_tokens.get("<|im_end|>", 151645)
+    bos_id = special_tokens.get("<|endoftext|>", 248044)
+    eos_id = special_tokens.get("<|im_end|>", 248046)
     pad_id = bos_id
 
     print(f"  BOS: {bos_id}, EOS: {eos_id}, PAD: {pad_id}")

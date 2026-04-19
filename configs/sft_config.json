@@ -2,8 +2,8 @@
     "_stage": "sft",
     "_description": "Stage 2: SFT — tool-calling, instruction following, multilingual ChatML",
 
-    "model_config": "configs/gwen_bitnet_4b_config.json",
-    "tokenizer_name": "Qwen/Qwen3-4B",
+    "model_config": "configs/gwen_bitnet_2b_config.json",
+    "tokenizer_name": "Qwen/Qwen3.5-2B",
     "tokenizer_path": "/home/m_engin2172/tokenizer_local",
     "resume_from": "checkpoints/pretrain/final",
 
@@ -31,7 +31,7 @@
     "num_workers": 2,
 
     "wandb_project": "gwen-bitnet",
-    "run_name": "4B-sft-toolcalling",
+    "run_name": "2B-sft-toolcalling",
 
     "_dataset_note": "SPMD: global=64, eff=512. Nemotron, OpenHermes, Orca-AgentInstruct, Toucan, xLAM, Aya, FunReason + Turkish. See training/data.py SFT_SOURCES."
 }

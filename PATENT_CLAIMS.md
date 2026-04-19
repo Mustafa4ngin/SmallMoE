@@ -12,7 +12,7 @@
 
 Bu buluş, ternary ({-1, 0, +1}) ağırlıklara sahip büyük dil modellerinin (LLM), grafik işlem birimi (GPU) gerektirmeden, yalnızca genel amaçlı merkezi işlem birimi (CPU) kullanılarak mobil telefon, tablet ve masaüstü bilgisayar gibi kaynak-kısıtlı cihazlarda gerçek zamanlı olarak çalıştırılmasını sağlayan bir yöntem ve sistem tanımlar.
 
-Buluş, 8 milyar parametreli bir dil modelini 16.4 GB / GPU-zorunlu durumundan 1.6 GB / yalnızca-CPU durumuna getirerek, saniyede 17.9 token üretim hızına ulaşan ve teorik bellek bant genişliğinin %93'ünü kullanan entegre bir çıkarım (inference) pipeline'ı sunar. Bu, önceki tekniğe göre 638 katlık bir hız artışı temsil etmektedir.
+Buluş, farklı boyut ve mimarideki ternary dil modellerini (1B-10B+ parametre aralığında) orijinal bf16 hallerinin ~1/10'u boyutunda, GPU gerektirmeksizin CPU üzerinde gerçek zamanlı çalıştıran entegre bir çıkarım (inference) pipeline'ı sunar. Yöntem, hem standart Transformer mimarilerinde (full attention) hem de hibrit mimarilerde (linear attention + full attention) uygulanabilirliğini kanıtlamıştır. Referans implementasyonlarda, 2B parametreli hibrit modelde 45-54 tok/s, 8B parametreli tam-attention modelde 17.9 tok/s hız elde edilmiştir.
 
 ---
 
@@ -23,9 +23,10 @@ Aşağıdaki bileşenler bu buluşun parçası **değildir** ve üçüncü taraf
 | Bileşen | Sahibi | Referans |
 |---------|--------|----------|
 | BitNet b1.58 ternary kuantizasyon algoritması | Microsoft Research | arXiv:2402.17764 |
-| Qwen3-8B model mimarisi (GQA, RoPE, SwiGLU) | Alibaba Cloud | Qwen3 Technical Report |
-| İlk ternary dönüşüm, per-linear RMSNorm, packed uint8 format | codys12 (HuggingFace) | codys12/Qwen3-8B-BitNet |
+| Qwen3/Qwen3.5 model mimarileri (GQA, RoPE, SwiGLU, Gated DeltaNet) | Alibaba Cloud | Qwen3 Technical Report |
+| Per-linear RMSNorm, packed uint8 ternary format | codys12 (HuggingFace) | codys12/Qwen3-8B-BitNet |
 | TurboQuant KV cache sıkıştırma teorisi | ICLR 2026 makalesi | arXiv:2504.19874 |
+| Gated DeltaNet linear attention mimarisi | Yang et al. | arXiv:2412.06464 |
 | Genel teknikler: mmap, SIMD, BPE, RoPE, GQA, SwiGLU, thread pool | Çeşitli | Akademik literatür |
 
 Bu buluşun talepleri, yukarıdaki önceki tekniğin **spesifik kombinasyonu ve bu kombinasyonla elde edilen, önceki teknikte bulunmayan sonuçlar** üzerinedir.
@@ -210,6 +211,8 @@ Talep 16 (Entegre pipeline)                          ← YEDEK KORUMA
 
 ### Performans Geçmişi (Non-Obvious Kanıtı)
 
+8B model (Qwen3-8B-BitNet, full attention, 36 katman) ile optimizasyon adimlari:
+
 ```
 v1: Naive scalar                  36.00  s/token   0.028 tok/s      1x
 v2: Pre-quant + 2 thread          12.97  s/token   0.077 tok/s    2.8x
@@ -219,21 +222,26 @@ v5: AVX2 maddubs                   0.093 s/token  10.7   tok/s    385x
 v6: P-core pin + LTO + fuse        0.056 s/token  17.9   tok/s    638x
 ```
 
-### Benchmark Sonuçları
+### Benchmark Sonuclari
 
-| Platform | Hız | Not |
-|----------|-----|-----|
-| i9-13900H, 6 P-core, DDR5-4800 | 17.86 tok/s | Bandwidth kullanımı: %93 |
-| Xeon 2.2GHz, 2 thread (Colab) | 1.1 tok/s | Ücretsiz bulut |
+Ayni yontem, farkli model boyutlari ve mimarilerde (i9-13900H, 6 P-core, DDR5-4800):
 
-### Boyut Karşılaştırması
+| Model | Mimari | Parametre | Model Boyutu | Decode Hizi | Peak RAM |
+|-------|--------|-----------|-------------|-------------|----------|
+| GwenBitNet-2B | Hybrid (GDN + Full Attn, 24L) | ~2.2B | 1.5 GB | **45-54 tok/s** | 555 MB |
+| GwenBitNet-8B | Full Attention (36L) | ~8.2B | 3.1 GB | **17.9 tok/s** | 5.4 GB |
 
-| Metrik | Orijinal Qwen3-8B | Bu Buluşla |
-|--------|-------------------|------------|
-| Model boyutu | 16.4 GB | **1.6 GB** |
-| RAM gereksinimi | ~20 GB | **~5.4 GB** |
-| GPU gerekli mi? | Evet | **Hayır** |
-| Telefonda çalışır mı? | Hayır | **Evet** |
+### Boyut Karsilastirmasi (Genel)
+
+| Metrik | bf16 Orijinal | Bu Bulusla (Ternary) | Oran |
+|--------|--------------|---------------------|------|
+| Agirlik formati | BFloat16 (16-bit) | Ternary (1.58-bit) | ~10x |
+| Model boyutu | N GB | **~N/10 GB** | ~10x |
+| GPU gerekli mi? | Evet (pratik) | **Hayir** | -- |
+| Telefonda calisir mi? | Hayir | **Evet** | -- |
+
+Ornek: 2B model (bf16: ~4.2 GB, GPU) -> ternary: 1.5 GB, CPU-only, 555 MB RAM, 45+ tok/s.
+Ornek: 8B model (bf16: ~16.4 GB, GPU) -> ternary: 3.1 GB, CPU-only, 5.4 GB RAM, 17.9 tok/s.
 
 ---
 
@@ -241,9 +249,9 @@ v6: P-core pin + LTO + fuse        0.056 s/token  17.9   tok/s    638x
 
 1. **"Dahil ancak bunlarla sınırlı olmamak üzere" ifadesi:** ABD'de kabul görür, Avrupa'da daha kısıtlı yorumlanabilir. Türkiye genelde ABD'ye yakın ama avukat doğrulamalı.
 
-2. **Non-obvious kanıtı:** 638x hız artışı, %93 bandwidth kullanımı. Mevcut araçlar (llama.cpp, bitnet.cpp) bu modeli hiç çalıştıramıyor.
+2. **Non-obvious kanıtı:** 638x hız artışı (8B), 45+ tok/s (2B). Mevcut araçlar (llama.cpp, bitnet.cpp) bu modelleri hiç çalıştıramıyor (hybrid GDN mimarisi, farklı pack layout, per-linear RMSNorm).
 
-3. **Mevcut tekniklerden farkı:** Bireysel teknikler (SIMD, mmap, thread pool) bilinen. Ama spesifik kombinasyonları ve ternary LLM inference'a uygulanması yeni. Hiçbir mevcut sistem 8B ternary modeli telefonda çalıştıramıyor.
+3. **Mevcut tekniklerden farkı:** Bireysel teknikler (SIMD, mmap, thread pool) bilinen. Ama spesifik kombinasyonları ve ternary LLM inference'a uygulanması yeni. Yöntem birden fazla model boyutu (2B-8B) ve mimaride (full attention, hybrid GDN+attention) uygulanabilirliğini kanıtlamış durumda.
 
 4. **Kanıt kaynakları:** Git commit geçmişi, v1→v6 optimizasyon adımları, benchmark logları, çalışan kaynak kod.
 

@@ -5,9 +5,9 @@
     "hidden_size": 2048,
     "intermediate_size": 6144,
     "num_hidden_layers": 24,
-    "num_attention_heads": 16,
+    "num_attention_heads": 8,
     "num_key_value_heads": 2,
-    "head_dim": 128,
+    "head_dim": 256,
     "hidden_act": "silu",
     "max_position_embeddings": 262144,
     "rms_norm_eps": 1e-6,
@@ -22,7 +22,13 @@
     "input_bits": 8,
     "use_per_linear_rms_norm": true,
     "use_qk_norm": true,
+    "attn_output_gate": true,
+    "partial_rotary_factor": 0.25,
     "initializer_range": 0.02,
+    "eos_token_id": 248044,
     "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention", "linear_attention", "linear_attention", "linear_attention", "full_attention", "linear_attention", "linear_attention", "linear_attention", "full_attention", "linear_attention", "linear_attention", "linear_attention", "full_attention", "linear_attention", "linear_attention", "linear_attention", "full_attention", "linear_attention", "linear_attention", "linear_attention", "full_attention"],
-    "_comment": "GwenBitNet-2B (Full Multimodal): Qwen3.5-2B text_config with Gated DeltaNet hybrid (arXiv:2412.06464) + BitNet b1.58 ternary weights. Vision tower to be handled separately. Adapted from 8B engine optimizations for lower RAM and higher speed."
+    "linear_num_heads": 16,
+    "linear_head_dim": 128,
+    "linear_conv_kernel_dim": 4,
+    "_comment": "GwenBitNet-2B: Qwen3.5-2B text backbone with Gated DeltaNet hybrid (18 GDN + 6 full attn) + BitNet b1.58 ternary weights"
 }

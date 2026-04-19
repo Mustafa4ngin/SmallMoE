@@ -80,7 +80,7 @@ def train(args):
     run_name = train_cfg.get("run_name", f"gwenbitnet-{stage}")
     resume_from = train_cfg.get("resume_from", None)
 
-    tokenizer_name = train_cfg.get("tokenizer_name", "Qwen/Qwen3-8B")
+    tokenizer_name = train_cfg.get("tokenizer_name", "Qwen/Qwen3.5-2B")
     max_checkpoints = train_cfg.get("max_checkpoints", 3)
 
     print(f"\n{'='*60}")
@@ -493,7 +493,7 @@ def _create_legacy_config(model_config: str) -> str:
 
     legacy_cfg = {
         "model_config": model_config,
-        "tokenizer_name": "Qwen/Qwen3-8B",
+        "tokenizer_name": "Qwen/Qwen3.5-2B",
         "stage": "pretrain",
         "seq_len": 2048,
         "batch_size": 4,

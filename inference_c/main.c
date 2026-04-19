@@ -1,5 +1,5 @@
 /*
- * main.c -- Qwen3-8B-BitNet C inference engine
+ * main.c -- Qwen3.5-2B GwenBitNet C inference engine
  *
  * CLI with streaming output, chat mode, and sampling.
  */

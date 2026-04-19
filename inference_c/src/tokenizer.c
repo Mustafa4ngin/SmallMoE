@@ -1,5 +1,5 @@
 /*
- * tokenizer.c -- Qwen3-8B-BitNet C inference engine
+ * tokenizer.c -- Qwen3.5-2B GwenBitNet C inference engine
  *
  * Full BPE tokenizer: loads from tokenizer.bin, GPT2-style byte-level BPE.
  */

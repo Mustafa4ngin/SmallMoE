@@ -1,5 +1,5 @@
 /*
- * model.c — Qwen3-8B-BitNet C inference engine
+ * model.c -- Qwen3.5-2B GwenBitNet C inference engine
  *
  * Model loading from safetensors → Model struct.
  * Maps tensor names to struct fields.
@@ -88,12 +88,6 @@ static int load_packed_linear(Safetensors *st, PackedLinear *pl,
     if (pl->weight && !pl->is_mmap) free(pl->weight);
     pl->weight = (uint8_t *)safetensors_data_ptr(st, &wt);
     pl->is_mmap = 1;
-
-    /* Only read scale if it was successfully loaded */
-    if (safetensors_get_tensor(st, scale_name, &sc) == 0) {
-        float *scale_ptr = (float *)safetensors_data_ptr(st, &sc);
-        pl->scale = *scale_ptr;
-    }
 
     pl->out_features = real_out;   /* use real shape */
     pl->in_features  = real_in;
@@ -228,9 +222,10 @@ int model_init(Model *m, const Config *cfg) {
                 layer->gdn.head_dim  = 128;          // linear_key_head_dim
                 layer->gdn.conv_kernel_size = 4;
 
+                int gdn_qkv_dim = 3 * layer->gdn.num_heads * layer->gdn.head_dim;
                 layer->gdn.A_log = (float *)malloc(16 * sizeof(float));
                 layer->gdn.dt_bias = (float *)malloc(16 * sizeof(float));
-                layer->gdn.conv1d_weight = (float *)malloc(2048 * 4 * sizeof(float));
+                layer->gdn.conv1d_weight = (float *)malloc((size_t)gdn_qkv_dim * layer->gdn.conv_kernel_size * sizeof(float));
                 layer->gdn.state_size = 16 * 128 * 128;   // num_heads * head_dim * head_dim
                 layer->gdn.state = (float *)malloc(layer->gdn.state_size * sizeof(float));
                 if (layer->gdn.state) {
@@ -443,7 +438,8 @@ int model_load(Model *m, const char *path) {
             /* GDN recurrent parameters (A_log, dt_bias, conv1d) - fp32 arrays, not PackedLinear */
             /* These are CRITICAL for GDN to function. If not loaded, fall back to full_attention. */
             int gdn_param_size = layer->gdn.num_heads * sizeof(float);
-            int conv_size = h * layer->gdn.conv_kernel_size * sizeof(float);  /* h = hidden_size from cfg */
+            int gdn_qkv = 3 * layer->gdn.num_heads * layer->gdn.head_dim;
+            int conv_elems = gdn_qkv * layer->gdn.conv_kernel_size;
             
             /* Try to load A_log (log of decay parameter) */
             snprintf(gdn_name, sizeof(gdn_name), "model.layers.%d.linear_attn.A_log", l);
@@ -492,12 +488,12 @@ int model_load(Model *m, const char *path) {
                 StTensor conv_t;
                 if (safetensors_get_tensor(st, gdn_name, &conv_t) == 0) {
                     if (layer->gdn.conv1d_weight) free(layer->gdn.conv1d_weight);
-                    layer->gdn.conv1d_weight = (float *)malloc(conv_size);
+                    layer->gdn.conv1d_weight = (float *)malloc((size_t)conv_elems * sizeof(float));
                     void *src = safetensors_data_ptr(st, &conv_t);
                     if (conv_t.dtype == ST_DTYPE_F32) {
-                        memcpy(layer->gdn.conv1d_weight, src, conv_size);
+                        memcpy(layer->gdn.conv1d_weight, src, (size_t)conv_elems * sizeof(float));
                     } else if (conv_t.dtype == ST_DTYPE_BF16) {
-                        for (int i = 0; i < h * layer->gdn.conv_kernel_size; i++) {
+                        for (int i = 0; i < conv_elems; i++) {
                             uint16_t bf = ((uint16_t *)src)[i];
                             uint32_t f = (uint32_t)bf << 16;
                             memcpy(&layer->gdn.conv1d_weight[i], &f, 4);
