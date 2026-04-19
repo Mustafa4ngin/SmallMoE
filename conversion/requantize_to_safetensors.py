@@ -132,6 +132,16 @@ def convert(args):
         # Keeping linear_attn tensors allows hybrid Qwen3.5 models to use
         # linear attention path for ~75% of layers (3/4 pattern).
 
+        # Check GDN special tensors FIRST (before ternary check)
+        # These must NOT be packed as ternary (fp32 params or bf16 projections)
+        if any(s in name for s in GDN_SPECIAL):
+            output_tensors[name] = tensor
+            if "norm" in name:
+                stats["norm"] += 1
+            else:
+                stats["other"] += 1
+            continue  # Skip to next tensor
+
         # Determine if this is a ternary weight
         is_ternary = name.endswith(TERNARY_SUFFIXES)
         is_norm = any(kw in name for kw in NORM_KEYWORDS)
@@ -166,15 +176,6 @@ def convert(args):
                 output_tensors[name.replace(".weight", ".weight_scale")] = torch.tensor([scale], dtype=torch.float32)
                 stats["packed"] += 1
                 print(f"  PACK {name}: {tensor.shape} -> {packed.shape}, scale={scale:.4f}")
-        
-        elif any(s in name for s in GDN_SPECIAL):
-            # GDN special tensors: keep original dtype (fp32 for A_log/dt_bias/conv1d, bf16 for norm)
-            # These are NOT ternary weights
-            output_tensors[name] = tensor
-            if "norm" in name:
-                stats["norm"] += 1
-            else:
-                stats["other"] += 1
         
         elif is_norm or tensor.dim() == 1:
             # Standard norms (RMSNorm weights) — bf16
