@@ -98,12 +98,43 @@ typedef struct {
 } FFNLayer;
 
 /* ============================================================================
- * DECODER LAYER
+ * Gated DeltaNet Layer (Qwen3.5-2B linear_attention)
+ * ============================================================================ */
+
+typedef struct GatedDeltaNetLayer {
+    /* Pre-norm */
+    RMSNorm norm;
+
+    /* Packed ternary projections */
+    PackedLinear in_proj_qkv;
+    PackedLinear in_proj_a;
+    PackedLinear in_proj_b;
+    PackedLinear in_proj_z;
+    PackedLinear out_proj;
+
+    /* Non-packed parameters */
+    float *A_log;
+    float *dt_bias;
+    float *conv1d_weight;
+    int   conv_kernel_size;
+
+    /* Runtime state (for decode) */
+    float *state;
+    int   state_size;
+
+    int num_heads;
+    int head_dim;
+} GatedDeltaNetLayer;
+
+/* ============================================================================
+ * DECODER LAYER (Hybrid)
  * ============================================================================ */
 
 typedef struct {
-    AttentionLayer attn;
-    FFNLayer       ffn;
+    AttentionLayer     attn;       /* for full_attention layers */
+    FFNLayer           ffn;        /* for full_attention layers */
+    GatedDeltaNetLayer gdn;        /* for linear_attention layers */
+    int                layer_type; /* 0 = full_attention, 1 = linear_attention */
 } Layer;
 
 /* ============================================================================

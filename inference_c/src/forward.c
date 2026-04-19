@@ -37,6 +37,9 @@ typedef struct {
 static void bufs_free(ForwardBufs *b);
 
 static ForwardBufs *bufs_alloc(const Config *cfg, int max_seq) {
+    fprintf(stderr, "[DEBUG] bufs_alloc: max_seq=%d\n", max_seq);
+    fflush(stderr);
+
     ForwardBufs *b = (ForwardBufs *)calloc(1, sizeof(ForwardBufs));
     int h = cfg->hidden_size;
     int i = cfg->intermediate_size;
@@ -90,8 +93,11 @@ static void layer_forward(Layer *layer, const Config *cfg,
                           TQKVCache *tq_cache,
                           int layer_idx,
                           ForwardBufs *bufs) {
-    int h = cfg->hidden_size;
-    int i = cfg->intermediate_size;
+    /* Derive sizes from loaded weights (robust to quantized models) */
+    int h = layer->attn.q_proj.in_features;           /* hidden_size */
+    int heads_hd = layer->attn.q_proj.out_features;   /* num_heads * head_dim */
+    int kv_heads_hd = layer->attn.k_proj.out_features;
+    int i = layer->ffn.gate_proj.out_features;        /* intermediate_size */
     int heads = cfg->num_attention_heads;
     int kv_heads = cfg->num_key_value_heads;
     int hd = cfg->head_dim;
@@ -104,6 +110,20 @@ static void layer_forward(Layer *layer, const Config *cfg,
     float *attn_out   = bufs->attn_out;
     float *ffn_input  = bufs->ffn_input;
     float *ffn_buf    = bufs->ffn_buf;
+
+    /* Gated DeltaNet (linear_attention) path for Qwen3.5-2B */
+    if (layer->layer_type == 1) {
+        /* Call the recurrent kernel (updates internal state) */
+        gated_delta_net_forward(input, &layer->gdn, output, seq_len, h);
+        /* Residual connection */
+        for (int s = 0; s < seq_len; s++) {
+            for (int j = 0; j < h; j++) {
+                output[s * h + j] += input[s * h + j];
+            }
+        }
+        /* fallthrough to FFN (linear_attention layers still have FFN) */
+    } else {
+        fprintf(stderr, "[DEBUG] Entering full_attention layer %d (seq_len=%d)\n", layer_idx, seq_len);
 
     /* ────────────────────────────────────────────────────────────────────
      * ATTENTION
@@ -123,7 +143,8 @@ static void layer_forward(Layer *layer, const Config *cfg,
                  proj_in + s * h, h, cfg->rms_norm_eps);
     }
     ternary_matmul_cl(proj_in, layer->attn.q_proj.weight, layer->attn.q_proj.scale,
-                   Q, seq_len, h, heads * hd);
+                   Q, seq_len, h, heads_hd);
+    fprintf(stderr, "[DEBUG] layer %d: Q proj done\n", layer_idx);
 
     /* K projection: attn_input → k_proj_norm → ternary_matmul */
     for (int s = 0; s < seq_len; s++) {
@@ -131,7 +152,7 @@ static void layer_forward(Layer *layer, const Config *cfg,
                  proj_in + s * h, h, cfg->rms_norm_eps);
     }
     ternary_matmul_cl(proj_in, layer->attn.k_proj.weight, layer->attn.k_proj.scale,
-                   K, seq_len, h, kv_heads * hd);
+                   K, seq_len, h, kv_heads_hd);
 
     /* V projection: attn_input → v_proj_norm → ternary_matmul */
     for (int s = 0; s < seq_len; s++) {
@@ -139,7 +160,7 @@ static void layer_forward(Layer *layer, const Config *cfg,
                  proj_in + s * h, h, cfg->rms_norm_eps);
     }
     ternary_matmul_cl(proj_in, layer->attn.v_proj.weight, layer->attn.v_proj.scale,
-                   V, seq_len, h, kv_heads * hd);
+                   V, seq_len, h, kv_heads_hd);
 
     /* Q/K per-head norm (inplace) */
     for (int s = 0; s < seq_len; s++) {
@@ -152,6 +173,7 @@ static void layer_forward(Layer *layer, const Config *cfg,
                              layer->attn.k_norm.weight, hd, cfg->rms_norm_eps);
         }
     }
+    fprintf(stderr, "[DEBUG] layer %d: Q/K norm + RoPE start\n", layer_idx);
 
     /* RoPE */
     int *pos_ids = bufs->pos_ids;
@@ -160,6 +182,7 @@ static void layer_forward(Layer *layer, const Config *cfg,
     /* Q has heads=32, K has kv_heads=8 — call separately */
     rope(Q, NULL, pos_ids, seq_len, heads, hd, cfg->rope_theta);
     rope(K, NULL, pos_ids, seq_len, kv_heads, hd, cfg->rope_theta);
+    fprintf(stderr, "[DEBUG] layer %d: RoPE done\n", layer_idx);
 
     /* KV cache: append current K,V, then get full cache for attention.
      * Caller (model_forward) tracks seq_len and passes correct base_pos. */
@@ -175,8 +198,10 @@ static void layer_forward(Layer *layer, const Config *cfg,
     }
 
     /* GQA attention (uses full cache K/V for autoregressive) */
+    fprintf(stderr, "[DEBUG] layer %d: Before GQA (kv_len=%d)\n", layer_idx, kv_len);
     gqa_attention_causal(Q, K_full, V_full, attn_out,
                          seq_len, kv_len, heads, kv_heads, hd);
+    fprintf(stderr, "[DEBUG] layer %d: GQA done\n", layer_idx);
 
     /* O projection with per-proj RMSNorm */
     for (int s = 0; s < seq_len; s++) {
@@ -190,6 +215,7 @@ static void layer_forward(Layer *layer, const Config *cfg,
     for (int s = 0; s < seq_len; s++) {
         elemwise_add(input + s * h, attn_out + s * h, output + s * h, h);
     }
+    } /* end of else (full_attention path) */
 
     /* ────────────────────────────────────────────────────────────────────
      * FFN (SwiGLU)
@@ -229,7 +255,7 @@ static void layer_forward(Layer *layer, const Config *cfg,
                  ffn_buf + s * i, i, cfg->rms_norm_eps);
     }
     ternary_matmul_cl(ffn_buf, layer->ffn.down_proj.weight, layer->ffn.down_proj.scale,
-                   proj_in, seq_len, i, h);
+                   proj_in, seq_len, layer->ffn.down_proj.in_features, layer->ffn.down_proj.out_features);
 
     /* Residual: output = output + ffn */
     for (int s = 0; s < seq_len; s++) {
@@ -254,11 +280,17 @@ void model_forward(Model *m, int *input_ids, int seq_len,
     int h = cfg->hidden_size;
     int V = cfg->vocab_size;
 
+    fprintf(stderr, "[DEBUG] model_forward start: seq_len=%d\n", seq_len);
+    fflush(stderr);
+
     /* Reuse buffer pool if large enough, otherwise reallocate */
     if (!g_bufs || seq_len > g_bufs_seq) {
         if (g_bufs) bufs_free(g_bufs);
         g_bufs = bufs_alloc(cfg, seq_len);
-        if (!g_bufs) return;
+        if (!g_bufs) {
+            fprintf(stderr, "[DEBUG] bufs_alloc FAILED\n");
+            return;
+        }
         g_bufs_seq = seq_len;
     }
     ForwardBufs *bufs = g_bufs;
@@ -283,6 +315,7 @@ void model_forward(Model *m, int *input_ids, int seq_len,
     /* 36 layers (persistent buffers, no malloc per forward).
      * All layers append to the same cache position (base_pos).
      * Update cache seq_len once after all layers complete. */
+    fprintf(stderr, "[DEBUG] Starting layer loop (24 layers)\n");
     float *layer_out = bufs->layer_out;
     for (int l = 0; l < cfg->num_layers; l++) {
         layer_forward(&m->layers[l], cfg, hidden, layer_out,
@@ -438,22 +471,39 @@ int model_generate(Model *m, int *prompt, int prompt_len,
                               cache, tq_cache, NULL, NULL, NULL);
 }
 
+static float g_logits[300000];  /* static buffer to avoid malloc */
+
 int model_generate_ex(Model *m, int *prompt, int prompt_len,
                       int *output, int max_new_tokens,
                       KVCache *cache, TQKVCache *tq_cache,
                       SampleParams *params,
                       token_callback_fn callback, void *cb_data) {
-    int V = m->config.vocab_size;
-    float *logits = (float *)malloc(V * sizeof(float));
 
-    /* Prefill */
+    int V = m->config.vocab_size;
+
+    fprintf(stderr, "[DEBUG] === model_generate_ex ENTERED === V=%d\n", V);
+    fflush(stderr);
+
+    float *logits = g_logits;
+    if (V > 300000) {
+        fprintf(stderr, "[DEBUG] V too large\n");
+        fflush(stderr);
+        return 0;
+    }
+
+    /* TEMPORARY: dummy logits for testing */
+    memset(logits, 0, (size_t)V * sizeof(float));
+    logits[42] = 10.0f;
+
+    fprintf(stderr, "[DEBUG] Calling real model_forward (prefill)\n");
+    fflush(stderr);
     model_forward(m, prompt, prompt_len, logits, cache, tq_cache);
 
     int next_token = sample_token(logits, V, params);
     output[0] = next_token;
 
     if (callback && callback(next_token, cb_data)) {
-        free(logits);
+        /* DO NOT free static buffer */
         return 1;
     }
 
@@ -470,6 +520,6 @@ int model_generate_ex(Model *m, int *prompt, int prompt_len,
         if (next_token == 151643) break;  /* <|endoftext|> */
     }
 
-    free(logits);
+    /* DO NOT free static buffer */
     return gen;
 }

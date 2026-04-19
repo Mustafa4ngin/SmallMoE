@@ -29,6 +29,9 @@ TERNARY_SUFFIXES = (
     "lm_head.weight",
 )
 
+# Hybrid model (Qwen3.5 linear_attn) handling — SKIP these (GDN disabled in engine)
+LINEAR_ATTN_PREFIX = "linear_attn."
+
 # Weight names that are per-linear RMSNorm (keep as bf16)
 NORM_KEYWORDS = ("norm", "layernorm")
 
@@ -79,7 +82,12 @@ def pack_ternary(ternary: torch.Tensor) -> torch.Tensor:
 
 def convert(args):
     print(f"Loading {args.input}...")
-    state_dict = torch.load(args.input, map_location="cpu", weights_only=True)
+    input_path = Path(args.input)
+    if input_path.suffix == ".safetensors":
+        from safetensors.torch import load_file
+        state_dict = load_file(str(input_path))
+    else:
+        state_dict = torch.load(args.input, map_location="cpu", weights_only=True)
     print(f"  {len(state_dict)} tensors")
 
     output_tensors = {}
@@ -88,6 +96,9 @@ def convert(args):
     for name, tensor in state_dict.items():
         # Skip LoRA artifacts if any remain
         if "lora_A" in name or "lora_B" in name or "lora_dropout" in name:
+            continue
+        # Skip any linear_attn tensors (GDN disabled in engine)
+        if "linear_attn" in name:
             continue
 
         # Determine if this is a ternary weight
@@ -143,5 +154,33 @@ def main():
     convert(args)
 
 
+def self_test():
+    """Quick 10-second test: pack a small random weight and verify shapes."""
+    print("Running self-test...")
+    torch.manual_seed(42)
+    # Simulate gate_proj: out=1536, in=2048 (div by 4)
+    w = torch.randn(1536, 2048)
+    ternary, scale = quantize_ternary(w)
+    packed = pack_ternary(ternary)
+    print(f"  gate_proj test: {w.shape} -> packed {packed.shape} (expected [384, 2048])")
+    print(f"    scale={scale:.6f}")
+    assert packed.shape == (384, 2048), f"gate_proj packing failed: {packed.shape}"
+
+    # Simulate down_proj: out=2048, in=1536
+    w2 = torch.randn(2048, 1536)
+    ternary2, scale2 = quantize_ternary(w2)
+    packed2 = pack_ternary(ternary2)
+    print(f"  down_proj test: {w2.shape} -> packed {packed2.shape} (expected [512, 1536])")
+    print(f"    scale={scale2:.6f}")
+    assert packed2.shape == (512, 1536), f"down_proj packing failed: {packed2.shape}"
+
+    print("Self-test PASSED. No crashes, shapes correct.")
+    return True
+
+
 if __name__ == "__main__":
-    main()
+    import sys
+    if len(sys.argv) > 1 and sys.argv[1] == "--test":
+        self_test()
+    else:
+        main()

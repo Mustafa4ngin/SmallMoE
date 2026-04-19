@@ -264,6 +264,9 @@ int main(int argc, char **argv) {
         fprintf(stderr, "KV cache: f32 (%.1f MB)\n", mem / 1048576.0);
     }
 
+    fprintf(stderr, "[DEBUG] About to call model_generate_ex\n");
+    fflush(stderr);
+
     /* Sampling params */
     SampleParams sparams;
     sparams.temperature = temperature;

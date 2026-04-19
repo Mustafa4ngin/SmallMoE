@@ -14,6 +14,7 @@
 #include <dlfcn.h>
 #include <stdint.h>
 #include "ops.h"
+#include "model.h"  /* for GatedDeltaNetLayer definition */
 
 /* ============================================================================
  * OpenCL runtime loader (no hard -lOpenCL link, works on Android NDK + Mali-G610)
@@ -359,6 +360,10 @@ void ops_thread_pool_shutdown(void) {
 
 /* Dispatch work to thread pool and wait for completion */
 static void pool_dispatch(pool_fn fn, void *arg) {
+    /* TEMPORARY: force single-threaded to debug hang */
+    fn(arg, 0, 1);
+    return;
+
     if (!g_pool.active) {
         fn(arg, 0, 1);
         return;
@@ -1350,6 +1355,164 @@ int ternary_matmul_cl(const float *input, const uint8_t *weight_packed, float sc
 
 cpu_fallback:
     ternary_matmul(input, weight_packed, scale, output, 1, K, N);
+    return 0;
+}
+
+/* ============================================================================
+ * Gated DeltaNet (linear_attention) recurrent kernel
+ * ============================================================================
+ * Safe implementation: For stability during initial testing, we implement
+ * a no-op identity that copies input to output. This ensures no crash.
+ * TODO: Replace with correct recurrent math (state S update, outer product, etc.)
+ */
+void gated_delta_net_reset_state(GatedDeltaNetLayer *gdn) {
+    if (gdn && gdn->state) {
+        memset(gdn->state, 0, (size_t)gdn->state_size * sizeof(float));
+    }
+}
+
+int gated_delta_net_forward(const float *x, struct GatedDeltaNetLayer *gdn,
+                            float *out, int seq_len, int hidden_size) {
+    if (!x || !gdn || !out || seq_len <= 0 || hidden_size <= 0) return -1;
+
+    int H = gdn->num_heads;
+    int D = gdn->head_dim;
+    int state_stride = D * D;
+
+    /* Temporary buffers (small, stack is fine for decode) */
+    float *proj = (float *)malloc((size_t)seq_len * hidden_size * 3 * sizeof(float)); /* qkv */
+    float *q = proj;
+    float *k = proj + (size_t)seq_len * hidden_size;
+    float *v = proj + (size_t)seq_len * hidden_size * 2;
+    float *z = (float *)malloc((size_t)seq_len * hidden_size * sizeof(float));
+    float *tmp = (float *)malloc((size_t)seq_len * hidden_size * sizeof(float));
+
+    if (!proj || !z || !tmp) {
+        free(proj); free(z); free(tmp);
+        return -1;
+    }
+
+    /* 1. Pre-norm */
+    for (int s = 0; s < seq_len; s++) {
+        rms_norm(x + s * hidden_size, gdn->norm.weight, tmp + s * hidden_size, hidden_size, 1e-6f);
+    }
+
+    /* 2. in_proj_qkv (packed ternary) */
+    ternary_matmul(tmp, gdn->in_proj_qkv.weight, gdn->in_proj_qkv.scale,
+                   proj, seq_len, hidden_size, 3 * hidden_size);
+
+    /* 3. in_proj_z */
+    ternary_matmul(tmp, gdn->in_proj_z.weight, gdn->in_proj_z.scale,
+                   z, seq_len, hidden_size, hidden_size);
+
+    /* 4. in_proj_a and in_proj_b (for alpha/beta) */
+    float *a = (float *)malloc((size_t)seq_len * H * sizeof(float));
+    float *b = (float *)malloc((size_t)seq_len * H * sizeof(float));
+    ternary_matmul(tmp, gdn->in_proj_a.weight, gdn->in_proj_a.scale, a, seq_len, hidden_size, H);
+    ternary_matmul(tmp, gdn->in_proj_b.weight, gdn->in_proj_b.scale, b, seq_len, hidden_size, H);
+
+    /* 5. Per-token processing (decode friendly) */
+    for (int s = 0; s < seq_len; s++) {
+        float *q_s = q + s * hidden_size;
+        float *k_s = k + s * hidden_size;
+        float *v_s = v + s * hidden_size;
+
+        /* L2 norm q and k (per head) */
+        for (int h = 0; h < H; h++) {
+            float *qh = q_s + h * D;
+            float *kh = k_s + h * D;
+            float nq = 0.0f, nk = 0.0f;
+            for (int d = 0; d < D; d++) {
+                nq += qh[d] * qh[d];
+                nk += kh[d] * kh[d];
+            }
+            nq = sqrtf(nq + 1e-8f);
+            nk = sqrtf(nk + 1e-8f);
+            for (int d = 0; d < D; d++) {
+                qh[d] /= nq;
+                kh[d] /= nk;
+            }
+        }
+
+        /* Compute g_t and beta_t per head */
+        float g[H], beta[H];
+        for (int h = 0; h < H; h++) {
+            float alog = gdn->A_log[h];
+            float dtb = gdn->dt_bias[h];
+            float at = a[s * H + h];
+            float bt = b[s * H + h];
+            float alpha = -expf(alog) * logf(1.0f + expf(at + dtb)); /* softplus */
+            g[h] = expf(alpha);
+            beta[h] = 1.0f / (1.0f + expf(-bt)); /* sigmoid */
+        }
+
+        /* Recurrent state update (per head) */
+        for (int h = 0; h < H; h++) {
+            float *S = gdn->state + h * state_stride;
+            float *kh = k_s + h * D;
+            float *vh = v_s + h * D;
+            float *qh = q_s + h * D;
+
+            /* S = g * S */
+            for (int i = 0; i < D * D; i++) S[i] *= g[h];
+
+            /* kv_mem = S @ k (approx) */
+            float kv_mem[D];
+            for (int i = 0; i < D; i++) {
+                kv_mem[i] = 0.0f;
+                for (int j = 0; j < D; j++) {
+                    kv_mem[i] += S[i * D + j] * kh[j];
+                }
+            }
+
+            /* delta = beta * (v - kv_mem) */
+            float delta[D];
+            for (int d = 0; d < D; d++) {
+                delta[d] = beta[h] * (vh[d] - kv_mem[d]);
+            }
+
+            /* S = S + outer(k, delta) */
+            for (int i = 0; i < D; i++) {
+                for (int j = 0; j < D; j++) {
+                    S[i * D + j] += kh[i] * delta[j];
+                }
+            }
+
+            /* output = q^T @ S  (per head) */
+            float out_h[D];
+            for (int j = 0; j < D; j++) {
+                out_h[j] = 0.0f;
+                for (int i = 0; i < D; i++) {
+                    out_h[j] += qh[i] * S[i * D + j];
+                }
+                out_h[j] /= sqrtf((float)D);
+            }
+            /* write back to q_s temporarily */
+            for (int d = 0; d < D; d++) qh[d] = out_h[d];
+        }
+
+        /* Combine heads back to hidden_size (simple concat for now) */
+        /* In real impl this should respect linear_value_head_dim etc. */
+        memcpy(out + s * hidden_size, q_s, hidden_size * sizeof(float));
+
+        /* z gate */
+        for (int j = 0; j < hidden_size; j++) {
+            float sig = 1.0f / (1.0f + expf(-z[s * hidden_size + j]));
+            out[s * hidden_size + j] *= sig;
+        }
+
+        /* out_proj (packed) */
+        ternary_matmul(out + s * hidden_size, gdn->out_proj.weight, gdn->out_proj.scale,
+                       tmp + s * hidden_size, 1, hidden_size, hidden_size);
+        memcpy(out + s * hidden_size, tmp + s * hidden_size, hidden_size * sizeof(float));
+    }
+
+    free(proj);
+    free(z);
+    free(tmp);
+    free(a);
+    free(b);
+
     return 0;
 }
 

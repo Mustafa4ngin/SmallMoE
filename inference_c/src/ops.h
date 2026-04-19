@@ -242,4 +242,10 @@ int  ternary_matmul_cl(
     int            N
 );
 
+/* Gated DeltaNet (linear_attention) recurrent kernel */
+typedef struct GatedDeltaNetLayer GatedDeltaNetLayer; /* forward declaration */
+void gated_delta_net_reset_state(GatedDeltaNetLayer *gdn);
+int  gated_delta_net_forward(const float *x, GatedDeltaNetLayer *gdn,
+                             float *out, int seq_len, int hidden_size);
+
 #endif /* OPS_H */

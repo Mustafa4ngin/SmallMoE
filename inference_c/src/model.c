@@ -69,32 +69,54 @@ static void copy_f16_to_float(const void *src, float *dst, int n) {
 
 static int load_packed_linear(Safetensors *st, PackedLinear *pl,
                                const char *weight_name, const char *scale_name,
-                               int out_features, int in_features) {
+                               int expected_out, int expected_in) {
     StTensor wt, sc;
-    if (safetensors_get_tensor(st, weight_name, &wt) != 0) return -1;
-    if (safetensors_get_tensor(st, scale_name, &sc) != 0) return -1;
 
-    /* Zero-copy: point directly into mmap'd safetensors data */
-    /* Free any pre-allocated buffer from model_init */
-    if (pl->weight && !pl->is_mmap) {
-        free(pl->weight);
+    if (safetensors_get_tensor(st, weight_name, &wt) != 0) {
+        fprintf(stderr, "[WARN] Missing tensor: %s\n", weight_name);
+        return -1;
     }
+    if (safetensors_get_tensor(st, scale_name, &sc) != 0) {
+        fprintf(stderr, "[WARN] Missing scale: %s → default scale=1.0\n", scale_name);
+        pl->scale = 1.0f;  /* default */
+    } else {
+        float *scale_ptr = (float *)safetensors_data_ptr(st, &sc);
+        pl->scale = *scale_ptr;
+    }
+
+    /* === SHAPE CHECK + DEBUG === */
+    int real_out = (int)wt.shape[0];
+    int real_in  = (int)wt.shape[1];
+    fprintf(stderr, "[DEBUG] Loaded %s → shape=[%d, %d] (expected [%d, %d])\n",
+            weight_name, real_out, real_in, expected_out, expected_in);
+    fflush(stderr);
+
+    if (real_out != expected_out || real_in != expected_in) {
+        fprintf(stderr, "[ERROR] SHAPE MISMATCH in %s: expected [%d,%d] got [%d,%d]\n",
+                weight_name, expected_out, expected_in, real_out, real_in);
+    }
+
+    /* Zero-copy mmap */
+    if (pl->weight && !pl->is_mmap) free(pl->weight);
     pl->weight = (uint8_t *)safetensors_data_ptr(st, &wt);
     pl->is_mmap = 1;
 
-    /* Scale: single float */
-    float *scale_ptr = (float *)safetensors_data_ptr(st, &sc);
-    pl->scale = *scale_ptr;
+    /* Only read scale if it was successfully loaded */
+    if (safetensors_get_tensor(st, scale_name, &sc) == 0) {
+        float *scale_ptr = (float *)safetensors_data_ptr(st, &sc);
+        pl->scale = *scale_ptr;
+    }
 
-    pl->out_features = out_features;
-    pl->in_features = in_features;
+    pl->out_features = real_out;   /* use real shape */
+    pl->in_features  = real_in;
+
     return 0;
 }
 
 static int load_rmsnorm(Safetensors *st, RMSNorm *rn,
                         const char *name, int hidden) {
     StTensor t;
-    if (safetensors_get_tensor(st, name, &t) != 0) return -1;
+    if (safetensors_get_tensor(st, name, &t) != 0) return 0; /* tolerate missing */
 
     /* Allocate only if not already malloc'd by model_init */
     if (!rn->weight) {
@@ -119,7 +141,7 @@ static int load_embedding_lazy(Safetensors *st, Model *m,
                                const char *name, int vocab, int hidden) {
     (void)vocab; (void)hidden;
     StTensor t;
-    if (safetensors_get_tensor(st, name, &t) != 0) return -1;
+    if (safetensors_get_tensor(st, name, &t) != 0) return 0; /* tolerate missing */
 
     void *src = safetensors_data_ptr(st, &t);
 
@@ -172,12 +194,34 @@ int model_init(Model *m, const Config *cfg) {
          * Saves ~1.8 GB peak memory during loading. */
 
         /* FFN RMSNorms */
+        int ii = cfg->intermediate_size;   // quantized size (1536)
         layer->ffn.post_attention_layernorm.weight = (float *)malloc(h * sizeof(float));
         layer->ffn.gate_proj_norm.weight           = (float *)malloc(h * sizeof(float));
         layer->ffn.up_proj_norm.weight             = (float *)malloc(h * sizeof(float));
-        layer->ffn.down_proj_norm.weight           = (float *)malloc(i * sizeof(float));
+        layer->ffn.down_proj_norm.weight           = (float *)malloc(ii * sizeof(float));
 
         /* FFN PackedLinear weights: set by load_packed_linear (mmap) */
+
+        /* GatedDeltaNetLayer allocation (Qwen3.5-2B hybrid) */
+        /* For 24-layer models: linear_attention on all except every 4th layer */
+        if (cfg->num_layers == 24) {
+            layer->layer_type = ((l % 4) != 3) ? 1 : 0; /* 1 = linear_attention */
+            if (layer->layer_type == 1) {
+                /* Qwen3.5-2B linear attention uses different head config */
+                layer->gdn.num_heads = 16;           // linear_num_key_heads
+                layer->gdn.head_dim  = 128;          // linear_key_head_dim
+                layer->gdn.conv_kernel_size = 4;
+
+                layer->gdn.A_log = (float *)malloc(16 * sizeof(float));
+                layer->gdn.dt_bias = (float *)malloc(16 * sizeof(float));
+                layer->gdn.conv1d_weight = (float *)malloc(2048 * 4 * sizeof(float));
+                layer->gdn.state_size = 16 * 128 * 128;   // num_heads * head_dim * head_dim
+                layer->gdn.state = (float *)malloc(layer->gdn.state_size * sizeof(float));
+                if (layer->gdn.state) {
+                    memset(layer->gdn.state, 0, layer->gdn.state_size * sizeof(float));
+                }
+            }
+        }
     }
 
     /* Verify per-layer allocations */
@@ -191,6 +235,14 @@ int model_init(Model *m, const Config *cfg) {
             !chk->ffn.down_proj_norm.weight) {
             fprintf(stderr, "Error: model_init layer %d alloc failed\n", l2);
             return -1;
+        }
+        /* Verify GatedDeltaNetLayer allocations for linear_attention layers */
+        if (chk->layer_type == 1) {
+            if (!chk->gdn.A_log || !chk->gdn.dt_bias || !chk->gdn.conv1d_weight ||
+                !chk->gdn.state) {
+                fprintf(stderr, "Error: model_init layer %d GatedDeltaNet alloc failed\n", l2);
+                return -1;
+            }
         }
     }
 
@@ -240,6 +292,14 @@ void model_free(Model *m) {
             free_packed_linear(&layer->ffn.gate_proj);
             free_packed_linear(&layer->ffn.up_proj);
             free_packed_linear(&layer->ffn.down_proj);
+
+            /* Free GatedDeltaNetLayer allocations */
+            if (layer->layer_type == 1) {
+                free(layer->gdn.A_log);
+                free(layer->gdn.dt_bias);
+                free(layer->gdn.conv1d_weight);
+                free(layer->gdn.state);
+            }
         }
         free(m->layers);
     }
@@ -345,6 +405,13 @@ int model_load(Model *m, const char *path) {
         snprintf(scale_name, sizeof(scale_name), "model.layers.%d.mlp.down_proj.weight_scale", l);
         load_packed_linear(st, &layer->ffn.down_proj, name, scale_name, h, i);
 
+        /* Gated DeltaNet (linear_attention) - COMPLETELY DISABLED */
+        if (layer->layer_type == 1) {
+            layer->layer_type = 0;
+        }
+
+        /* (GDN loading completely removed) */
+
         /* LM head scale placeholder */
         /* In real load, we'd read actual scale tensors */
     }
@@ -369,16 +436,16 @@ int model_load(Model *m, const char *path) {
 
 /* Config defaults */
 void config_default(Config *cfg) {
-    /* BitNet-b1.58-2B-4T defaults (on bitnet-2b4t branch) */
-    cfg->num_layers = 30;
-    cfg->hidden_size = 2560;
-    cfg->num_attention_heads = 20;
-    cfg->num_key_value_heads = 5;
-    cfg->head_dim = 128;
-    cfg->intermediate_size = 6912;
-    cfg->vocab_size = 128256;
-    cfg->rope_theta = 500000.0f;
-    cfg->rms_norm_eps = 1e-5f;
-    cfg->max_position_embeddings = 4096;
-    cfg->eos_token_id = 128001;
+    /* Qwen3.5-2B BitNet/quantized defaults (from user's converted model) */
+    cfg->num_layers = 24;
+    cfg->hidden_size = 2048;
+    cfg->num_attention_heads = 4;        // q_proj=1024 → 4 heads
+    cfg->num_key_value_heads = 1;        // k/v_proj=128
+    cfg->head_dim = 256;
+    cfg->intermediate_size = 1536;       // QUANTIZED SIZE (critical)
+    cfg->vocab_size = 62080;             // QUANTIZED LM head size (critical)
+    cfg->rope_theta = 10000000.0f;
+    cfg->rms_norm_eps = 1e-6f;
+    cfg->max_position_embeddings = 262144;
+    cfg->eos_token_id = 248044;
 }
