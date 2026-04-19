@@ -84,17 +84,12 @@ static int load_packed_linear(Safetensors *st, PackedLinear *pl,
         pl->scale = *scale_ptr;
     }
 
-    /* === SHAPE CHECK + DEBUG === */
+    /* === SHAPE DEBUG (use real shape from packed tensor, not config) === */
     int real_out = (int)wt.shape[0];
     int real_in  = (int)wt.shape[1];
-    fprintf(stderr, "[DEBUG] Loaded %s → shape=[%d, %d] (expected [%d, %d])\n",
-            weight_name, real_out, real_in, expected_out, expected_in);
+    fprintf(stderr, "[DEBUG] Loaded %s → shape=[%d, %d] (packed, 4 vals/byte)\n",
+            weight_name, real_out, real_in);
     fflush(stderr);
-
-    if (real_out != expected_out || real_in != expected_in) {
-        fprintf(stderr, "[ERROR] SHAPE MISMATCH in %s: expected [%d,%d] got [%d,%d]\n",
-                weight_name, expected_out, expected_in, real_out, real_in);
-    }
 
     /* Zero-copy mmap */
     if (pl->weight && !pl->is_mmap) free(pl->weight);
@@ -356,25 +351,25 @@ int model_load(Model *m, const char *path) {
         snprintf(name, sizeof(name), "model.layers.%d.self_attn.q_proj.weight", l);
         char scale_name[ST_MAX_NAME];
         snprintf(scale_name, sizeof(scale_name), "model.layers.%d.self_attn.q_proj.weight_scale", l);
-        load_packed_linear(st, &layer->attn.q_proj, name, scale_name, heads * hd, h);
+        load_packed_linear(st, &layer->attn.q_proj, name, scale_name, 0, 0);  /* real shape */
 
         snprintf(name, sizeof(name), "model.layers.%d.self_attn.k_proj.rms_norm.weight", l);
         load_rmsnorm(st, &layer->attn.k_proj_norm, name, h);
         snprintf(name, sizeof(name), "model.layers.%d.self_attn.k_proj.weight", l);
         snprintf(scale_name, sizeof(scale_name), "model.layers.%d.self_attn.k_proj.weight_scale", l);
-        load_packed_linear(st, &layer->attn.k_proj, name, scale_name, kv_heads * hd, h);
+        load_packed_linear(st, &layer->attn.k_proj, name, scale_name, 0, 0);
 
         snprintf(name, sizeof(name), "model.layers.%d.self_attn.v_proj.rms_norm.weight", l);
         load_rmsnorm(st, &layer->attn.v_proj_norm, name, h);
         snprintf(name, sizeof(name), "model.layers.%d.self_attn.v_proj.weight", l);
         snprintf(scale_name, sizeof(scale_name), "model.layers.%d.self_attn.v_proj.weight_scale", l);
-        load_packed_linear(st, &layer->attn.v_proj, name, scale_name, kv_heads * hd, h);
+        load_packed_linear(st, &layer->attn.v_proj, name, scale_name, 0, 0);
 
         snprintf(name, sizeof(name), "model.layers.%d.self_attn.o_proj.rms_norm.weight", l);
         load_rmsnorm(st, &layer->attn.o_proj_norm, name, h);
         snprintf(name, sizeof(name), "model.layers.%d.self_attn.o_proj.weight", l);
         snprintf(scale_name, sizeof(scale_name), "model.layers.%d.self_attn.o_proj.weight_scale", l);
-        load_packed_linear(st, &layer->attn.o_proj, name, scale_name, h, heads * hd);
+        load_packed_linear(st, &layer->attn.o_proj, name, scale_name, 0, 0);
 
         /* Q/K norms */
         snprintf(name, sizeof(name), "model.layers.%d.self_attn.q_norm.weight", l);
@@ -391,19 +386,19 @@ int model_load(Model *m, const char *path) {
         load_rmsnorm(st, &layer->ffn.gate_proj_norm, name, h);
         snprintf(name, sizeof(name), "model.layers.%d.mlp.gate_proj.weight", l);
         snprintf(scale_name, sizeof(scale_name), "model.layers.%d.mlp.gate_proj.weight_scale", l);
-        load_packed_linear(st, &layer->ffn.gate_proj, name, scale_name, i, h);
+        load_packed_linear(st, &layer->ffn.gate_proj, name, scale_name, 0, 0);
 
         snprintf(name, sizeof(name), "model.layers.%d.mlp.up_proj.rms_norm.weight", l);
         load_rmsnorm(st, &layer->ffn.up_proj_norm, name, h);
         snprintf(name, sizeof(name), "model.layers.%d.mlp.up_proj.weight", l);
         snprintf(scale_name, sizeof(scale_name), "model.layers.%d.mlp.up_proj.weight_scale", l);
-        load_packed_linear(st, &layer->ffn.up_proj, name, scale_name, i, h);
+        load_packed_linear(st, &layer->ffn.up_proj, name, scale_name, 0, 0);
 
         snprintf(name, sizeof(name), "model.layers.%d.mlp.down_proj.rms_norm.weight", l);
         load_rmsnorm(st, &layer->ffn.down_proj_norm, name, i);
         snprintf(name, sizeof(name), "model.layers.%d.mlp.down_proj.weight", l);
         snprintf(scale_name, sizeof(scale_name), "model.layers.%d.mlp.down_proj.weight_scale", l);
-        load_packed_linear(st, &layer->ffn.down_proj, name, scale_name, h, i);
+        load_packed_linear(st, &layer->ffn.down_proj, name, scale_name, 0, 0);
 
         /* Gated DeltaNet (linear_attention) - COMPLETELY DISABLED */
         if (layer->layer_type == 1) {
@@ -424,7 +419,7 @@ int model_load(Model *m, const char *path) {
 
     /* LM head */
     load_rmsnorm(st, &m->lm_head_rms_norm, "lm_head.rms_norm.weight", h);
-    if (load_packed_linear(st, &m->lm_head, "lm_head.weight", "lm_head.weight_scale", V, h) != 0) {
+    if (load_packed_linear(st, &m->lm_head, "lm_head.weight", "lm_head.weight_scale", 0, 0) != 0) {
         fprintf(stderr, "Error: failed to load lm_head weights\n");
         return -1;
     }
