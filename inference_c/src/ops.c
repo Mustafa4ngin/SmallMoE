@@ -1401,7 +1401,7 @@ int gated_delta_net_forward(const float *x, struct GatedDeltaNetLayer *gdn,
     /* dtype=0 means packed ternary (uint8); dtype!=0 means bf16/f32 (unsupported here) */
     if (gdn->in_proj_qkv.dtype != 0) {
         fprintf(stderr, "Error: GDN in_proj_qkv is not packed ternary (dtype=%d)\n", gdn->in_proj_qkv.dtype);
-        free(proj); free(z); free(tmp); free(a); free(b);
+        free(proj); free(z); free(tmp);
         return -1;
     }
     ternary_matmul(tmp, gdn->in_proj_qkv.weight, gdn->in_proj_qkv.scale,
@@ -1410,7 +1410,7 @@ int gated_delta_net_forward(const float *x, struct GatedDeltaNetLayer *gdn,
     /* 3. in_proj_z */
     if (gdn->in_proj_z.dtype != 0) {
         fprintf(stderr, "Error: GDN in_proj_z is not packed ternary (dtype=%d)\n", gdn->in_proj_z.dtype);
-        free(proj); free(z); free(tmp); free(a); free(b);
+        free(proj); free(z); free(tmp);
         return -1;
     }
     ternary_matmul(tmp, gdn->in_proj_z.weight, gdn->in_proj_z.scale,
