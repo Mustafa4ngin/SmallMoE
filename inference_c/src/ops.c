@@ -175,9 +175,11 @@ static int ocl_load(void) {
 #define cpu_relax() ((void)0)
 #endif
 
+/* sched_yield() for spin-yield backoff (POSIX) */
+#include <sched.h>
+
 /* Thread-to-core pinning (Linux) */
 #ifdef __linux__
-#include <sched.h>
 #include <unistd.h>
 
 /*
@@ -215,13 +217,35 @@ static int detect_p_cores(int *core_ids, int max_cores) {
         return 0;  /* sysfs unreadable -- don't pin */
     }
 
-    /* P-cores have the highest max_freq; allow 5% tolerance */
+    /* P-cores have the highest max_freq; allow 5% tolerance.
+     * Deduplicate HT siblings via topology/core_id so we get one
+     * logical CPU per physical core -- prevents two spinning threads
+     * from sharing execution resources on the same core. */
     int threshold = (int)(max_freq * 0.95);
+    int seen_phys[256];
+    int n_seen = 0;
     int count = 0;
     for (int i = 0; i < ncpus && count < max_cores; i++) {
-        if (freqs[i] >= threshold) {
-            core_ids[count++] = i;
+        if (freqs[i] < threshold) continue;
+
+        /* Read physical core id to filter HT siblings */
+        int phys_id = -1;
+        char path[128];
+        snprintf(path, sizeof(path),
+                 "/sys/devices/system/cpu/cpu%d/topology/core_id", i);
+        FILE *f = fopen(path, "r");
+        if (f) { int __attribute__((unused)) r_ = fscanf(f, "%d", &phys_id); fclose(f); }
+
+        if (phys_id >= 0) {
+            int dup = 0;
+            for (int j = 0; j < n_seen; j++) {
+                if (seen_phys[j] == phys_id) { dup = 1; break; }
+            }
+            if (dup) continue;
+            if (n_seen < 256) seen_phys[n_seen++] = phys_id;
         }
+
+        core_ids[count++] = i;
     }
     free(freqs);
 
@@ -253,17 +277,12 @@ static struct {
     int        num_threads;
     int        active;
 
-    /* Shared task state */
+    /* Shared task state (lock-free spinwait) */
     pool_fn            fn;
     void              *fn_arg;
     atomic_int         generation;
     atomic_int         done_count;
     atomic_int         shutdown;
-
-    /* Condition-based wake (idle workers use zero CPU) */
-    pthread_mutex_t    mtx;
-    pthread_cond_t     task_cv;
-    pthread_cond_t     done_cv;
 
 #ifdef __linux__
     int        big_core_ids[64];
@@ -271,11 +290,15 @@ static struct {
 #endif
 } g_pool;
 
-/* Static buffers freed by ops_thread_pool_shutdown.
- * Protected by g_buffer_mtx for thread-safety. */
-static pthread_mutex_t g_buffer_mtx = PTHREAD_MUTEX_INITIALIZER;
+/* Static buffers freed by ops_thread_pool_shutdown. */
 static int8_t *s_input_q = NULL;
 static int s_input_q_cap = 0;
+
+/* GDN pre-allocated scratch (forward-declared; used by ops_thread_pool_shutdown) */
+static struct {
+    float *qkv, *z_buf, *a_buf, *b_buf, *tmp;
+    int    cap_qkv, cap_hidden, cap_heads;
+} s_gdn = {0};
 static float *g_rope_inv_freq = NULL;
 static int g_rope_inv_freq_dim = 0;
 static float g_rope_inv_freq_theta = 0.0f;
@@ -293,25 +316,33 @@ static void *pool_worker(void *arg) {
 #endif
 
     while (1) {
-        /* Sleep until new task or shutdown */
-        pthread_mutex_lock(&g_pool.mtx);
-        while (atomic_load(&g_pool.generation) == my_gen
-               && !atomic_load(&g_pool.shutdown))
-            pthread_cond_wait(&g_pool.task_cv, &g_pool.mtx);
-        pthread_mutex_unlock(&g_pool.mtx);
-
-        if (atomic_load(&g_pool.shutdown)) break;
-        my_gen = atomic_load(&g_pool.generation);
+        /* Spin-wait for new task with yield backoff.
+         * Pure spin for ~0.5μs (fast dispatch response), then
+         * sched_yield() to avoid thermal throttling on laptop CPUs. */
+        int cur_gen;
+        int spins = 0;
+        while ((cur_gen = atomic_load_explicit(&g_pool.generation,
+                                                memory_order_acquire)) == my_gen) {
+            if (atomic_load_explicit(&g_pool.shutdown, memory_order_relaxed))
+                return NULL;
+            if (spins++ < 256)
+                cpu_relax();
+            else {
+                sched_yield();
+                spins = 0;
+            }
+        }
+        /* Re-check shutdown after generation change (shutdown bumps generation
+         * to unblock workers; don't execute stale fn in that case) */
+        if (atomic_load_explicit(&g_pool.shutdown, memory_order_relaxed))
+            return NULL;
+        my_gen = cur_gen;
 
         /* Execute task */
         g_pool.fn(g_pool.fn_arg, tid, g_pool.num_threads);
 
-        /* Signal completion; last worker wakes main thread */
-        if (atomic_fetch_add(&g_pool.done_count, 1) + 1 == g_pool.num_threads) {
-            pthread_mutex_lock(&g_pool.mtx);
-            pthread_cond_signal(&g_pool.done_cv);
-            pthread_mutex_unlock(&g_pool.mtx);
-        }
+        /* Signal completion */
+        atomic_fetch_add_explicit(&g_pool.done_count, 1, memory_order_release);
     }
     return NULL;
 }
@@ -320,12 +351,9 @@ void ops_thread_pool_init(int num_threads) {
     if (num_threads <= 1 || g_pool.active) return;
     g_pool.num_threads = num_threads;
     g_pool.threads = (pthread_t *)malloc(num_threads * sizeof(pthread_t));
-    atomic_store(&g_pool.generation, 0);
-    atomic_store(&g_pool.done_count, 0);
-    atomic_store(&g_pool.shutdown, 0);
-    pthread_mutex_init(&g_pool.mtx, NULL);
-    pthread_cond_init(&g_pool.task_cv, NULL);
-    pthread_cond_init(&g_pool.done_cv, NULL);
+    atomic_store_explicit(&g_pool.generation, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_pool.done_count, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_pool.shutdown, 0, memory_order_relaxed);
     g_pool.active = 1;
 
 #ifdef __linux__
@@ -339,16 +367,11 @@ void ops_thread_pool_init(int num_threads) {
 
 void ops_thread_pool_shutdown(void) {
     if (!g_pool.active) return;
-    pthread_mutex_lock(&g_pool.mtx);
-    atomic_store(&g_pool.shutdown, 1);
-    pthread_cond_broadcast(&g_pool.task_cv);
-    pthread_mutex_unlock(&g_pool.mtx);
-    for (int i = 0; i < g_pool.num_threads; i++) {
+    atomic_store_explicit(&g_pool.shutdown, 1, memory_order_release);
+    /* Bump generation so spinning workers re-check the shutdown flag */
+    atomic_fetch_add_explicit(&g_pool.generation, 1, memory_order_release);
+    for (int i = 0; i < g_pool.num_threads; i++)
         pthread_join(g_pool.threads[i], NULL);
-    }
-    pthread_mutex_destroy(&g_pool.mtx);
-    pthread_cond_destroy(&g_pool.task_cv);
-    pthread_cond_destroy(&g_pool.done_cv);
     free(g_pool.threads);
     g_pool.active = 0;
 
@@ -356,9 +379,12 @@ void ops_thread_pool_shutdown(void) {
     free(s_input_q); s_input_q = NULL; s_input_q_cap = 0;
     free(g_rope_inv_freq); g_rope_inv_freq = NULL; g_rope_inv_freq_dim = 0;
     free(s_attn_scores); s_attn_scores = NULL; s_attn_cap = 0;
+    free(s_gdn.qkv); free(s_gdn.z_buf); free(s_gdn.a_buf);
+    free(s_gdn.b_buf); free(s_gdn.tmp);
+    memset(&s_gdn, 0, sizeof(s_gdn));
 }
 
-/* Dispatch work to thread pool and wait for completion */
+/* Dispatch work to thread pool and spin-wait for completion (lock-free) */
 static void pool_dispatch(pool_fn fn, void *arg) {
     if (!g_pool.active) {
         fn(arg, 0, 1);
@@ -366,17 +392,13 @@ static void pool_dispatch(pool_fn fn, void *arg) {
     }
     g_pool.fn = fn;
     g_pool.fn_arg = arg;
-    atomic_store(&g_pool.done_count, 0);
-
-    /* Wake all workers */
-    pthread_mutex_lock(&g_pool.mtx);
-    atomic_fetch_add(&g_pool.generation, 1);
-    pthread_cond_broadcast(&g_pool.task_cv);
-
-    /* Wait for completion */
-    while (atomic_load(&g_pool.done_count) < g_pool.num_threads)
-        pthread_cond_wait(&g_pool.done_cv, &g_pool.mtx);
-    pthread_mutex_unlock(&g_pool.mtx);
+    atomic_store_explicit(&g_pool.done_count, 0, memory_order_relaxed);
+    /* Release: workers will see fn/fn_arg after they observe new generation */
+    atomic_fetch_add_explicit(&g_pool.generation, 1, memory_order_release);
+    /* Spin until all workers signal completion */
+    while (atomic_load_explicit(&g_pool.done_count, memory_order_acquire)
+           < g_pool.num_threads)
+        cpu_relax();
 }
 
 /* ============================================================================
@@ -406,6 +428,29 @@ void rms_norm(
         float32x4_t vin = vld1q_f32(input + i);
         float32x4_t vw  = vld1q_f32(weight + i);
         vst1q_f32(output + i, vmulq_f32(vmulq_f32(vin, vinv), vw));
+    }
+    for (; i < size; i++) output[i] = input[i] * inv_rms * weight[i];
+#elif defined(USE_AVX2)
+    __m256 vsum = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 8 <= size; i += 8) {
+        __m256 v = _mm256_loadu_ps(input + i);
+        vsum = _mm256_fmadd_ps(v, v, vsum);
+    }
+    __m128 shi = _mm256_extractf128_ps(vsum, 1);
+    __m128 slo = _mm256_castps256_ps128(vsum);
+    __m128 s4 = _mm_add_ps(shi, slo);
+    s4 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+    s4 = _mm_add_ss(s4, _mm_shuffle_ps(s4, s4, 1));
+    float sum_sq = _mm_cvtss_f32(s4);
+    for (; i < size; i++) sum_sq += input[i] * input[i];
+    float inv_rms = 1.0f / sqrtf(sum_sq / (float)size + eps);
+    __m256 vinv = _mm256_set1_ps(inv_rms);
+    i = 0;
+    for (; i + 8 <= size; i += 8) {
+        __m256 vin = _mm256_loadu_ps(input + i);
+        __m256 vw  = _mm256_loadu_ps(weight + i);
+        _mm256_storeu_ps(output + i, _mm256_mul_ps(_mm256_mul_ps(vin, vinv), vw));
     }
     for (; i < size; i++) output[i] = input[i] * inv_rms * weight[i];
 #else
@@ -438,6 +483,29 @@ void rms_norm_inplace(
         float32x4_t vd = vld1q_f32(data + i);
         float32x4_t vw = vld1q_f32(weight + i);
         vst1q_f32(data + i, vmulq_f32(vmulq_f32(vd, vinv), vw));
+    }
+    for (; i < size; i++) data[i] = data[i] * inv_rms * weight[i];
+#elif defined(USE_AVX2)
+    __m256 vsum = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 8 <= size; i += 8) {
+        __m256 v = _mm256_loadu_ps(data + i);
+        vsum = _mm256_fmadd_ps(v, v, vsum);
+    }
+    __m128 shi = _mm256_extractf128_ps(vsum, 1);
+    __m128 slo = _mm256_castps256_ps128(vsum);
+    __m128 s4 = _mm_add_ps(shi, slo);
+    s4 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+    s4 = _mm_add_ss(s4, _mm_shuffle_ps(s4, s4, 1));
+    float sum_sq = _mm_cvtss_f32(s4);
+    for (; i < size; i++) sum_sq += data[i] * data[i];
+    float inv_rms = 1.0f / sqrtf(sum_sq / (float)size + eps);
+    __m256 vinv = _mm256_set1_ps(inv_rms);
+    i = 0;
+    for (; i + 8 <= size; i += 8) {
+        __m256 vd = _mm256_loadu_ps(data + i);
+        __m256 vw = _mm256_loadu_ps(weight + i);
+        _mm256_storeu_ps(data + i, _mm256_mul_ps(_mm256_mul_ps(vd, vinv), vw));
     }
     for (; i < size; i++) data[i] = data[i] * inv_rms * weight[i];
 #else
@@ -668,6 +736,8 @@ static void matmul_pool_fn(void *arg, int thread_id, int num_threads) {
             const uint8_t *next = t->weight_packed + (size_t)(pr + 1) * t->K;
             __builtin_prefetch(next, 0, 1);
             __builtin_prefetch(next + 64, 0, 1);
+            __builtin_prefetch(next + 128, 0, 1);
+            __builtin_prefetch(next + 192, 0, 1);
         }
         const uint8_t *w_row = t->weight_packed + (size_t)pr * t->K;
         float out4[4];
@@ -696,16 +766,12 @@ void ternary_matmul(
      * 3. Multi-threaded across output neurons
      * 4. Single dequant at the end: output = acc * weight_scale / input_scale
      */
-    /* file-scope: freed by ops_thread_pool_shutdown.
-     * Protected by g_buffer_mtx for thread-safety. */
-    pthread_mutex_lock(&g_buffer_mtx);
     if (K > s_input_q_cap) {
         free(s_input_q);
         s_input_q = (int8_t *)malloc((size_t)K * sizeof(int8_t));
         s_input_q_cap = K;
     }
     int8_t *input_q = s_input_q;
-    pthread_mutex_unlock(&g_buffer_mtx);
 
     for (int m = 0; m < M; m++) {
         const float *inp_row = input + m * K;
@@ -723,6 +789,24 @@ void ternary_matmul(
             float a = fabsf(inp_row[k]);
             if (a > abs_max) abs_max = a;
         }
+#elif defined(USE_AVX2)
+        __m256 vabsmax = _mm256_setzero_ps();
+        const __m256 absmask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+        int k = 0;
+        for (; k + 8 <= K; k += 8) {
+            __m256 v = _mm256_loadu_ps(inp_row + k);
+            vabsmax = _mm256_max_ps(vabsmax, _mm256_and_ps(v, absmask));
+        }
+        __m128 mhi = _mm256_extractf128_ps(vabsmax, 1);
+        __m128 mlo = _mm256_castps256_ps128(vabsmax);
+        __m128 m4 = _mm_max_ps(mhi, mlo);
+        m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+        m4 = _mm_max_ss(m4, _mm_shuffle_ps(m4, m4, 1));
+        float abs_max = _mm_cvtss_f32(m4);
+        for (; k < K; k++) {
+            float a = fabsf(inp_row[k]);
+            if (a > abs_max) abs_max = a;
+        }
 #else
         float abs_max = 0.0f;
         for (int k = 0; k < K; k++) {
@@ -733,7 +817,7 @@ void ternary_matmul(
         if (abs_max < 1e-5f) abs_max = 1e-5f;
         float input_scale = 127.0f / abs_max;
 
-        /* Pre-quantize: NEON round-to-nearest (vrndnq_f32 is baseline AArch64) */
+        /* Pre-quantize to int8 */
 #ifdef USE_NEON
         {
             float32x4_t vscale = vdupq_n_f32(input_scale);
@@ -748,6 +832,30 @@ void ternary_matmul(
                 int16x4_t sa = vmovn_s32(vcvtq_s32_f32(a));
                 int16x4_t sb = vmovn_s32(vcvtq_s32_f32(b));
                 vst1_s8(input_q + k, vmovn_s16(vcombine_s16(sa, sb)));
+            }
+            for (; k < K; k++) {
+                float x_q = rintf(inp_row[k] * input_scale);
+                if (x_q < -128.0f) x_q = -128.0f;
+                if (x_q > 127.0f) x_q = 127.0f;
+                input_q[k] = (int8_t)x_q;
+            }
+        }
+#elif defined(USE_AVX2)
+        {
+            __m256 vscale = _mm256_set1_ps(input_scale);
+            __m256 vlo = _mm256_set1_ps(-128.0f);
+            __m256 vhi = _mm256_set1_ps(127.0f);
+            k = 0;
+            for (; k + 8 <= K; k += 8) {
+                __m256 v = _mm256_mul_ps(_mm256_loadu_ps(inp_row + k), vscale);
+                v = _mm256_round_ps(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+                v = _mm256_max_ps(vlo, _mm256_min_ps(v, vhi));
+                __m256i i32 = _mm256_cvtps_epi32(v);
+                __m256i i16 = _mm256_packs_epi32(i32, _mm256_setzero_si256());
+                i16 = _mm256_permute4x64_epi64(i16, 0xD8);
+                __m128i i8 = _mm_packs_epi16(_mm256_castsi256_si128(i16),
+                                              _mm_setzero_si128());
+                _mm_storel_epi64((__m128i *)(input_q + k), i8);
             }
             for (; k < K; k++) {
                 float x_q = rintf(inp_row[k] * input_scale);
@@ -1210,20 +1318,15 @@ void gqa_attention_causal(
     float scale = 1.0f / sqrtf((float)head_dim);
 
     int nth = g_pool.active ? g_pool.num_threads : 1;
-    pthread_mutex_lock(&g_buffer_mtx);
     if (kv_seq_len > s_attn_cap || nth > s_attn_nth) {
         free(s_attn_scores);
         s_attn_cap = kv_seq_len;
         s_attn_nth = nth;
-        /* Integer overflow check */
         size_t total_bytes = (size_t)nth * kv_seq_len * sizeof(float);
-        if (total_bytes / sizeof(float) != (size_t)nth * kv_seq_len) {
-            pthread_mutex_unlock(&g_buffer_mtx);
-            return;  /* Overflow, skip allocation */
-        }
+        if (total_bytes / sizeof(float) != (size_t)nth * kv_seq_len)
+            return;
         s_attn_scores = (float *)malloc(total_bytes);
     }
-    pthread_mutex_unlock(&g_buffer_mtx);
     int base_pos = kv_seq_len - q_seq_len;
 
     AttnTask task;
@@ -1313,22 +1416,20 @@ int ternary_matmul_cl(const float *input, const uint8_t *weight_packed, float sc
     size_t w_bytes = (size_t)quarter * K;
     cl_mem cl_w = NULL;
 
-    /* Grow-only persistent input buffer (protected by g_buffer_mtx) */
-    pthread_mutex_lock(&g_buffer_mtx);
+    /* Grow-only persistent input buffer */
     if (K > g_cl_input_cap) {
         if (g_cl_input_buf) { clReleaseMemObject(g_cl_input_buf); g_cl_input_buf = NULL; }
         g_cl_input_buf = clCreateBuffer(g_cl_ctx, CL_MEM_READ_ONLY, K * sizeof(float), NULL, &err);
-        if (err != CL_SUCCESS) { g_cl_input_buf = NULL; g_cl_input_cap = 0; pthread_mutex_unlock(&g_buffer_mtx); goto cpu_fallback; }
+        if (err != CL_SUCCESS) { g_cl_input_buf = NULL; g_cl_input_cap = 0; goto cpu_fallback; }
         g_cl_input_cap = K;
     }
     /* Grow-only persistent output buffer */
     if (N > g_cl_output_cap) {
         if (g_cl_output_buf) { clReleaseMemObject(g_cl_output_buf); g_cl_output_buf = NULL; }
         g_cl_output_buf = clCreateBuffer(g_cl_ctx, CL_MEM_WRITE_ONLY, N * sizeof(float), NULL, &err);
-        if (err != CL_SUCCESS) { g_cl_output_buf = NULL; g_cl_output_cap = 0; pthread_mutex_unlock(&g_buffer_mtx); goto cpu_fallback; }
+        if (err != CL_SUCCESS) { g_cl_output_buf = NULL; g_cl_output_cap = 0; goto cpu_fallback; }
         g_cl_output_cap = N;
     }
-    pthread_mutex_unlock(&g_buffer_mtx);
 
     /* Weight buffer: CL_MEM_USE_HOST_PTR avoids copy on UMA (shared memory) */
     cl_w = clCreateBuffer(g_cl_ctx, CL_MEM_READ_ONLY | 0x8 /*CL_MEM_USE_HOST_PTR*/,
@@ -1357,6 +1458,98 @@ int ternary_matmul_cl(const float *input, const uint8_t *weight_packed, float sc
 cpu_fallback:
     ternary_matmul(input, weight_packed, scale, output, 1, K, N);
     return 0;
+}
+
+/* ============================================================================
+ * Gated DeltaNet: pre-allocated scratch buffers (avoids malloc/free per call)
+ * ============================================================================ */
+
+static int s_gdn_cap_seq = 0;
+
+static int gdn_bufs_ensure(int seq_len, int qkv_dim, int hidden_size, int num_heads) {
+    if (seq_len <= s_gdn_cap_seq && qkv_dim <= s_gdn.cap_qkv &&
+        hidden_size <= s_gdn.cap_hidden && num_heads <= s_gdn.cap_heads) return 0;
+    int S = seq_len > s_gdn_cap_seq ? seq_len : s_gdn_cap_seq;
+    int Q = qkv_dim > s_gdn.cap_qkv ? qkv_dim : s_gdn.cap_qkv;
+    int H = hidden_size > s_gdn.cap_hidden ? hidden_size : s_gdn.cap_hidden;
+    int N = num_heads > s_gdn.cap_heads ? num_heads : s_gdn.cap_heads;
+    free(s_gdn.qkv); free(s_gdn.z_buf);
+    free(s_gdn.a_buf); free(s_gdn.b_buf); free(s_gdn.tmp);
+    s_gdn.qkv   = (float *)malloc((size_t)S * Q * sizeof(float));
+    s_gdn.z_buf = (float *)malloc((size_t)S * H * sizeof(float));
+    s_gdn.a_buf = (float *)malloc((size_t)S * N * sizeof(float));
+    s_gdn.b_buf = (float *)malloc((size_t)S * N * sizeof(float));
+    s_gdn.tmp   = (float *)malloc((size_t)H * sizeof(float));
+    if (!s_gdn.qkv || !s_gdn.z_buf || !s_gdn.a_buf || !s_gdn.b_buf || !s_gdn.tmp)
+        return -1;
+    s_gdn_cap_seq = S; s_gdn.cap_qkv = Q;
+    s_gdn.cap_hidden = H; s_gdn.cap_heads = N;
+    return 0;
+}
+
+/* ============================================================================
+ * Gated DeltaNet: threaded per-head recurrence
+ * ============================================================================ */
+
+typedef struct {
+    struct GatedDeltaNetLayer *gdn;
+    const float *q_s, *k_s, *v_s;
+    const float *a_buf, *b_buf;
+    float *out_s;
+    int H, KH, D, state_stride;
+} GDNRecurTask;
+
+static void gdn_recur_pool_fn(void *arg, int tid, int nthreads) {
+    GDNRecurTask *t = arg;
+    int per_thread = (t->H + nthreads - 1) / nthreads;
+    int h_start = tid * per_thread;
+    int h_end = h_start + per_thread;
+    if (h_end > t->H) h_end = t->H;
+    int D = t->D;
+
+    for (int h = h_start; h < h_end; h++) {
+        int ki = h * t->KH / t->H;
+        float alog = t->gdn->A_log[h];
+        float dtb  = t->gdn->dt_bias[h];
+        float at   = t->a_buf[h];
+        float bt   = t->b_buf[h];
+        float sp = logf(1.0f + expf(at + dtb));
+        float g = expf(-expf(alog) * sp);
+        float beta = 1.0f / (1.0f + expf(-bt));
+
+        float *S  = t->gdn->state + h * t->state_stride;
+        const float *kp = t->k_s + ki * D;
+        const float *vh = t->v_s + h * D;
+        const float *qh = t->q_s + ki * D;
+
+        for (int i = 0; i < t->state_stride; i++) S[i] *= g;
+
+        float kv_mem[256];
+        for (int i = 0; i < D; i++) {
+            float sum = 0.0f;
+            for (int j = 0; j < D; j++) sum += S[i * D + j] * kp[j];
+            kv_mem[i] = sum;
+        }
+
+        for (int i = 0; i < D; i++) {
+            float ds = kp[i] * beta;
+            for (int j = 0; j < D; j++) {
+                S[i * D + j] += ds * (vh[j] - kv_mem[j]);
+            }
+        }
+
+        float *oh = t->out_s + h * D;
+        float inv_sqrt_d = 1.0f / sqrtf((float)D);
+        for (int j = 0; j < D; j++) {
+            float sum = 0.0f;
+            for (int i = 0; i < D; i++) sum += qh[i] * S[i * D + j];
+            oh[j] = sum * inv_sqrt_d;
+        }
+
+        if (t->gdn->norm.weight) {
+            rms_norm_inplace(oh, t->gdn->norm.weight, D, 1e-6f);
+        }
+    }
 }
 
 /* ============================================================================
@@ -1419,151 +1612,96 @@ int gated_delta_net_forward(const float *x, struct GatedDeltaNetLayer *gdn,
         return 0;
     }
 
-    int H = gdn->num_heads;
-    int D = gdn->head_dim;
-    int qkv_dim = 3 * hidden_size;  /* in_proj_qkv output: Q+K+V concatenated */
+    int H   = gdn->num_heads;
+    int KH  = gdn->num_key_heads;
+    int D   = gdn->head_dim;
+    int Q_dim = KH * D;
+    int K_dim = KH * D;
+    int V_dim = H * D;
+    int qkv_dim = Q_dim + K_dim + V_dim;
     int state_stride = D * D;
 
-    /* Allocate temporaries */
-    float *normed = (float *)malloc((size_t)seq_len * hidden_size * sizeof(float));
-    float *qkv    = (float *)malloc((size_t)seq_len * qkv_dim * sizeof(float));
-    float *z_buf  = (float *)malloc((size_t)seq_len * hidden_size * sizeof(float));
-    float *a_buf  = (float *)malloc((size_t)seq_len * H * sizeof(float));
-    float *b_buf  = (float *)malloc((size_t)seq_len * H * sizeof(float));
-    float *tmp    = (float *)malloc((size_t)hidden_size * sizeof(float));
-    if (!normed || !qkv || !z_buf || !a_buf || !b_buf || !tmp) {
-        free(normed); free(qkv); free(z_buf); free(a_buf); free(b_buf); free(tmp);
-        return -1;
-    }
+    /* Use pre-allocated scratch */
+    if (gdn_bufs_ensure(seq_len, qkv_dim, hidden_size, H) != 0) return -1;
+    float *qkv   = s_gdn.qkv;
+    float *z_buf = s_gdn.z_buf;
+    float *a_buf = s_gdn.a_buf;
+    float *b_buf = s_gdn.b_buf;
+    float *tmp   = s_gdn.tmp;
 
-    /* 1. Pre-norm (input_layernorm is applied by caller in forward.c) */
-    /*    GDN has its own norm (linear_attn.norm, dim=128=head_dim for per-head norm) */
-    /*    But the pre-layer norm is input_layernorm (dim=2048), applied by caller. */
-    /*    We use x directly (already normed by caller). */
-    memcpy(normed, x, (size_t)seq_len * hidden_size * sizeof(float));
+    /* x is already normed by caller (input_layernorm in forward.c) */
 
-    /* 2. in_proj_qkv: [hidden] -> [3*hidden] */
-    gdn_matmul(normed, &gdn->in_proj_qkv, qkv, seq_len, hidden_size, qkv_dim);
+    /* in_proj_qkv: [hidden] -> [qkv_dim] */
+    gdn_matmul(x, &gdn->in_proj_qkv, qkv, seq_len, hidden_size, qkv_dim);
 
-    /* 3. conv1d: depthwise [qkv_dim, 1, kernel=4] on QKV */
-    if (gdn->conv1d_weight && gdn->conv_kernel_size > 0) {
+    /* conv1d (prefill only, decode seq_len=1 skips) */
+    if (gdn->conv1d_weight && gdn->conv_kernel_size > 0 && seq_len > 1) {
         int K_conv = gdn->conv_kernel_size;
-        /* Simple causal depthwise conv1d: each channel independently */
-        /* For decode (seq_len=1), this uses conv state (TODO: add conv state buffer) */
-        /* For prefill, apply causal conv across seq dimension */
-        if (seq_len > 1) {
-            float *conv_out = (float *)malloc((size_t)seq_len * qkv_dim * sizeof(float));
-            if (conv_out) {
-                for (int ch = 0; ch < qkv_dim; ch++) {
-                    const float *w = gdn->conv1d_weight + ch * K_conv;
-                    for (int t = 0; t < seq_len; t++) {
-                        float sum = 0.0f;
-                        for (int k = 0; k < K_conv; k++) {
-                            int src_t = t - k;
-                            if (src_t >= 0) {
-                                sum += qkv[src_t * qkv_dim + ch] * w[k];
-                            }
-                        }
-                        conv_out[t * qkv_dim + ch] = sum;
+        float *conv_out = (float *)malloc((size_t)seq_len * qkv_dim * sizeof(float));
+        if (conv_out) {
+            for (int ch = 0; ch < qkv_dim; ch++) {
+                const float *w = gdn->conv1d_weight + ch * K_conv;
+                for (int t = 0; t < seq_len; t++) {
+                    float sum = 0.0f;
+                    for (int k = 0; k < K_conv; k++) {
+                        int src_t = t - k;
+                        if (src_t >= 0) sum += qkv[src_t * qkv_dim + ch] * w[k];
                     }
+                    conv_out[t * qkv_dim + ch] = sum;
                 }
-                memcpy(qkv, conv_out, (size_t)seq_len * qkv_dim * sizeof(float));
-                free(conv_out);
             }
+            memcpy(qkv, conv_out, (size_t)seq_len * qkv_dim * sizeof(float));
+            free(conv_out);
         }
     }
 
-    /* 4. in_proj_z: [hidden] -> [hidden] (output gate) */
-    gdn_matmul(normed, &gdn->in_proj_z, z_buf, seq_len, hidden_size, hidden_size);
+    /* in_proj_z: [hidden] -> [hidden] (output gate) */
+    gdn_matmul(x, &gdn->in_proj_z, z_buf, seq_len, hidden_size, hidden_size);
 
-    /* 5. in_proj_a, in_proj_b: [hidden] -> [num_heads] (decay + update gate) */
-    gdn_matmul(normed, &gdn->in_proj_a, a_buf, seq_len, hidden_size, H);
-    gdn_matmul(normed, &gdn->in_proj_b, b_buf, seq_len, hidden_size, H);
+    /* in_proj_a, in_proj_b: [hidden] -> [num_heads] */
+    gdn_matmul(x, &gdn->in_proj_a, a_buf, seq_len, hidden_size, H);
+    gdn_matmul(x, &gdn->in_proj_b, b_buf, seq_len, hidden_size, H);
 
-    /* 6. Per-token recurrent processing */
+    /* Per-token recurrent processing */
     for (int s = 0; s < seq_len; s++) {
         float *q_s = qkv + s * qkv_dim;
-        float *k_s = q_s + hidden_size;
-        float *v_s = k_s + hidden_size;
+        float *k_s = q_s + Q_dim;
+        float *v_s = k_s + K_dim;
+        float *out_s = out + s * hidden_size;
 
-        /* L2 normalize Q and K per head */
-        for (int h = 0; h < H; h++) {
-            float *qh = q_s + h * D;
-            float *kh = k_s + h * D;
+        /* L2 normalize Q and K per KEY head */
+        for (int kh = 0; kh < KH; kh++) {
+            float *qh = q_s + kh * D;
+            float *kp = k_s + kh * D;
             float nq = 0.0f, nk = 0.0f;
-            for (int d = 0; d < D; d++) { nq += qh[d] * qh[d]; nk += kh[d] * kh[d]; }
+            for (int d = 0; d < D; d++) { nq += qh[d] * qh[d]; nk += kp[d] * kp[d]; }
             nq = 1.0f / sqrtf(nq + 1e-8f);
             nk = 1.0f / sqrtf(nk + 1e-8f);
-            for (int d = 0; d < D; d++) { qh[d] *= nq; kh[d] *= nk; }
+            for (int d = 0; d < D; d++) { qh[d] *= nq; kp[d] *= nk; }
         }
 
-        /* Compute decay g and update gate beta per head */
-        for (int h = 0; h < H; h++) {
-            float alog = gdn->A_log[h];
-            float dtb  = gdn->dt_bias[h];
-            float at   = a_buf[s * H + h];
-            float bt   = b_buf[s * H + h];
-            /* alpha = -exp(A_log) * softplus(a + dt_bias) */
-            float sp = logf(1.0f + expf(at + dtb));
-            float alpha = -expf(alog) * sp;
-            float g = expf(alpha);
-            float beta = 1.0f / (1.0f + expf(-bt));
+        /* Threaded recurrence: dispatch heads to pool */
+        GDNRecurTask rtask;
+        rtask.gdn = gdn;
+        rtask.q_s = q_s; rtask.k_s = k_s; rtask.v_s = v_s;
+        rtask.a_buf = a_buf + s * H; rtask.b_buf = b_buf + s * H;
+        rtask.out_s = out_s;
+        rtask.H = H; rtask.KH = KH; rtask.D = D;
+        rtask.state_stride = state_stride;
+        pool_dispatch(gdn_recur_pool_fn, &rtask);
 
-            /* Recurrent state update for this head */
-            float *S = gdn->state + h * state_stride;
-            float *kh = k_s + h * D;
-            float *vh = v_s + h * D;
-            float *qh = q_s + h * D;
-
-            /* S = g * S */
-            for (int i = 0; i < state_stride; i++) S[i] *= g;
-
-            /* kv_mem = S @ k */
-            float kv_mem[256]; /* max head_dim */
-            for (int i = 0; i < D; i++) {
-                float sum = 0.0f;
-                for (int j = 0; j < D; j++) sum += S[i * D + j] * kh[j];
-                kv_mem[i] = sum;
-            }
-
-            /* delta = beta * (v - kv_mem) */
-            /* S += outer(k, delta) */
-            for (int i = 0; i < D; i++) {
-                float delta_scale = kh[i] * beta;
-                for (int j = 0; j < D; j++) {
-                    S[i * D + j] += delta_scale * (vh[j] - kv_mem[j]);
-                }
-            }
-
-            /* output = q^T @ S / sqrt(D) */
-            float inv_sqrt_d = 1.0f / sqrtf((float)D);
-            for (int j = 0; j < D; j++) {
-                float sum = 0.0f;
-                for (int i = 0; i < D; i++) sum += qh[i] * S[i * D + j];
-                qh[j] = sum * inv_sqrt_d;
-            }
-        }
-
-        /* GDN per-head norm (linear_attn.norm, dim=head_dim) */
-        if (gdn->norm.weight) {
-            for (int h = 0; h < H; h++) {
-                rms_norm_inplace(q_s + h * D, gdn->norm.weight, D, 1e-6f);
-            }
-        }
-
-        /* Concatenate heads -> hidden_size, apply z-gate */
-        float *out_s = out + s * hidden_size;
+        /* z-gate: output = recurrence_output * sigmoid(z) */
+        const float *z_s = z_buf + s * hidden_size;
         for (int j = 0; j < hidden_size; j++) {
-            float sig = 1.0f / (1.0f + expf(-z_buf[s * hidden_size + j]));
-            out_s[j] = q_s[j] * sig;
+            float sig = 1.0f / (1.0f + expf(-z_s[j]));
+            out_s[j] *= sig;
         }
 
         /* out_proj: [hidden] -> [hidden] */
         gdn_matmul(out_s, &gdn->out_proj, tmp, 1, hidden_size, hidden_size);
-        memcpy(out_s, tmp, hidden_size * sizeof(float));
+        memcpy(out_s, tmp, (size_t)hidden_size * sizeof(float));
     }
 
-    free(normed); free(qkv); free(z_buf); free(a_buf); free(b_buf); free(tmp);
     return 0;
 }
 

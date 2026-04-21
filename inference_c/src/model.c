@@ -212,25 +212,32 @@ int model_init(Model *m, const Config *cfg) {
         layer->ffn.up_proj.weight = NULL;
         layer->ffn.down_proj.weight = NULL;
 
-        /* GatedDeltaNetLayer allocation (Qwen3.5-2B hybrid) */
-        /* For 24-layer models: linear_attention on all except every 4th layer */
-        if (cfg->num_layers == 24) {
-            layer->layer_type = ((l % 4) != 3) ? 1 : 0; /* 1 = linear_attention */
-            if (layer->layer_type == 1) {
-                /* Qwen3.5-2B linear attention uses different head config */
-                layer->gdn.num_heads = 16;           // linear_num_key_heads
-                layer->gdn.head_dim  = 128;          // linear_key_head_dim
-                layer->gdn.conv_kernel_size = 4;
+        /* GatedDeltaNetLayer allocation (Qwen3.5 hybrid -- config-driven) */
+        if (cfg->full_attention_interval > 0) {
+            layer->layer_type = ((l % cfg->full_attention_interval) != (cfg->full_attention_interval - 1)) ? 1 : 0;
+        } else {
+            layer->layer_type = 0;
+        }
+        if (layer->layer_type == 1) {
+            int nh  = cfg->gdn_num_heads;       /* value/recurrence heads */
+            int nkh = cfg->gdn_num_key_heads;   /* Q/K heads */
+            int hd  = cfg->gdn_key_head_dim;
+            int ks  = cfg->gdn_conv_kernel_size;
 
-                int gdn_qkv_dim = 3 * layer->gdn.num_heads * layer->gdn.head_dim;
-                layer->gdn.A_log = (float *)malloc(16 * sizeof(float));
-                layer->gdn.dt_bias = (float *)malloc(16 * sizeof(float));
-                layer->gdn.conv1d_weight = (float *)malloc((size_t)gdn_qkv_dim * layer->gdn.conv_kernel_size * sizeof(float));
-                layer->gdn.state_size = 16 * 128 * 128;   // num_heads * head_dim * head_dim
-                layer->gdn.state = (float *)malloc(layer->gdn.state_size * sizeof(float));
-                if (layer->gdn.state) {
-                    memset(layer->gdn.state, 0, layer->gdn.state_size * sizeof(float));
-                }
+            layer->gdn.num_heads     = nh;
+            layer->gdn.num_key_heads = nkh;
+            layer->gdn.head_dim      = hd;
+            layer->gdn.conv_kernel_size = ks;
+
+            /* QKV dim: Q(nkh*hd) + K(nkh*hd) + V(nh*hd) */
+            int gdn_qkv_dim = 2 * nkh * hd + nh * hd;
+            layer->gdn.A_log  = (float *)malloc((size_t)nh * sizeof(float));
+            layer->gdn.dt_bias = (float *)malloc((size_t)nh * sizeof(float));
+            layer->gdn.conv1d_weight = (float *)malloc((size_t)gdn_qkv_dim * ks * sizeof(float));
+            layer->gdn.state_size = nh * hd * hd;
+            layer->gdn.state = (float *)malloc((size_t)layer->gdn.state_size * sizeof(float));
+            if (layer->gdn.state) {
+                memset(layer->gdn.state, 0, (size_t)layer->gdn.state_size * sizeof(float));
             }
         }
     }
@@ -437,8 +444,11 @@ int model_load(Model *m, const char *path) {
             
             /* GDN recurrent parameters (A_log, dt_bias, conv1d) - fp32 arrays, not PackedLinear */
             /* These are CRITICAL for GDN to function. If not loaded, fall back to full_attention. */
-            int gdn_param_size = layer->gdn.num_heads * sizeof(float);
-            int gdn_qkv = 3 * layer->gdn.num_heads * layer->gdn.head_dim;
+            int nh = layer->gdn.num_heads;
+            int nkh = layer->gdn.num_key_heads;
+            int hd = layer->gdn.head_dim;
+            int gdn_param_size = nh * sizeof(float);
+            int gdn_qkv = 2 * nkh * hd + nh * hd;
             int conv_elems = gdn_qkv * layer->gdn.conv_kernel_size;
             
             /* Try to load A_log (log of decay parameter) */
@@ -525,24 +535,53 @@ int model_load(Model *m, const char *path) {
     return 0;
 }
 
-/* Config defaults - REAL Qwen3.5-2B dimensions */
-void config_default(Config *cfg) {
-    /* These are REAL Qwen3.5-2B sizes. The engine is robust to any size because:
-     * - model_init does NOT pre-allocate RMSNorms (load_rmsnorm uses actual tensor size)
-     * - load_packed_linear uses actual tensor shape (when expected=0,0)
-     * - layer_forward derives sizes from loaded PackedLinear weights
-     */
-    cfg->num_layers = 24;
-    cfg->hidden_size = 2048;
-    cfg->num_attention_heads = 8;        /* Qwen3.5-2B: 8 query heads */
-    cfg->num_key_value_heads = 2;        /* GQA: 2 KV heads */
-    cfg->head_dim = 256;                 /* 256 dim per head */
-    cfg->intermediate_size = 6144;       /* SwiGLU intermediate */
-    cfg->vocab_size = 248320;            /* Qwen3.5-2B vocabulary */
+/* Shared Qwen3.5 defaults (same across all sizes) */
+static void config_common(Config *cfg) {
+    cfg->head_dim = 256;
+    cfg->vocab_size = 248320;
     cfg->rope_theta = 10000000.0f;
     cfg->rms_norm_eps = 1e-6f;
     cfg->max_position_embeddings = 262144;
-    cfg->eos_token_id = 248046;          /* <|im_end|> */
-    cfg->partial_rotary_factor = 0.25f;  /* RoPE on first 64 of 256 dims */
-    cfg->attn_output_gate = 1;           /* q_proj outputs Q+gate (2x) */
+    cfg->eos_token_id = 248046;
+    cfg->partial_rotary_factor = 0.25f;
+    cfg->attn_output_gate = 1;
+    cfg->full_attention_interval = 4;
+    cfg->gdn_key_head_dim = 128;
+    cfg->gdn_conv_kernel_size = 4;
+}
+
+/* Qwen3.5-2B preset */
+void config_default(Config *cfg) {
+    config_common(cfg);
+    cfg->num_layers = 24;
+    cfg->hidden_size = 2048;
+    cfg->num_attention_heads = 8;
+    cfg->num_key_value_heads = 2;
+    cfg->intermediate_size = 6144;
+    cfg->gdn_num_heads = 16;
+    cfg->gdn_num_key_heads = 16;
+}
+
+/* Qwen3.5-9B preset */
+void config_9b(Config *cfg) {
+    config_common(cfg);
+    cfg->num_layers = 32;
+    cfg->hidden_size = 4096;
+    cfg->num_attention_heads = 16;
+    cfg->num_key_value_heads = 4;
+    cfg->intermediate_size = 12288;
+    cfg->gdn_num_heads = 32;
+    cfg->gdn_num_key_heads = 16;
+}
+
+/* Qwen3.5-27B preset */
+void config_27b(Config *cfg) {
+    config_common(cfg);
+    cfg->num_layers = 64;
+    cfg->hidden_size = 5120;
+    cfg->num_attention_heads = 24;
+    cfg->num_key_value_heads = 4;
+    cfg->intermediate_size = 17408;
+    cfg->gdn_num_heads = 48;
+    cfg->gdn_num_key_heads = 16;
 }

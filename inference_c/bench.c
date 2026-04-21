@@ -36,6 +36,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--tq-cache") == 0) use_tq_cache = 1;
         else if (strcmp(argv[i], "--tq-bits") == 0 && i+1 < argc) tq_bits = atoi(argv[++i]);
         else if (strcmp(argv[i], "--tq-recent") == 0 && i+1 < argc) tq_recent = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--preset") == 0 && i+1 < argc) i++; /* handled below */
     }
     if (!model_path || !tokenizer_path) {
         fprintf(stderr, "Usage: %s --model PATH --tokenizer PATH [--tokens N] [--threads N] [--tq-cache]\n", argv[0]);
@@ -119,7 +120,14 @@ int main(int argc, char **argv) {
 
     /* Load model */
     Config cfg;
-    config_default(&cfg);
+    /* Check for --preset flag */
+    const char *preset = "2b";
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--preset") == 0 && i+1 < argc) { preset = argv[i+1]; break; }
+    }
+    if (strcmp(preset, "9b") == 0) config_9b(&cfg);
+    else if (strcmp(preset, "27b") == 0) config_27b(&cfg);
+    else config_default(&cfg);
     ops_thread_pool_init(num_threads);
 
     Model model;
