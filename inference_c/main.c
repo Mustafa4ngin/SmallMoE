@@ -1,5 +1,5 @@
 /*
- * main.c -- Qwen3-8B-BitNet C inference engine
+ * main.c -- Qwen3.5-2B GwenBitNet C inference engine
  *
  * CLI with streaming output, chat mode, and sampling.
  */
@@ -31,8 +31,8 @@ typedef struct {
     struct timespec start_time;
 } StreamState;
 
-#define TOKEN_THINK_OPEN  151667
-#define TOKEN_THINK_CLOSE 151668
+#define TOKEN_THINK_OPEN  248068   /* Qwen3.5: <think> */
+#define TOKEN_THINK_CLOSE 248069   /* Qwen3.5: </think> */
 
 static int stream_callback(int token_id, void *user_data) {
     StreamState *st = (StreamState *)user_data;
@@ -133,6 +133,7 @@ static void usage(const char *prog) {
         "  --tq-cache         Use TurboQuant compressed KV cache\n"
         "  --tq-bits N        TQ quantization bits (default 4)\n"
         "  --tq-recent N      TQ full-precision recent tokens (default 64)\n"
+        "  --preset NAME      Model preset: 2b (default), 9b, 27b\n"
         "  --gpu              Enable OpenCL GPU acceleration (experimental)\n"
         "  --help             Show this help\n",
         prog);
@@ -155,6 +156,7 @@ int main(int argc, char **argv) {
     int tq_bits = 4;
     int tq_recent = 64;
     int use_gpu = 0;
+    const char *preset = "2b";
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) {
@@ -187,6 +189,8 @@ int main(int argc, char **argv) {
             tq_bits = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--tq-recent") == 0 && i + 1 < argc) {
             tq_recent = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--preset") == 0 && i + 1 < argc) {
+            preset = argv[++i];
         } else if (strcmp(argv[i], "--gpu") == 0) {
             use_gpu = 1;
         } else if (strcmp(argv[i], "--help") == 0) {
@@ -221,7 +225,13 @@ int main(int argc, char **argv) {
 
     /* Config + thread pool + OpenCL GPU */
     Config cfg;
-    config_default(&cfg);
+    if (strcmp(preset, "9b") == 0) {
+        config_9b(&cfg);
+    } else if (strcmp(preset, "27b") == 0) {
+        config_27b(&cfg);
+    } else {
+        config_default(&cfg);
+    }
     ops_thread_pool_init(NUM_THREADS);
     if (use_gpu) ops_opencl_init();
 

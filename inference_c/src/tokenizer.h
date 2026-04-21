@@ -1,5 +1,5 @@
 /*
- * tokenizer.h -- Qwen3-8B-BitNet C inference engine
+ * tokenizer.h -- Qwen3.5-2B GwenBitNet C inference engine
  *
  * BPE tokenizer. Loads from tokenizer.bin (pre-converted binary).
  * GPT2-style byte-level BPE with regex pre-tokenization.

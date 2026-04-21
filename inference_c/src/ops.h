@@ -1,5 +1,5 @@
 /*
- * ops.h — Qwen3-8B-BitNet C inference engine
+ * ops.h -- Qwen3.5-2B GwenBitNet C inference engine
  *
  * Core mathematical operations — all with explicit size parameters.
  * No struct dependencies. In-place or output-buffer variants.
@@ -81,7 +81,8 @@ void rope(
     int          seq_len,
     int          num_heads,     /* for Q (or num_kv_heads for K) */
     int          head_dim,
-    float        theta
+    float        theta,
+    int          rotary_dim     /* dims to rotate (0 = all). Qwen3.5: head_dim*0.25=64 */
 );
 
 /* Per-head variant (for GQA: q has more heads than k) */
@@ -163,6 +164,13 @@ void elemwise_add(
     int          size
 );
 
+/* Sigmoid-gated multiply: data[i] *= sigmoid(gate[i]) */
+void sigmoid_mul_inplace(
+    float       *data,
+    const float *gate,
+    int          size
+);
+
 /* BF16 -> float vector conversion (NEON-accelerated on AArch64) */
 void bf16_to_float_vec(const uint16_t *src, float *dst, int n);
 
@@ -241,5 +249,11 @@ int  ternary_matmul_cl(
     int            K,
     int            N
 );
+
+/* Gated DeltaNet (linear_attention) recurrent kernel */
+typedef struct GatedDeltaNetLayer GatedDeltaNetLayer; /* forward declaration */
+void gated_delta_net_reset_state(GatedDeltaNetLayer *gdn);
+int  gated_delta_net_forward(const float *x, GatedDeltaNetLayer *gdn,
+                             float *out, int seq_len, int hidden_size);
 
 #endif /* OPS_H */

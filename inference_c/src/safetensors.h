@@ -1,5 +1,5 @@
 /*
- * safetensors.h — Qwen3-8B-BitNet C inference engine
+ * safetensors.h — Qwen3.5-2B GwenBitNet C inference engine
  *
  * Safetensors file reader. Minimal implementation.
  * Format: [uint64 LE header_len][JSON header][tensor data]

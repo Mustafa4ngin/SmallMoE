@@ -106,7 +106,7 @@ def train(args):
     wandb_project = train_cfg.get("wandb_project", "gwen-bitnet")
     run_name = train_cfg.get("run_name", f"gwenbitnet-{stage}")
     resume_from = train_cfg.get("resume_from", None)
-    tokenizer_name = train_cfg.get("tokenizer_name", "Qwen/Qwen3-8B")
+    tokenizer_name = train_cfg.get("tokenizer_name", "Qwen/Qwen3.5-2B")
 
     # SPMD: global = per_device * data_parallel_size
     global_batch = per_device_batch * dp

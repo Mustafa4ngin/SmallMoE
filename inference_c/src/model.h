@@ -1,5 +1,5 @@
 /*
- * model.h — Qwen3-8B-BitNet C inference engine
+ * model.h -- Qwen3.5-2B GwenBitNet C inference engine
  *
  * Struct definitions for model, config, layers, and weights.
  * All weights are stored in packed format (uint8 for ternary).
@@ -17,17 +17,24 @@
  * ============================================================================ */
 
 typedef struct {
-    int num_layers;              /* 36 */
-    int hidden_size;             /* 4096 */
-    int num_attention_heads;     /* 32 */
-    int num_key_value_heads;     /* 8 */
-    int head_dim;                /* 128 */
-    int intermediate_size;       /* 12288 */
-    int vocab_size;              /* 151936 */
-    float rope_theta;            /* 1000000.0 */
+    int num_layers;              /* 2B:24, 9B:32 */
+    int hidden_size;             /* 2B:2048, 9B:4096 */
+    int num_attention_heads;     /* 2B:8, 9B:16 */
+    int num_key_value_heads;     /* 2B:2, 9B:4 */
+    int head_dim;                /* 256 */
+    int intermediate_size;       /* 2B:6144, 9B:12288 */
+    int vocab_size;              /* 248320 */
+    float rope_theta;            /* 10000000.0 */
     float rms_norm_eps;          /* 1e-6 */
-    int max_position_embeddings; /* 40960 */
-    int eos_token_id;            /* 151645 */
+    int max_position_embeddings; /* 262144 */
+    int eos_token_id;            /* 248046 */
+    float partial_rotary_factor; /* 0.25 for Qwen3.5 (apply RoPE to first 25% of head_dim) */
+    int   attn_output_gate;      /* 1 = q_proj outputs Q+gate (2x width), Qwen3.5 style */
+    int   full_attention_interval; /* every Nth layer is full_attention (4 for Qwen3.5) */
+    int   gdn_num_heads;         /* recurrence heads (= A_log dim): 2B:16, 9B:32 */
+    int   gdn_num_key_heads;     /* Q/K heads in GDN: 16 for both 2B and 9B */
+    int   gdn_key_head_dim;      /* 128 */
+    int   gdn_conv_kernel_size;  /* 4 */
 } Config;
 
 /* ============================================================================
@@ -39,11 +46,12 @@ typedef struct {
  */
 
 typedef struct {
-    uint8_t *weight;    /* packed: (out_features/4) x in_features bytes */
-    float    scale;     /* per-tensor scale */
+    uint8_t *weight;    /* packed: (out_features/4) x in_features bytes, OR bf16/f32 data */
+    float    scale;     /* per-tensor scale (ignored for bf16/f32) */
     int      out_features;
     int      in_features;
     int      is_mmap;   /* 1 if weight points into mmap'd region (don't free) */
+    int      dtype;     /* 0 = packed ternary (uint8), 1 = bf16, 2 = f32 */
 } PackedLinear;
 
 /* ============================================================================
@@ -98,12 +106,44 @@ typedef struct {
 } FFNLayer;
 
 /* ============================================================================
- * DECODER LAYER
+ * Gated DeltaNet Layer (Qwen3.5-2B linear_attention)
+ * ============================================================================ */
+
+typedef struct GatedDeltaNetLayer {
+    /* Pre-norm */
+    RMSNorm norm;
+
+    /* Packed ternary projections */
+    PackedLinear in_proj_qkv;
+    PackedLinear in_proj_a;
+    PackedLinear in_proj_b;
+    PackedLinear in_proj_z;
+    PackedLinear out_proj;
+
+    /* Non-packed parameters */
+    float *A_log;
+    float *dt_bias;
+    float *conv1d_weight;
+    int   conv_kernel_size;
+
+    /* Runtime state (for decode) */
+    float *state;
+    int   state_size;
+
+    int num_heads;       /* = num_value_heads for recurrence (A_log dim) */
+    int num_key_heads;   /* Q/K head count (may differ from num_heads in 9B+) */
+    int head_dim;        /* key_head_dim = value_head_dim = 128 */
+} GatedDeltaNetLayer;
+
+/* ============================================================================
+ * DECODER LAYER (Hybrid)
  * ============================================================================ */
 
 typedef struct {
-    AttentionLayer attn;
-    FFNLayer       ffn;
+    AttentionLayer     attn;       /* for full_attention layers */
+    FFNLayer           ffn;        /* for full_attention layers */
+    GatedDeltaNetLayer gdn;        /* for linear_attention layers */
+    int                layer_type; /* 0 = full_attention, 1 = linear_attention */
 } Layer;
 
 /* ============================================================================
@@ -143,7 +183,9 @@ void model_free(Model *m);
 int  model_load(Model *m, const char *path);
 
 /* Load config from JSON (or hardcode defaults) */
-void config_default(Config *cfg);
+void config_default(Config *cfg);   /* Qwen3.5-2B */
+void config_9b(Config *cfg);       /* Qwen3.5-9B */
+void config_27b(Config *cfg);      /* Qwen3.5-27B */
 
 /* ============================================================================
  * Forward Pass

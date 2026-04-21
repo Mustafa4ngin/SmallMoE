@@ -12,7 +12,7 @@
 
 Bu buluş, ternary ({-1, 0, +1}) ağırlıklara sahip büyük dil modellerinin (LLM), grafik işlem birimi (GPU) gerektirmeden, yalnızca genel amaçlı merkezi işlem birimi (CPU) kullanılarak mobil telefon, tablet ve masaüstü bilgisayar gibi kaynak-kısıtlı cihazlarda gerçek zamanlı olarak çalıştırılmasını sağlayan bir yöntem ve sistem tanımlar.
 
-Buluş, 8 milyar parametreli bir dil modelini 16.4 GB / GPU-zorunlu durumundan 1.6 GB / yalnızca-CPU durumuna getirerek, saniyede 17.9 token üretim hızına ulaşan ve teorik bellek bant genişliğinin %93'ünü kullanan entegre bir çıkarım (inference) pipeline'ı sunar. Bu, önceki tekniğe göre 638 katlık bir hız artışı temsil etmektedir.
+Buluş, farklı boyut ve mimarideki ternary dil modellerini (1B-10B+ parametre aralığında) orijinal bf16 hallerinin ~1/10'u boyutunda, GPU gerektirmeksizin CPU üzerinde gerçek zamanlı çalıştıran entegre bir çıkarım (inference) pipeline'ı sunar. Yöntem, hem standart Transformer mimarilerinde (full attention) hem de hibrit mimarilerde (linear attention + full attention) uygulanabilirliğini kanıtlamıştır. Referans implementasyonlarda, 2B parametreli hibrit modelde 65 tok/s, 9B parametreli hibrit modelde 17 tok/s (DDR5 bant genişliğinin %86'sı), 8B parametreli tam-attention modelde 17.9 tok/s hız elde edilmiştir.
 
 ---
 
@@ -23,9 +23,10 @@ Aşağıdaki bileşenler bu buluşun parçası **değildir** ve üçüncü taraf
 | Bileşen | Sahibi | Referans |
 |---------|--------|----------|
 | BitNet b1.58 ternary kuantizasyon algoritması | Microsoft Research | arXiv:2402.17764 |
-| Qwen3-8B model mimarisi (GQA, RoPE, SwiGLU) | Alibaba Cloud | Qwen3 Technical Report |
-| İlk ternary dönüşüm, per-linear RMSNorm, packed uint8 format | codys12 (HuggingFace) | codys12/Qwen3-8B-BitNet |
+| Qwen3/Qwen3.5 model mimarileri (GQA, RoPE, SwiGLU, Gated DeltaNet) | Alibaba Cloud | Qwen3 Technical Report |
+| Per-linear RMSNorm, packed uint8 ternary format | codys12 (HuggingFace) | codys12/Qwen3-8B-BitNet |
 | TurboQuant KV cache sıkıştırma teorisi | ICLR 2026 makalesi | arXiv:2504.19874 |
+| Gated DeltaNet linear attention mimarisi | Yang et al. | arXiv:2412.06464 |
 | Genel teknikler: mmap, SIMD, BPE, RoPE, GQA, SwiGLU, thread pool | Çeşitli | Akademik literatür |
 
 Bu buluşun talepleri, yukarıdaki önceki tekniğin **spesifik kombinasyonu ve bu kombinasyonla elde edilen, önceki teknikte bulunmayan sonuçlar** üzerinedir.
@@ -64,7 +65,9 @@ Ternary ağırlıklı ({-1, 0, +1}) bir yapay sinir ağı modelinin, grafik işl
 
 **(d)** Yeni görevlerin, iş parçacığı oluşturma/sonlandırma maliyeti olmaksızın, bir nesil sayacı (generation counter) veya eşdeğer senkronizasyon mekanizması aracılığıyla dağıtılması;
 
-**(e)** İş parçacıklarının, düşük güç tüketimli bekleme döngüsü (spin-wait) ile görev beklemesi ve görev geldiğinde mikrosaniye-altı gecikmeyle başlatılması.
+**(e)** İş parçacıklarının, düşük güç tüketimli bekleme döngüsü (spin-wait) ile görev beklemesi ve görev geldiğinde mikrosaniye-altı gecikmeyle başlatılması; söz konusu bekleme döngüsünün, belirli bir tekrar eşiği aşıldığında (örneğin 256 döngü) işlemci talimatı (yield, pause) veya işletim sistemi çağrısı ile güç tüketimini azaltan bir geri-çekilme (backoff) mekanizması içermesi;
+
+**(f)** Eş-zamanlı çoklu iş parçacığı (Hyper-Threading / SMT) destekleyen işlemcilerde, aynı fiziksel çekirdeği paylaşan mantıksal çekirdeklerin (sibling threads) donanım topoloji bilgisi (core_id, thread_siblings veya eşdeğer) kullanılarak tespit edilmesi ve her fiziksel çekirdekten yalnızca bir mantıksal çekirdeğe iş parçacığı atanması suretiyle, eş-zamanlı çoklu iş parçacığı kaynaklı önbellek ve boru hattı çekişmesinin ortadan kaldırılması.
 
 ---
 
@@ -108,13 +111,25 @@ Büyük yapay sinir ağı modellerinin sınırlı bellekli cihazlarda çalışt�
 
 **Talep 10.** Talep 1'e bağımlı olup, yöntemin ayrıca, anahtar-değer (key-value) önbelleğindeki geçmiş token bilgilerinin, norma göre normalizasyon, ortogonal rotasyon ve skaler kuantizasyon adımlarıyla sıkıştırıldığı ve son N tokenın sıkıştırılmadan tam hassasiyette tutulduğu bir hibrit önbellek yönetimi içerdiği yöntem.
 
+**Talep 10a.** Talep 1'e bağımlı olup, yöntemin, modelin doğrusal dikkat (linear attention) katmanlarındaki yinelemeli durum güncelleme (recurrent state update) hesaplamalarının vektör talimatları (SIMD) kullanılarak hızlandırıldığı; burada:
+
+  (i) durum bozunması (state decay) işleminin, durum matrisinin her satırının bir bozunma katsayısı vektörü ile eleman-bazlı çarpılması yoluyla gerçekleştirildiği;
+
+  (ii) anahtar-değer bellek hesaplamasının (kv_mem), sorgu vektörü ile durum matrisi arasındaki iç çarpımın birleşik çarpma-toplama (fused multiply-add, FMA) talimatları ile gerçekleştirildiği;
+
+  (iii) çıkış hesaplamasının, sütun-bazlı (column-wise) erişim yerine satır-bazlı (row-wise) erişim düzenine dönüştürülerek önbellek isabet oranının artırıldığı
+
+yöntem.
+
 ---
 
 ### Talep 2'ye Bağımlı Talepler
 
 **Talep 11.** Talep 2'ye bağımlı olup, adım (a)'daki çekirdek performans tespitinin, işletim sistemi tarafından raporlanan maksimum çekirdek frekanslarının karşılaştırılması yoluyla yapıldığı ve belirli bir eşik değerinin (%90-99 arası) üzerindeki çekirdeklerin yüksek performanslı olarak sınıflandırıldığı yöntem.
 
-**Talep 12.** Talep 2'ye bağımlı olup, adım (d)'deki nesil sayacının atomik tamsayı (atomic integer) olarak gerçekleştirildiği ve iş parçacıklarının sayaç değişimini tespit ederek yeni göreve geçiş yaptığı yöntem.
+**Talep 12.** Talep 2'ye bağımlı olup, adım (d)'deki nesil sayacının atomik tamsayı (atomic integer) olarak gerçekleştirildiği ve iş parçacıklarının sayaç değişimini tespit ederek yeni göreve geçiş yaptığı; söz konusu mekanizmanın kilit tabanlı (mutex/lock) senkronizasyon kullanmaksızın, yalnızca atomik okuma-yazma ve bellek bariyerleri ile gerçekleştirildiği (lock-free) yöntem.
+
+**Talep 12a.** Talep 2'ye bağımlı olup, adım (f)'deki HT sibling tespitinin, işletim sistemi tarafından sağlanan topoloji bilgisinden (sysfs core_id, cpuid, veya eşdeğer arayüz) elde edilen fiziksel çekirdek numaralarının karşılaştırılması yoluyla gerçekleştirildiği yöntem.
 
 ---
 
@@ -183,17 +198,19 @@ içeren sistem.
 
 ```
 Talep 1 (Ana yöntem — ternary çıkarım)              ← EN KRİTİK
-├── Talep 4  (4-per-byte paketleme)
-├── Talep 5  (SIMD vektör talimatları)
-│   └── Talep 6  (SIMD alt-adımları)
-├── Talep 7  (çoklu nöron per okuma)
-├── Talep 8  (per-linear normalizasyon)
-├── Talep 9  (fused operations)
-└── Talep 10 (hibrit KV cache)
+├── Talep 4   (4-per-byte paketleme)
+├── Talep 5   (SIMD vektör talimatları)
+│   └── Talep 6   (SIMD alt-adımları)
+├── Talep 7   (çoklu nöron per okuma)
+├── Talep 8   (per-linear normalizasyon)
+├── Talep 9   (fused operations)
+├── Talep 10  (hibrit KV cache)
+└── Talep 10a (SIMD linear attention recurrence)     ← YENİ
 
 Talep 2 (Thread yönetimi)                            ← GÜÇLÜ
-├── Talep 11 (frekans-bazlı çekirdek tespiti)
-└── Talep 12 (atomic generation counter)
+├── Talep 11  (frekans-bazlı çekirdek tespiti)
+├── Talep 12  (lock-free atomic generation counter)
+└── Talep 12a (HT sibling dedup)                     ← YENİ
 
 Talep 3 (Bellek yönetimi)                            ← GÜÇLÜ
 └── Talep 13 (seçici format dönüşümü)
@@ -210,27 +227,62 @@ Talep 16 (Entegre pipeline)                          ← YEDEK KORUMA
 
 ### Performans Geçmişi (Non-Obvious Kanıtı)
 
+**Faz 1: Temel Engine Gelistirme (8B model, full attention, 36 katman)**
+
+Sifir optimizasyondan tam optimize engine'e kadar toplam hizlanma (i9-13900H, AVX2):
+
 ```
-v1: Naive scalar                  36.00  s/token   0.028 tok/s      1x
-v2: Pre-quant + 2 thread          12.97  s/token   0.077 tok/s    2.8x
-v3: 4-neuron + thread pool        10.36  s/token   0.096 tok/s    3.5x
-v4: AVX2 SIMD                      1.44  s/token   0.69  tok/s     25x
-v5: AVX2 maddubs                   0.093 s/token  10.7   tok/s    385x
-v6: P-core pin + LTO + fuse        0.056 s/token  17.9   tok/s    638x
+v1: Naive scalar C                36.00  s/token   0.028 tok/s       1x
+v2: Pre-quant + 2 thread          12.97  s/token   0.077 tok/s     2.8x
+v3: 4-neuron + thread pool        10.36  s/token   0.096 tok/s     3.5x
+v4: AVX2 SIMD                      1.44  s/token   0.69  tok/s      25x
+v5: AVX2 sign trick (maddubs)      0.093 s/token  10.7   tok/s     385x
+v6: P-core pin + LTO + fuse        0.056 s/token  17.9   tok/s     638x
 ```
 
-### Benchmark Sonuçları
+**Faz 2: Hibrit Mimari + Ek Optimizasyonlar (2B ve 9B, GDN + Full Attn)**
 
-| Platform | Hız | Not |
-|----------|-----|-----|
-| i9-13900H, 6 P-core, DDR5-4800 | 17.86 tok/s | Bandwidth kullanımı: %93 |
-| Xeon 2.2GHz, 2 thread (Colab) | 1.1 tok/s | Ücretsiz bulut |
+Faz 1 sonrasi zaten optimize edilmis engine uzerine yapilan ek iyilestirmeler:
 
-### Boyut Karşılaştırması
+GwenBitNet-2B (24 katman):
 
-| Metrik | Orijinal Qwen3-8B | Bu Buluşla |
-|--------|-------------------|------------|
-| Model boyutu | 16.4 GB | **1.6 GB** |
-| RAM gereksinimi | ~20 GB | **~5.4 GB** |
-| GPU gerekli mi? | Evet | **Hayır** |
-| Telefonda çalışır mı? | Hayır | **Evet** |
+```
+Round 0 (v6 baseline):  34.0 tok/s decode,  50  tok/s prefill     1x
+Round 1 (matmul opt):   40.0 tok/s decode,  65  tok/s prefill   1.17x
+Round 2 (lock-free):    61.0 tok/s decode,  81  tok/s prefill   1.79x
+Round 3 (AVX2 GDN):     65.0 tok/s decode, 115  tok/s prefill   1.91x
+```
+
+GwenBitNet-9B (32 katman):
+
+```
+Round 0 (v6 baseline):   9.8 tok/s decode,  13.4 tok/s prefill    1x
+Round 1 (matmul opt):   11.4 tok/s decode,  14.7 tok/s prefill  1.16x
+Round 2 (lock-free):    16.5 tok/s decode,  20.1 tok/s prefill  1.68x
+Round 3 (AVX2 GDN):     17.0 tok/s decode,  28.0 tok/s prefill  1.73x
+```
+
+**Not:** Faz 1 (638x) sifir optimizasyondan baslar; Faz 2 (1.91x, 1.73x) zaten hizli olan engine uzerine ek iyilestirmelerdir. 2B modelin naive scalar baseline'i ~0.06 tok/s olup, toplam hizlanma ~1080x'tir. 9B modelde DDR5-4800 bant genisliginin %86'si kullanilmakta olup, donanim limiti (memory bandwidth wall) duvarina ulasilmistir.
+
+### Benchmark Sonuclari
+
+Ayni yontem, farkli model boyutlari ve mimarilerde (i9-13900H, 6 P-core, DDR5-4800):
+
+| Model | Mimari | Parametre | Model Boyutu | Decode Hizi | Peak RAM |
+|-------|--------|-----------|-------------|-------------|----------|
+| GwenBitNet-2B | Hybrid (GDN + Full Attn, 24L) | ~2.2B | 1.5 GB | **65 tok/s** | 521 MB |
+| GwenBitNet-9B | Hybrid (GDN + Full Attn, 32L) | ~9.2B | 3.8 GB | **17 tok/s** | 2.0 GB |
+| GwenBitNet-8B | Full Attention (36L) | ~8.2B | 3.1 GB | **17.9 tok/s** | 5.4 GB |
+
+### Boyut Karsilastirmasi (Genel)
+
+| Metrik | bf16 Orijinal | Bu Bulusla (Ternary) | Oran |
+|--------|--------------|---------------------|------|
+| Agirlik formati | BFloat16 (16-bit) | Ternary (1.58-bit) | ~10x |
+| Model boyutu | N GB | **~N/10 GB** | ~10x |
+| GPU gerekli mi? | Evet (pratik) | **Hayir** | -- |
+| Telefonda calisir mi? | Hayir | **Evet** | -- |
+
+Ornek: 2B model (bf16: ~4.2 GB, GPU) -> ternary: 1.5 GB, CPU-only, 521 MB RAM, 65 tok/s.
+Ornek: 9B model (bf16: ~18 GB, GPU) -> ternary: 3.8 GB, CPU-only, 2.0 GB RAM, 17 tok/s.
+Ornek: 8B model (bf16: ~16.4 GB, GPU) -> ternary: 3.1 GB, CPU-only, 5.4 GB RAM, 17.9 tok/s.

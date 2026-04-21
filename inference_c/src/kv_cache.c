@@ -1,5 +1,5 @@
 /*
- * kv_cache.c — Qwen3-8B-BitNet C inference engine
+ * kv_cache.c -- Qwen3.5-2B GwenBitNet C inference engine
  *
  * KV cache implementation.
  */
@@ -384,9 +384,8 @@ int tq_cache_append(TQKVCache *cache, int layer_idx, int new_len,
         lc->recent_len++;
     }
 
-    if (layer_idx == cache->num_layers - 1) {
-        cache->seq_len += new_len;
-    }
+    /* Do not increment seq_len here -- caller (model_forward) manages it,
+     * consistent with KVCache behavior. */
     return cache->seq_len;
 }
 

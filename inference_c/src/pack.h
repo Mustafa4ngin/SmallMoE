@@ -1,5 +1,5 @@
 /*
- * pack.h — Qwen3-8B-BitNet C inference engine
+ * pack.h — Qwen3.5-2B GwenBitNet C inference engine
  *
  * Ternary packing/unpacking utilities.
  * 4 ternary values {-1, 0, +1} per uint8 byte (2 bits each).

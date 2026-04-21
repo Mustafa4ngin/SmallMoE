@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 /*
- * ops.c — Qwen3-8B-BitNet C inference engine
+ * ops.c -- Qwen3.5-2B GwenBitNet C inference engine
  *
  * Core mathematical operations implementation.
  */
@@ -14,6 +14,7 @@
 #include <dlfcn.h>
 #include <stdint.h>
 #include "ops.h"
+#include "model.h"  /* for GatedDeltaNetLayer definition */
 
 /* ============================================================================
  * OpenCL runtime loader (no hard -lOpenCL link, works on Android NDK + Mali-G610)
@@ -77,10 +78,10 @@ static cl_kernel g_cl_matmul = NULL;
 static int g_use_gpu = 0;
 
 /* OpenCL kernel: each work-item processes 4 neurons sharing one packed row.
- * inv_scale = 1/weight_scale (computed on host). */
+ * wscale = weight_scale (dequant: output = acc * weight_scale). */
 static const char* g_cl_kernel_src =
 "__kernel void ternary_matmul(__global const float* input,\n"
-"  __global const uchar* wpacked, float inv_scale,\n"
+"  __global const uchar* wpacked, float wscale,\n"
 "  __global float* output, int K, int quarter) {\n"
 "  int pr = get_global_id(0);\n"
 "  if (pr >= quarter) return;\n"
@@ -94,10 +95,10 @@ static const char* g_cl_kernel_src =
 "    a2 += x * (float)((int)(b>>4  & 3) - 1);\n"
 "    a3 += x * (float)((int)(b>>6      ) - 1);\n"
 "  }\n"
-"  output[pr]             = a0 * inv_scale;\n"
-"  output[pr + quarter]   = a1 * inv_scale;\n"
-"  output[pr + quarter*2] = a2 * inv_scale;\n"
-"  output[pr + quarter*3] = a3 * inv_scale;\n"
+"  output[pr]             = a0 * wscale;\n"
+"  output[pr + quarter]   = a1 * wscale;\n"
+"  output[pr + quarter*2] = a2 * wscale;\n"
+"  output[pr + quarter*3] = a3 * wscale;\n"
 "}\n";
 
 /* Persistent GPU buffers (grow-only, freed at shutdown) */
@@ -174,9 +175,11 @@ static int ocl_load(void) {
 #define cpu_relax() ((void)0)
 #endif
 
+/* sched_yield() for spin-yield backoff (POSIX) */
+#include <sched.h>
+
 /* Thread-to-core pinning (Linux) */
 #ifdef __linux__
-#include <sched.h>
 #include <unistd.h>
 
 /*
@@ -187,9 +190,31 @@ static int ocl_load(void) {
  */
 static int detect_p_cores(int *core_ids, int max_cores) {
 #ifdef __ANDROID__
-    (void)core_ids; (void)max_cores;
-    return 0;  /* Android: /sys cpufreq restricted or absent; let scheduler handle big.LITTLE */
-#endif
+    int ncpus = (int)sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpus <= 0 || ncpus > 64) ncpus = 8;
+    int *freqs = (int *)calloc(ncpus, sizeof(int));
+    int max_freq = 0;
+    for (int i = 0; i < ncpus; i++) {
+        char path[128];
+        snprintf(path, sizeof(path),
+                 "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", i);
+        FILE *f = fopen(path, "r");
+        if (f) {
+            if (fscanf(f, "%d", &freqs[i]) == 1) {
+                if (freqs[i] > max_freq) max_freq = freqs[i];
+            }
+            fclose(f);
+        }
+    }
+    if (max_freq == 0) { free(freqs); return 0; }
+    int threshold = (int)(max_freq * 0.85);
+    int n = 0;
+    for (int i = 0; i < ncpus && n < max_cores; i++) {
+        if (freqs[i] >= threshold) core_ids[n++] = i;
+    }
+    free(freqs);
+    return n;
+#else
     int ncpus = (int)sysconf(_SC_NPROCESSORS_ONLN);
     if (ncpus <= 0) ncpus = max_cores;
 
@@ -214,18 +239,41 @@ static int detect_p_cores(int *core_ids, int max_cores) {
         return 0;  /* sysfs unreadable -- don't pin */
     }
 
-    /* P-cores have the highest max_freq; allow 5% tolerance */
+    /* P-cores have the highest max_freq; allow 5% tolerance.
+     * Deduplicate HT siblings via topology/core_id so we get one
+     * logical CPU per physical core -- prevents two spinning threads
+     * from sharing execution resources on the same core. */
     int threshold = (int)(max_freq * 0.95);
+    int seen_phys[256];
+    int n_seen = 0;
     int count = 0;
     for (int i = 0; i < ncpus && count < max_cores; i++) {
-        if (freqs[i] >= threshold) {
-            core_ids[count++] = i;
+        if (freqs[i] < threshold) continue;
+
+        /* Read physical core id to filter HT siblings */
+        int phys_id = -1;
+        char path[128];
+        snprintf(path, sizeof(path),
+                 "/sys/devices/system/cpu/cpu%d/topology/core_id", i);
+        FILE *f = fopen(path, "r");
+        if (f) { int __attribute__((unused)) r_ = fscanf(f, "%d", &phys_id); fclose(f); }
+
+        if (phys_id >= 0) {
+            int dup = 0;
+            for (int j = 0; j < n_seen; j++) {
+                if (seen_phys[j] == phys_id) { dup = 1; break; }
+            }
+            if (dup) continue;
+            if (n_seen < 256) seen_phys[n_seen++] = phys_id;
         }
+
+        core_ids[count++] = i;
     }
     free(freqs);
 
     if (count == 0) return 0;  /* uniform CPU -- no pinning benefit */
     return count;
+#endif
 }
 
 static void pin_self_to_core(int core_id) {
@@ -252,17 +300,12 @@ static struct {
     int        num_threads;
     int        active;
 
-    /* Shared task state */
+    /* Shared task state (lock-free spinwait) */
     pool_fn            fn;
     void              *fn_arg;
     atomic_int         generation;
     atomic_int         done_count;
     atomic_int         shutdown;
-
-    /* Condition-based wake (idle workers use zero CPU) */
-    pthread_mutex_t    mtx;
-    pthread_cond_t     task_cv;
-    pthread_cond_t     done_cv;
 
 #ifdef __linux__
     int        big_core_ids[64];
@@ -270,11 +313,15 @@ static struct {
 #endif
 } g_pool;
 
-/* Static buffers freed by ops_thread_pool_shutdown.
- * Protected by g_buffer_mtx for thread-safety. */
-static pthread_mutex_t g_buffer_mtx = PTHREAD_MUTEX_INITIALIZER;
+/* Static buffers freed by ops_thread_pool_shutdown. */
 static int8_t *s_input_q = NULL;
 static int s_input_q_cap = 0;
+
+/* GDN pre-allocated scratch (forward-declared; used by ops_thread_pool_shutdown) */
+static struct {
+    float *qkv, *z_buf, *a_buf, *b_buf, *tmp;
+    int    cap_qkv, cap_hidden, cap_heads;
+} s_gdn = {0};
 static float *g_rope_inv_freq = NULL;
 static int g_rope_inv_freq_dim = 0;
 static float g_rope_inv_freq_theta = 0.0f;
@@ -292,25 +339,33 @@ static void *pool_worker(void *arg) {
 #endif
 
     while (1) {
-        /* Sleep until new task or shutdown */
-        pthread_mutex_lock(&g_pool.mtx);
-        while (atomic_load(&g_pool.generation) == my_gen
-               && !atomic_load(&g_pool.shutdown))
-            pthread_cond_wait(&g_pool.task_cv, &g_pool.mtx);
-        pthread_mutex_unlock(&g_pool.mtx);
-
-        if (atomic_load(&g_pool.shutdown)) break;
-        my_gen = atomic_load(&g_pool.generation);
+        /* Spin-wait for new task with yield backoff.
+         * Pure spin for ~0.5μs (fast dispatch response), then
+         * sched_yield() to avoid thermal throttling on laptop CPUs. */
+        int cur_gen;
+        int spins = 0;
+        while ((cur_gen = atomic_load_explicit(&g_pool.generation,
+                                                memory_order_acquire)) == my_gen) {
+            if (atomic_load_explicit(&g_pool.shutdown, memory_order_relaxed))
+                return NULL;
+            if (spins++ < 256)
+                cpu_relax();
+            else {
+                sched_yield();
+                spins = 0;
+            }
+        }
+        /* Re-check shutdown after generation change (shutdown bumps generation
+         * to unblock workers; don't execute stale fn in that case) */
+        if (atomic_load_explicit(&g_pool.shutdown, memory_order_relaxed))
+            return NULL;
+        my_gen = cur_gen;
 
         /* Execute task */
         g_pool.fn(g_pool.fn_arg, tid, g_pool.num_threads);
 
-        /* Signal completion; last worker wakes main thread */
-        if (atomic_fetch_add(&g_pool.done_count, 1) + 1 == g_pool.num_threads) {
-            pthread_mutex_lock(&g_pool.mtx);
-            pthread_cond_signal(&g_pool.done_cv);
-            pthread_mutex_unlock(&g_pool.mtx);
-        }
+        /* Signal completion */
+        atomic_fetch_add_explicit(&g_pool.done_count, 1, memory_order_release);
     }
     return NULL;
 }
@@ -319,12 +374,9 @@ void ops_thread_pool_init(int num_threads) {
     if (num_threads <= 1 || g_pool.active) return;
     g_pool.num_threads = num_threads;
     g_pool.threads = (pthread_t *)malloc(num_threads * sizeof(pthread_t));
-    atomic_store(&g_pool.generation, 0);
-    atomic_store(&g_pool.done_count, 0);
-    atomic_store(&g_pool.shutdown, 0);
-    pthread_mutex_init(&g_pool.mtx, NULL);
-    pthread_cond_init(&g_pool.task_cv, NULL);
-    pthread_cond_init(&g_pool.done_cv, NULL);
+    atomic_store_explicit(&g_pool.generation, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_pool.done_count, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_pool.shutdown, 0, memory_order_relaxed);
     g_pool.active = 1;
 
 #ifdef __linux__
@@ -338,16 +390,11 @@ void ops_thread_pool_init(int num_threads) {
 
 void ops_thread_pool_shutdown(void) {
     if (!g_pool.active) return;
-    pthread_mutex_lock(&g_pool.mtx);
-    atomic_store(&g_pool.shutdown, 1);
-    pthread_cond_broadcast(&g_pool.task_cv);
-    pthread_mutex_unlock(&g_pool.mtx);
-    for (int i = 0; i < g_pool.num_threads; i++) {
+    atomic_store_explicit(&g_pool.shutdown, 1, memory_order_release);
+    /* Bump generation so spinning workers re-check the shutdown flag */
+    atomic_fetch_add_explicit(&g_pool.generation, 1, memory_order_release);
+    for (int i = 0; i < g_pool.num_threads; i++)
         pthread_join(g_pool.threads[i], NULL);
-    }
-    pthread_mutex_destroy(&g_pool.mtx);
-    pthread_cond_destroy(&g_pool.task_cv);
-    pthread_cond_destroy(&g_pool.done_cv);
     free(g_pool.threads);
     g_pool.active = 0;
 
@@ -355,9 +402,12 @@ void ops_thread_pool_shutdown(void) {
     free(s_input_q); s_input_q = NULL; s_input_q_cap = 0;
     free(g_rope_inv_freq); g_rope_inv_freq = NULL; g_rope_inv_freq_dim = 0;
     free(s_attn_scores); s_attn_scores = NULL; s_attn_cap = 0;
+    free(s_gdn.qkv); free(s_gdn.z_buf); free(s_gdn.a_buf);
+    free(s_gdn.b_buf); free(s_gdn.tmp);
+    memset(&s_gdn, 0, sizeof(s_gdn));
 }
 
-/* Dispatch work to thread pool and wait for completion */
+/* Dispatch work to thread pool and spin-wait for completion (lock-free) */
 static void pool_dispatch(pool_fn fn, void *arg) {
     if (!g_pool.active) {
         fn(arg, 0, 1);
@@ -365,17 +415,13 @@ static void pool_dispatch(pool_fn fn, void *arg) {
     }
     g_pool.fn = fn;
     g_pool.fn_arg = arg;
-    atomic_store(&g_pool.done_count, 0);
-
-    /* Wake all workers */
-    pthread_mutex_lock(&g_pool.mtx);
-    atomic_fetch_add(&g_pool.generation, 1);
-    pthread_cond_broadcast(&g_pool.task_cv);
-
-    /* Wait for completion */
-    while (atomic_load(&g_pool.done_count) < g_pool.num_threads)
-        pthread_cond_wait(&g_pool.done_cv, &g_pool.mtx);
-    pthread_mutex_unlock(&g_pool.mtx);
+    atomic_store_explicit(&g_pool.done_count, 0, memory_order_relaxed);
+    /* Release: workers will see fn/fn_arg after they observe new generation */
+    atomic_fetch_add_explicit(&g_pool.generation, 1, memory_order_release);
+    /* Spin until all workers signal completion */
+    while (atomic_load_explicit(&g_pool.done_count, memory_order_acquire)
+           < g_pool.num_threads)
+        cpu_relax();
 }
 
 /* ============================================================================
@@ -405,6 +451,29 @@ void rms_norm(
         float32x4_t vin = vld1q_f32(input + i);
         float32x4_t vw  = vld1q_f32(weight + i);
         vst1q_f32(output + i, vmulq_f32(vmulq_f32(vin, vinv), vw));
+    }
+    for (; i < size; i++) output[i] = input[i] * inv_rms * weight[i];
+#elif defined(USE_AVX2)
+    __m256 vsum = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 8 <= size; i += 8) {
+        __m256 v = _mm256_loadu_ps(input + i);
+        vsum = _mm256_fmadd_ps(v, v, vsum);
+    }
+    __m128 shi = _mm256_extractf128_ps(vsum, 1);
+    __m128 slo = _mm256_castps256_ps128(vsum);
+    __m128 s4 = _mm_add_ps(shi, slo);
+    s4 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+    s4 = _mm_add_ss(s4, _mm_shuffle_ps(s4, s4, 1));
+    float sum_sq = _mm_cvtss_f32(s4);
+    for (; i < size; i++) sum_sq += input[i] * input[i];
+    float inv_rms = 1.0f / sqrtf(sum_sq / (float)size + eps);
+    __m256 vinv = _mm256_set1_ps(inv_rms);
+    i = 0;
+    for (; i + 8 <= size; i += 8) {
+        __m256 vin = _mm256_loadu_ps(input + i);
+        __m256 vw  = _mm256_loadu_ps(weight + i);
+        _mm256_storeu_ps(output + i, _mm256_mul_ps(_mm256_mul_ps(vin, vinv), vw));
     }
     for (; i < size; i++) output[i] = input[i] * inv_rms * weight[i];
 #else
@@ -439,6 +508,29 @@ void rms_norm_inplace(
         vst1q_f32(data + i, vmulq_f32(vmulq_f32(vd, vinv), vw));
     }
     for (; i < size; i++) data[i] = data[i] * inv_rms * weight[i];
+#elif defined(USE_AVX2)
+    __m256 vsum = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 8 <= size; i += 8) {
+        __m256 v = _mm256_loadu_ps(data + i);
+        vsum = _mm256_fmadd_ps(v, v, vsum);
+    }
+    __m128 shi = _mm256_extractf128_ps(vsum, 1);
+    __m128 slo = _mm256_castps256_ps128(vsum);
+    __m128 s4 = _mm_add_ps(shi, slo);
+    s4 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+    s4 = _mm_add_ss(s4, _mm_shuffle_ps(s4, s4, 1));
+    float sum_sq = _mm_cvtss_f32(s4);
+    for (; i < size; i++) sum_sq += data[i] * data[i];
+    float inv_rms = 1.0f / sqrtf(sum_sq / (float)size + eps);
+    __m256 vinv = _mm256_set1_ps(inv_rms);
+    i = 0;
+    for (; i + 8 <= size; i += 8) {
+        __m256 vd = _mm256_loadu_ps(data + i);
+        __m256 vw = _mm256_loadu_ps(weight + i);
+        _mm256_storeu_ps(data + i, _mm256_mul_ps(_mm256_mul_ps(vd, vinv), vw));
+    }
+    for (; i < size; i++) data[i] = data[i] * inv_rms * weight[i];
 #else
     float sum_sq = 0.0f;
     for (int i = 0; i < size; i++) sum_sq += data[i] * data[i];
@@ -469,7 +561,7 @@ typedef struct {
     const int8_t  *input_q;        /* pre-quantized input row (K) */
     const uint8_t *weight_packed;  /* (N/4, K) */
     float         *output;         /* output row (N) */
-    float          dequant_scale;  /* 1.0 / (input_scale * weight_scale) */
+    float          dequant_scale;  /* weight_scale / input_scale */
     int            K;
     int            N;
     int            n_start;        /* output neuron range */
@@ -579,18 +671,51 @@ static inline void matmul_4neurons(const int8_t *input_q, const uint8_t *packed_
     const int8x16_t ones = vdupq_n_s8(1);
 
     int k = 0;
-    const int K16 = K & ~15;
-    for (; k < K16; k += 16) {
+    const int K32 = K & ~31;
+    for (; k < K32; k += 32) {
+        uint8x16_t pa = vld1q_u8(packed_row + k);
+        uint8x16_t pb = vld1q_u8(packed_row + k + 16);
+        int8x16_t ia = vld1q_s8(input_q + k);
+        int8x16_t ib = vld1q_s8(input_q + k + 16);
+        int8x16_t t0a = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(pa, mask2)), ones);
+        int8x16_t t1a = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(pa, 2), mask2)), ones);
+        int8x16_t t2a = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(pa, 4), mask2)), ones);
+        int8x16_t t3a = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(pa, 6)), ones);
+        int8x16_t t0b = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(pb, mask2)), ones);
+        int8x16_t t1b = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(pb, 2), mask2)), ones);
+        int8x16_t t2b = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(pb, 4), mask2)), ones);
+        int8x16_t t3b = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(pb, 6)), ones);
+#if defined(__ARM_FEATURE_DOTPROD)
+        acc0 = vdotq_s32(vdotq_s32(acc0, ia, t0a), ib, t0b);
+        acc1 = vdotq_s32(vdotq_s32(acc1, ia, t1a), ib, t1b);
+        acc2 = vdotq_s32(vdotq_s32(acc2, ia, t2a), ib, t2b);
+        acc3 = vdotq_s32(vdotq_s32(acc3, ia, t3a), ib, t3b);
+#else
+        acc0 = vpadalq_s16(acc0, vmull_s8(vget_low_s8(ia), vget_low_s8(t0a)));
+        acc0 = vpadalq_s16(acc0, vmull_high_s8(ia, t0a));
+        acc0 = vpadalq_s16(acc0, vmull_s8(vget_low_s8(ib), vget_low_s8(t0b)));
+        acc0 = vpadalq_s16(acc0, vmull_high_s8(ib, t0b));
+        acc1 = vpadalq_s16(acc1, vmull_s8(vget_low_s8(ia), vget_low_s8(t1a)));
+        acc1 = vpadalq_s16(acc1, vmull_high_s8(ia, t1a));
+        acc1 = vpadalq_s16(acc1, vmull_s8(vget_low_s8(ib), vget_low_s8(t1b)));
+        acc1 = vpadalq_s16(acc1, vmull_high_s8(ib, t1b));
+        acc2 = vpadalq_s16(acc2, vmull_s8(vget_low_s8(ia), vget_low_s8(t2a)));
+        acc2 = vpadalq_s16(acc2, vmull_high_s8(ia, t2a));
+        acc2 = vpadalq_s16(acc2, vmull_s8(vget_low_s8(ib), vget_low_s8(t2b)));
+        acc2 = vpadalq_s16(acc2, vmull_high_s8(ib, t2b));
+        acc3 = vpadalq_s16(acc3, vmull_s8(vget_low_s8(ia), vget_low_s8(t3a)));
+        acc3 = vpadalq_s16(acc3, vmull_high_s8(ia, t3a));
+        acc3 = vpadalq_s16(acc3, vmull_s8(vget_low_s8(ib), vget_low_s8(t3b)));
+        acc3 = vpadalq_s16(acc3, vmull_high_s8(ib, t3b));
+#endif
+    }
+    for (; k + 16 <= K; k += 16) {
         uint8x16_t packed = vld1q_u8(packed_row + k);
         int8x16_t inp = vld1q_s8(input_q + k);
-
-        /* Extract 4 ternary planes: {0,1,2} -> {-1,0,+1} */
         int8x16_t t0 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(packed, mask2)), ones);
         int8x16_t t1 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(packed, 2), mask2)), ones);
         int8x16_t t2 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(packed, 4), mask2)), ones);
         int8x16_t t3 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(packed, 6)), ones);
-
-        /* Accumulate: SDOT (single instruction) or vmull fallback */
 #if defined(__ARM_FEATURE_DOTPROD)
         acc0 = vdotq_s32(acc0, inp, t0);
         acc1 = vdotq_s32(acc1, inp, t1);
@@ -667,6 +792,10 @@ static void matmul_pool_fn(void *arg, int thread_id, int num_threads) {
             const uint8_t *next = t->weight_packed + (size_t)(pr + 1) * t->K;
             __builtin_prefetch(next, 0, 1);
             __builtin_prefetch(next + 64, 0, 1);
+            __builtin_prefetch(next + 128, 0, 1);
+            __builtin_prefetch(next + 192, 0, 1);
+            __builtin_prefetch(next + 256, 0, 1);
+            __builtin_prefetch(next + 320, 0, 1);
         }
         const uint8_t *w_row = t->weight_packed + (size_t)pr * t->K;
         float out4[4];
@@ -693,18 +822,14 @@ void ternary_matmul(
      * 1. Pre-quantize input to int8 ONCE per row (outside N loop)
      * 2. Integer accumulation (no bf16 per-element in inner loop)
      * 3. Multi-threaded across output neurons
-     * 4. Single dequant at the end: output = acc / (input_scale * weight_scale)
+     * 4. Single dequant at the end: output = acc * weight_scale / input_scale
      */
-    /* file-scope: freed by ops_thread_pool_shutdown.
-     * Protected by g_buffer_mtx for thread-safety. */
-    pthread_mutex_lock(&g_buffer_mtx);
     if (K > s_input_q_cap) {
         free(s_input_q);
         s_input_q = (int8_t *)malloc((size_t)K * sizeof(int8_t));
         s_input_q_cap = K;
     }
     int8_t *input_q = s_input_q;
-    pthread_mutex_unlock(&g_buffer_mtx);
 
     for (int m = 0; m < M; m++) {
         const float *inp_row = input + m * K;
@@ -722,6 +847,24 @@ void ternary_matmul(
             float a = fabsf(inp_row[k]);
             if (a > abs_max) abs_max = a;
         }
+#elif defined(USE_AVX2)
+        __m256 vabsmax = _mm256_setzero_ps();
+        const __m256 absmask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+        int k = 0;
+        for (; k + 8 <= K; k += 8) {
+            __m256 v = _mm256_loadu_ps(inp_row + k);
+            vabsmax = _mm256_max_ps(vabsmax, _mm256_and_ps(v, absmask));
+        }
+        __m128 mhi = _mm256_extractf128_ps(vabsmax, 1);
+        __m128 mlo = _mm256_castps256_ps128(vabsmax);
+        __m128 m4 = _mm_max_ps(mhi, mlo);
+        m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+        m4 = _mm_max_ss(m4, _mm_shuffle_ps(m4, m4, 1));
+        float abs_max = _mm_cvtss_f32(m4);
+        for (; k < K; k++) {
+            float a = fabsf(inp_row[k]);
+            if (a > abs_max) abs_max = a;
+        }
 #else
         float abs_max = 0.0f;
         for (int k = 0; k < K; k++) {
@@ -732,7 +875,7 @@ void ternary_matmul(
         if (abs_max < 1e-5f) abs_max = 1e-5f;
         float input_scale = 127.0f / abs_max;
 
-        /* Pre-quantize: NEON round-to-nearest (vrndnq_f32 is baseline AArch64) */
+        /* Pre-quantize to int8 */
 #ifdef USE_NEON
         {
             float32x4_t vscale = vdupq_n_f32(input_scale);
@@ -755,6 +898,30 @@ void ternary_matmul(
                 input_q[k] = (int8_t)x_q;
             }
         }
+#elif defined(USE_AVX2)
+        {
+            __m256 vscale = _mm256_set1_ps(input_scale);
+            __m256 vlo = _mm256_set1_ps(-128.0f);
+            __m256 vhi = _mm256_set1_ps(127.0f);
+            k = 0;
+            for (; k + 8 <= K; k += 8) {
+                __m256 v = _mm256_mul_ps(_mm256_loadu_ps(inp_row + k), vscale);
+                v = _mm256_round_ps(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+                v = _mm256_max_ps(vlo, _mm256_min_ps(v, vhi));
+                __m256i i32 = _mm256_cvtps_epi32(v);
+                __m256i i16 = _mm256_packs_epi32(i32, _mm256_setzero_si256());
+                i16 = _mm256_permute4x64_epi64(i16, 0xD8);
+                __m128i i8 = _mm_packs_epi16(_mm256_castsi256_si128(i16),
+                                              _mm_setzero_si128());
+                _mm_storel_epi64((__m128i *)(input_q + k), i8);
+            }
+            for (; k < K; k++) {
+                float x_q = rintf(inp_row[k] * input_scale);
+                if (x_q < -128.0f) x_q = -128.0f;
+                if (x_q > 127.0f) x_q = 127.0f;
+                input_q[k] = (int8_t)x_q;
+            }
+        }
 #else
         for (int k = 0; k < K; k++) {
             float x_q = rintf(inp_row[k] * input_scale);
@@ -764,7 +931,7 @@ void ternary_matmul(
         }
 #endif
 
-        float dequant_scale = 1.0f / (input_scale * scale);
+        float dequant_scale = scale / input_scale;
         float *out_row = output + m * N;
 
         /* Dispatch to thread pool (falls back to single-threaded if no pool) */
@@ -901,7 +1068,27 @@ void silu_mul(
     float       *output,
     int          size
 ) {
-#ifdef USE_NEON
+#ifdef USE_AVX2
+    /* Use exact expf() for bit-exact results, AVX2 for surrounding arithmetic */
+    int i = 0;
+    const __m256 vone = _mm256_set1_ps(1.0f);
+    for (; i + 8 <= size; i += 8) {
+        float e[8];
+        e[0] = expf(-gate[i+0]); e[1] = expf(-gate[i+1]);
+        e[2] = expf(-gate[i+2]); e[3] = expf(-gate[i+3]);
+        e[4] = expf(-gate[i+4]); e[5] = expf(-gate[i+5]);
+        e[6] = expf(-gate[i+6]); e[7] = expf(-gate[i+7]);
+        __m256 vg = _mm256_loadu_ps(gate + i);
+        __m256 vu = _mm256_loadu_ps(up + i);
+        __m256 vexp = _mm256_loadu_ps(e);
+        __m256 vsig = _mm256_div_ps(vone, _mm256_add_ps(vone, vexp));
+        _mm256_storeu_ps(output + i, _mm256_mul_ps(_mm256_mul_ps(vg, vsig), vu));
+    }
+    for (; i < size; i++) {
+        float x = gate[i];
+        output[i] = (x / (1.0f + expf(-x))) * up[i];
+    }
+#elif defined(USE_NEON)
     float32x4_t vone = vdupq_n_f32(1.0f);
     int i = 0;
     for (; i + 4 <= size; i += 4) {
@@ -949,7 +1136,14 @@ void elemwise_add(
     float       *c,
     int          size
 ) {
-#ifdef USE_NEON
+#ifdef USE_AVX2
+    int i = 0;
+    for (; i + 8 <= size; i += 8) {
+        _mm256_storeu_ps(c + i, _mm256_add_ps(_mm256_loadu_ps(a + i),
+                                               _mm256_loadu_ps(b + i)));
+    }
+    for (; i < size; i++) c[i] = a[i] + b[i];
+#elif defined(USE_NEON)
     int i = 0;
     for (; i + 4 <= size; i += 4) {
         vst1q_f32(c + i, vaddq_f32(vld1q_f32(a + i), vld1q_f32(b + i)));
@@ -958,6 +1152,53 @@ void elemwise_add(
 #else
     for (int i = 0; i < size; i++) {
         c[i] = a[i] + b[i];
+    }
+#endif
+}
+
+void sigmoid_mul_inplace(
+    float       *data,
+    const float *gate,
+    int          size
+) {
+#ifdef USE_AVX2
+    /* Use exact expf() for bit-exact results, AVX2 for surrounding arithmetic */
+    const __m256 vone = _mm256_set1_ps(1.0f);
+    int i = 0;
+    for (; i + 8 <= size; i += 8) {
+        float e[8];
+        e[0] = expf(-gate[i+0]); e[1] = expf(-gate[i+1]);
+        e[2] = expf(-gate[i+2]); e[3] = expf(-gate[i+3]);
+        e[4] = expf(-gate[i+4]); e[5] = expf(-gate[i+5]);
+        e[6] = expf(-gate[i+6]); e[7] = expf(-gate[i+7]);
+        __m256 vd = _mm256_loadu_ps(data + i);
+        __m256 vexp = _mm256_loadu_ps(e);
+        __m256 vsig = _mm256_div_ps(vone, _mm256_add_ps(vone, vexp));
+        _mm256_storeu_ps(data + i, _mm256_mul_ps(vd, vsig));
+    }
+    for (; i < size; i++) {
+        data[i] *= 1.0f / (1.0f + expf(-gate[i]));
+    }
+#elif defined(USE_NEON)
+    int i = 0;
+    for (; i + 4 <= size; i += 4) {
+        float32x4_t vd = vld1q_f32(data + i);
+        float32x4_t vg = vld1q_f32(gate + i);
+        float e[4];
+        e[0] = expf(-vgetq_lane_f32(vg, 0));
+        e[1] = expf(-vgetq_lane_f32(vg, 1));
+        e[2] = expf(-vgetq_lane_f32(vg, 2));
+        e[3] = expf(-vgetq_lane_f32(vg, 3));
+        float32x4_t vexp = vld1q_f32(e);
+        float32x4_t vsig = vdivq_f32(vdupq_n_f32(1.0f), vaddq_f32(vdupq_n_f32(1.0f), vexp));
+        vst1q_f32(data + i, vmulq_f32(vd, vsig));
+    }
+    for (; i < size; i++) {
+        data[i] *= 1.0f / (1.0f + expf(-gate[i]));
+    }
+#else
+    for (int i = 0; i < size; i++) {
+        data[i] *= 1.0f / (1.0f + expf(-gate[i]));
     }
 #endif
 }
@@ -1003,8 +1244,11 @@ static void rope_ensure_freqs(int head_dim, float theta) {
 
 static void rope_apply(float *data, const int *position_ids,
                         int seq_len, int num_heads, int head_dim,
-                        const float *inv_freq) {
-    int half = head_dim / 2;
+                        int rotary_dim, const float *inv_freq) {
+    /* rotary_dim: how many dims to rotate (must be even).
+     * For Qwen3.5: rotary_dim=64 out of head_dim=256.
+     * Dims [0..rotary_dim) get rotated, [rotary_dim..head_dim) are untouched. */
+    int half = rotary_dim / 2;
     for (int h = 0; h < num_heads; h++) {
         for (int pos = 0; pos < seq_len; pos++) {
             float *row = data + pos * num_heads * head_dim + h * head_dim;
@@ -1030,7 +1274,7 @@ void rope_per_head(
     float        theta
 ) {
     rope_ensure_freqs(head_dim, theta);
-    rope_apply(data, position_ids, seq_len, 1, head_dim, g_rope_inv_freq);
+    rope_apply(data, position_ids, seq_len, 1, head_dim, head_dim, g_rope_inv_freq);
 }
 
 void rope(
@@ -1040,12 +1284,14 @@ void rope(
     int          seq_len,
     int          num_heads,
     int          head_dim,
-    float        theta
+    float        theta,
+    int          rotary_dim
 ) {
-    rope_ensure_freqs(head_dim, theta);
-    rope_apply(q, position_ids, seq_len, num_heads, head_dim, g_rope_inv_freq);
+    int rdim = (rotary_dim > 0 && rotary_dim <= head_dim) ? rotary_dim : head_dim;
+    rope_ensure_freqs(rdim, theta);
+    rope_apply(q, position_ids, seq_len, num_heads, head_dim, rdim, g_rope_inv_freq);
     if (k != NULL) {
-        rope_apply(k, position_ids, seq_len, num_heads, head_dim, g_rope_inv_freq);
+        rope_apply(k, position_ids, seq_len, num_heads, head_dim, rdim, g_rope_inv_freq);
     }
 }
 
@@ -1204,20 +1450,15 @@ void gqa_attention_causal(
     float scale = 1.0f / sqrtf((float)head_dim);
 
     int nth = g_pool.active ? g_pool.num_threads : 1;
-    pthread_mutex_lock(&g_buffer_mtx);
     if (kv_seq_len > s_attn_cap || nth > s_attn_nth) {
         free(s_attn_scores);
         s_attn_cap = kv_seq_len;
         s_attn_nth = nth;
-        /* Integer overflow check */
         size_t total_bytes = (size_t)nth * kv_seq_len * sizeof(float);
-        if (total_bytes / sizeof(float) != (size_t)nth * kv_seq_len) {
-            pthread_mutex_unlock(&g_buffer_mtx);
-            return;  /* Overflow, skip allocation */
-        }
+        if (total_bytes / sizeof(float) != (size_t)nth * kv_seq_len)
+            return;
         s_attn_scores = (float *)malloc(total_bytes);
     }
-    pthread_mutex_unlock(&g_buffer_mtx);
     int base_pos = kv_seq_len - q_seq_len;
 
     AttnTask task;
@@ -1307,22 +1548,20 @@ int ternary_matmul_cl(const float *input, const uint8_t *weight_packed, float sc
     size_t w_bytes = (size_t)quarter * K;
     cl_mem cl_w = NULL;
 
-    /* Grow-only persistent input buffer (protected by g_buffer_mtx) */
-    pthread_mutex_lock(&g_buffer_mtx);
+    /* Grow-only persistent input buffer */
     if (K > g_cl_input_cap) {
         if (g_cl_input_buf) { clReleaseMemObject(g_cl_input_buf); g_cl_input_buf = NULL; }
         g_cl_input_buf = clCreateBuffer(g_cl_ctx, CL_MEM_READ_ONLY, K * sizeof(float), NULL, &err);
-        if (err != CL_SUCCESS) { g_cl_input_buf = NULL; g_cl_input_cap = 0; pthread_mutex_unlock(&g_buffer_mtx); goto cpu_fallback; }
+        if (err != CL_SUCCESS) { g_cl_input_buf = NULL; g_cl_input_cap = 0; goto cpu_fallback; }
         g_cl_input_cap = K;
     }
     /* Grow-only persistent output buffer */
     if (N > g_cl_output_cap) {
         if (g_cl_output_buf) { clReleaseMemObject(g_cl_output_buf); g_cl_output_buf = NULL; }
         g_cl_output_buf = clCreateBuffer(g_cl_ctx, CL_MEM_WRITE_ONLY, N * sizeof(float), NULL, &err);
-        if (err != CL_SUCCESS) { g_cl_output_buf = NULL; g_cl_output_cap = 0; pthread_mutex_unlock(&g_buffer_mtx); goto cpu_fallback; }
+        if (err != CL_SUCCESS) { g_cl_output_buf = NULL; g_cl_output_cap = 0; goto cpu_fallback; }
         g_cl_output_cap = N;
     }
-    pthread_mutex_unlock(&g_buffer_mtx);
 
     /* Weight buffer: CL_MEM_USE_HOST_PTR avoids copy on UMA (shared memory) */
     cl_w = clCreateBuffer(g_cl_ctx, CL_MEM_READ_ONLY | 0x8 /*CL_MEM_USE_HOST_PTR*/,
@@ -1332,11 +1571,11 @@ int ternary_matmul_cl(const float *input, const uint8_t *weight_packed, float sc
     /* Upload input (small: 4096 floats = 16 KB) */
     clEnqueueWriteBuffer(g_cl_queue, g_cl_input_buf, 0, 0, K * sizeof(float), input, 0, NULL, NULL);
 
-    /* GPU kernel uses inv_scale = 1/weight_scale */
-    float inv_scale = (scale > 1e-10f) ? 1.0f / scale : 0.0f;
+    /* GPU kernel uses wscale = weight_scale for dequantization */
+    float wscale = scale;
     clSetKernelArg(g_cl_matmul, 0, sizeof(cl_mem), &g_cl_input_buf);
     clSetKernelArg(g_cl_matmul, 1, sizeof(cl_mem), &cl_w);
-    clSetKernelArg(g_cl_matmul, 2, sizeof(float), &inv_scale);
+    clSetKernelArg(g_cl_matmul, 2, sizeof(float), &wscale);
     clSetKernelArg(g_cl_matmul, 3, sizeof(cl_mem), &g_cl_output_buf);
     clSetKernelArg(g_cl_matmul, 4, sizeof(int), &K);
     clSetKernelArg(g_cl_matmul, 5, sizeof(int), &quarter);
@@ -1350,6 +1589,399 @@ int ternary_matmul_cl(const float *input, const uint8_t *weight_packed, float sc
 
 cpu_fallback:
     ternary_matmul(input, weight_packed, scale, output, 1, K, N);
+    return 0;
+}
+
+/* ============================================================================
+ * Gated DeltaNet: pre-allocated scratch buffers (avoids malloc/free per call)
+ * ============================================================================ */
+
+static int s_gdn_cap_seq = 0;
+
+static int gdn_bufs_ensure(int seq_len, int qkv_dim, int hidden_size, int num_heads) {
+    if (seq_len <= s_gdn_cap_seq && qkv_dim <= s_gdn.cap_qkv &&
+        hidden_size <= s_gdn.cap_hidden && num_heads <= s_gdn.cap_heads) return 0;
+    int S = seq_len > s_gdn_cap_seq ? seq_len : s_gdn_cap_seq;
+    int Q = qkv_dim > s_gdn.cap_qkv ? qkv_dim : s_gdn.cap_qkv;
+    int H = hidden_size > s_gdn.cap_hidden ? hidden_size : s_gdn.cap_hidden;
+    int N = num_heads > s_gdn.cap_heads ? num_heads : s_gdn.cap_heads;
+    free(s_gdn.qkv); free(s_gdn.z_buf);
+    free(s_gdn.a_buf); free(s_gdn.b_buf); free(s_gdn.tmp);
+    s_gdn.qkv   = (float *)malloc((size_t)S * Q * sizeof(float));
+    s_gdn.z_buf = (float *)malloc((size_t)S * H * sizeof(float));
+    s_gdn.a_buf = (float *)malloc((size_t)S * N * sizeof(float));
+    s_gdn.b_buf = (float *)malloc((size_t)S * N * sizeof(float));
+    s_gdn.tmp   = (float *)malloc((size_t)H * sizeof(float));
+    if (!s_gdn.qkv || !s_gdn.z_buf || !s_gdn.a_buf || !s_gdn.b_buf || !s_gdn.tmp)
+        return -1;
+    s_gdn_cap_seq = S; s_gdn.cap_qkv = Q;
+    s_gdn.cap_hidden = H; s_gdn.cap_heads = N;
+    return 0;
+}
+
+/* ============================================================================
+ * Gated DeltaNet: threaded per-head recurrence
+ * ============================================================================ */
+
+typedef struct {
+    struct GatedDeltaNetLayer *gdn;
+    const float *q_s, *k_s, *v_s;
+    const float *a_buf, *b_buf;
+    float *out_s;
+    int H, KH, D, state_stride;
+} GDNRecurTask;
+
+static void gdn_recur_pool_fn(void *arg, int tid, int nthreads) {
+    GDNRecurTask *t = arg;
+    int per_thread = (t->H + nthreads - 1) / nthreads;
+    int h_start = tid * per_thread;
+    int h_end = h_start + per_thread;
+    if (h_end > t->H) h_end = t->H;
+    int D = t->D;
+
+    for (int h = h_start; h < h_end; h++) {
+        int ki = h * t->KH / t->H;
+        float alog = t->gdn->A_log[h];
+        float dtb  = t->gdn->dt_bias[h];
+        float at   = t->a_buf[h];
+        float bt   = t->b_buf[h];
+        float sp = logf(1.0f + expf(at + dtb));
+        float g = expf(-expf(alog) * sp);
+        float beta = 1.0f / (1.0f + expf(-bt));
+
+        float *S  = t->gdn->state + h * t->state_stride;
+        const float *kp = t->k_s + ki * D;
+        const float *vh = t->v_s + h * D;
+        const float *qh = t->q_s + ki * D;
+
+        /* State decay: S *= g */
+#ifdef USE_AVX2
+        {
+            __m256 vg = _mm256_set1_ps(g);
+            int i = 0;
+            for (; i + 8 <= t->state_stride; i += 8) {
+                __m256 vs = _mm256_loadu_ps(S + i);
+                _mm256_storeu_ps(S + i, _mm256_mul_ps(vs, vg));
+            }
+            for (; i < t->state_stride; i++) S[i] *= g;
+        }
+#elif defined(USE_NEON)
+        {
+            float32x4_t vg = vdupq_n_f32(g);
+            int i = 0;
+            for (; i + 4 <= t->state_stride; i += 4) {
+                float32x4_t vs = vld1q_f32(S + i);
+                vst1q_f32(S + i, vmulq_f32(vs, vg));
+            }
+            for (; i < t->state_stride; i++) S[i] *= g;
+        }
+#else
+        for (int i = 0; i < t->state_stride; i++) S[i] *= g;
+#endif
+
+        /* kv_mem = S @ k (matrix-vector: each row of S dot k) */
+        float kv_mem[256];
+#ifdef USE_AVX2
+        for (int i = 0; i < D; i++) {
+            const float *Si = S + i * D;
+            __m256 vsum = _mm256_setzero_ps();
+            int j = 0;
+            for (; j + 8 <= D; j += 8) {
+                vsum = _mm256_fmadd_ps(_mm256_loadu_ps(Si + j),
+                                       _mm256_loadu_ps(kp + j), vsum);
+            }
+            __m128 hi = _mm256_extractf128_ps(vsum, 1);
+            __m128 lo = _mm256_castps256_ps128(vsum);
+            __m128 s4 = _mm_add_ps(hi, lo);
+            s4 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+            s4 = _mm_add_ss(s4, _mm_shuffle_ps(s4, s4, 1));
+            float sum = _mm_cvtss_f32(s4);
+            for (; j < D; j++) sum += Si[j] * kp[j];
+            kv_mem[i] = sum;
+        }
+#elif defined(USE_NEON)
+        for (int i = 0; i < D; i++) {
+            const float *Si = S + i * D;
+            float32x4_t vsum = vdupq_n_f32(0.0f);
+            int j = 0;
+            for (; j + 4 <= D; j += 4)
+                vsum = vmlaq_f32(vsum, vld1q_f32(Si + j), vld1q_f32(kp + j));
+            kv_mem[i] = vaddvq_f32(vsum);
+            for (; j < D; j++) kv_mem[i] += Si[j] * kp[j];
+        }
+#else
+        for (int i = 0; i < D; i++) {
+            float sum = 0.0f;
+            for (int j = 0; j < D; j++) sum += S[i * D + j] * kp[j];
+            kv_mem[i] = sum;
+        }
+#endif
+
+        /* State update: S += outer(k*beta, v - kv_mem) */
+#ifdef USE_AVX2
+        {
+            __m256 vkvm[32]; /* D/8 vectors for (v - kv_mem), max D=256 */
+            int j = 0;
+            for (; j + 8 <= D; j += 8) {
+                vkvm[j / 8] = _mm256_sub_ps(_mm256_loadu_ps(vh + j),
+                                             _mm256_loadu_ps(kv_mem + j));
+            }
+            __m256 vbeta = _mm256_set1_ps(beta);
+            for (int i = 0; i < D; i++) {
+                __m256 vds = _mm256_mul_ps(_mm256_set1_ps(kp[i]), vbeta);
+                float *Si = S + i * D;
+                int jj = 0;
+                for (; jj + 8 <= D; jj += 8) {
+                    __m256 vs = _mm256_loadu_ps(Si + jj);
+                    _mm256_storeu_ps(Si + jj, _mm256_fmadd_ps(vds, vkvm[jj / 8], vs));
+                }
+                float ds_s = kp[i] * beta;
+                for (; jj < D; jj++) Si[jj] += ds_s * (vh[jj] - kv_mem[jj]);
+            }
+        }
+#elif defined(USE_NEON)
+        {
+            float diff_buf[256];
+            int j = 0;
+            for (; j + 4 <= D; j += 4) {
+                vst1q_f32(diff_buf + j,
+                    vsubq_f32(vld1q_f32(vh + j), vld1q_f32(kv_mem + j)));
+            }
+            for (; j < D; j++) diff_buf[j] = vh[j] - kv_mem[j];
+            for (int i = 0; i < D; i++) {
+                float32x4_t vds = vdupq_n_f32(kp[i] * beta);
+                float *Si = S + i * D;
+                int jj = 0;
+                for (; jj + 4 <= D; jj += 4) {
+                    vst1q_f32(Si + jj,
+                        vmlaq_f32(vld1q_f32(Si + jj), vds, vld1q_f32(diff_buf + jj)));
+                }
+                float ds_s = kp[i] * beta;
+                for (; jj < D; jj++) Si[jj] += ds_s * diff_buf[jj];
+            }
+        }
+#else
+        for (int i = 0; i < D; i++) {
+            float ds = kp[i] * beta;
+            for (int j = 0; j < D; j++) {
+                S[i * D + j] += ds * (vh[j] - kv_mem[j]);
+            }
+        }
+#endif
+
+        /* Output: o = (q^T @ S) / sqrt(D) -- row-wise accumulation (cache-friendly) */
+        float *oh = t->out_s + h * D;
+        float inv_sqrt_d = 1.0f / sqrtf((float)D);
+#ifdef USE_AVX2
+        {
+            /* Zero output */
+            int j = 0;
+            for (; j + 8 <= D; j += 8)
+                _mm256_storeu_ps(oh + j, _mm256_setzero_ps());
+            for (; j < D; j++) oh[j] = 0.0f;
+            /* Accumulate: oh += q[i] * S[i,:] */
+            for (int i = 0; i < D; i++) {
+                __m256 vqi = _mm256_set1_ps(qh[i]);
+                const float *Si = S + i * D;
+                j = 0;
+                for (; j + 8 <= D; j += 8) {
+                    __m256 vo = _mm256_loadu_ps(oh + j);
+                    _mm256_storeu_ps(oh + j, _mm256_fmadd_ps(vqi, _mm256_loadu_ps(Si + j), vo));
+                }
+                for (; j < D; j++) oh[j] += qh[i] * Si[j];
+            }
+            /* Scale by inv_sqrt_d */
+            __m256 vscale = _mm256_set1_ps(inv_sqrt_d);
+            j = 0;
+            for (; j + 8 <= D; j += 8) {
+                _mm256_storeu_ps(oh + j, _mm256_mul_ps(_mm256_loadu_ps(oh + j), vscale));
+            }
+            for (; j < D; j++) oh[j] *= inv_sqrt_d;
+        }
+#elif defined(USE_NEON)
+        {
+            int j = 0;
+            for (; j + 4 <= D; j += 4)
+                vst1q_f32(oh + j, vdupq_n_f32(0.0f));
+            for (; j < D; j++) oh[j] = 0.0f;
+            for (int i = 0; i < D; i++) {
+                float32x4_t vqi = vdupq_n_f32(qh[i]);
+                const float *Si = S + i * D;
+                j = 0;
+                for (; j + 4 <= D; j += 4) {
+                    vst1q_f32(oh + j,
+                        vmlaq_f32(vld1q_f32(oh + j), vqi, vld1q_f32(Si + j)));
+                }
+                for (; j < D; j++) oh[j] += qh[i] * Si[j];
+            }
+            float32x4_t vscale = vdupq_n_f32(inv_sqrt_d);
+            j = 0;
+            for (; j + 4 <= D; j += 4)
+                vst1q_f32(oh + j, vmulq_f32(vld1q_f32(oh + j), vscale));
+            for (; j < D; j++) oh[j] *= inv_sqrt_d;
+        }
+#else
+        memset(oh, 0, D * sizeof(float));
+        for (int i = 0; i < D; i++) {
+            float qi = qh[i];
+            for (int j = 0; j < D; j++) oh[j] += qi * S[i * D + j];
+        }
+        for (int j = 0; j < D; j++) oh[j] *= inv_sqrt_d;
+#endif
+
+        if (t->gdn->norm.weight) {
+            rms_norm_inplace(oh, t->gdn->norm.weight, D, 1e-6f);
+        }
+    }
+}
+
+/* ============================================================================
+ * Gated DeltaNet (linear_attention) recurrent kernel
+ * ============================================================================
+ * Qwen3.5-2B hybrid architecture: 18 GDN layers + 6 full attention layers.
+ * GDN uses recurrent state (D x D matrix per head) for O(1) per-token decode.
+ *
+ * Pipeline per token:
+ *   1. Pre-norm (RMSNorm, dim=hidden_size on input_layernorm — done by caller)
+ *   2. in_proj_qkv: hidden -> 3*hidden (Q, K, V combined)
+ *   3. conv1d: depthwise [channels, 1, 4] on QKV (short-range context)
+ *   4. Split QKV, L2-normalize Q and K per head
+ *   5. in_proj_a -> alpha (decay), in_proj_b -> beta (update gate)
+ *   6. in_proj_z -> z (output gate)
+ *   7. Recurrent state update: S = g*S + outer(k, beta*(v - S@k))
+ *   8. Output: o = (q^T @ S) / sqrt(D)
+ *   9. z-gate: o = o * sigmoid(z)
+ *  10. out_proj: hidden -> hidden
+ */
+void gated_delta_net_reset_state(GatedDeltaNetLayer *gdn) {
+    if (gdn && gdn->state) {
+        memset(gdn->state, 0, (size_t)gdn->state_size * sizeof(float));
+    }
+}
+
+/* Helper: ternary or bf16 matmul dispatch based on PackedLinear dtype */
+static void gdn_matmul(const float *input, const PackedLinear *pl,
+                        float *output, int M, int K, int N) {
+    if (pl->dtype == 0) {
+        /* Packed ternary uint8 */
+        ternary_matmul(input, pl->weight, pl->scale, output, M, K, N);
+    } else {
+        /* bf16 or f32 fallback: naive matmul (slow but correct) */
+        const uint16_t *w_bf16 = (const uint16_t *)pl->weight;
+        for (int m = 0; m < M; m++) {
+            for (int n = 0; n < N; n++) {
+                float sum = 0.0f;
+                for (int k = 0; k < K; k++) {
+                    float w;
+                    if (pl->dtype == 1) { /* bf16 */
+                        uint32_t f32 = (uint32_t)w_bf16[n * K + k] << 16;
+                        memcpy(&w, &f32, 4);
+                    } else { /* f32 */
+                        w = ((const float *)pl->weight)[n * K + k];
+                    }
+                    sum += input[m * K + k] * w;
+                }
+                output[m * N + n] = sum;
+            }
+        }
+    }
+}
+
+int gated_delta_net_forward(const float *x, struct GatedDeltaNetLayer *gdn,
+                            float *out, int seq_len, int hidden_size) {
+    if (!x || !gdn || !out || seq_len <= 0 || hidden_size <= 0) return -1;
+    if (!gdn->in_proj_qkv.weight || !gdn->out_proj.weight) {
+        memcpy(out, x, (size_t)seq_len * hidden_size * sizeof(float));
+        return 0;
+    }
+
+    int H   = gdn->num_heads;
+    int KH  = gdn->num_key_heads;
+    int D   = gdn->head_dim;
+    int Q_dim = KH * D;
+    int K_dim = KH * D;
+    int V_dim = H * D;
+    int qkv_dim = Q_dim + K_dim + V_dim;
+    int state_stride = D * D;
+
+    /* Use pre-allocated scratch */
+    if (gdn_bufs_ensure(seq_len, qkv_dim, hidden_size, H) != 0) return -1;
+    float *qkv   = s_gdn.qkv;
+    float *z_buf = s_gdn.z_buf;
+    float *a_buf = s_gdn.a_buf;
+    float *b_buf = s_gdn.b_buf;
+    float *tmp   = s_gdn.tmp;
+
+    /* x is already normed by caller (input_layernorm in forward.c) */
+
+    /* in_proj_qkv: [hidden] -> [qkv_dim] */
+    gdn_matmul(x, &gdn->in_proj_qkv, qkv, seq_len, hidden_size, qkv_dim);
+
+    /* conv1d (prefill only, decode seq_len=1 skips) */
+    if (gdn->conv1d_weight && gdn->conv_kernel_size > 0 && seq_len > 1) {
+        int K_conv = gdn->conv_kernel_size;
+        float *conv_out = (float *)malloc((size_t)seq_len * qkv_dim * sizeof(float));
+        if (conv_out) {
+            for (int ch = 0; ch < qkv_dim; ch++) {
+                const float *w = gdn->conv1d_weight + ch * K_conv;
+                for (int t = 0; t < seq_len; t++) {
+                    float sum = 0.0f;
+                    for (int k = 0; k < K_conv; k++) {
+                        int src_t = t - k;
+                        if (src_t >= 0) sum += qkv[src_t * qkv_dim + ch] * w[k];
+                    }
+                    conv_out[t * qkv_dim + ch] = sum;
+                }
+            }
+            memcpy(qkv, conv_out, (size_t)seq_len * qkv_dim * sizeof(float));
+            free(conv_out);
+        }
+    }
+
+    /* in_proj_z: [hidden] -> [hidden] (output gate) */
+    gdn_matmul(x, &gdn->in_proj_z, z_buf, seq_len, hidden_size, hidden_size);
+
+    /* in_proj_a, in_proj_b: [hidden] -> [num_heads] */
+    gdn_matmul(x, &gdn->in_proj_a, a_buf, seq_len, hidden_size, H);
+    gdn_matmul(x, &gdn->in_proj_b, b_buf, seq_len, hidden_size, H);
+
+    /* Per-token recurrent processing */
+    for (int s = 0; s < seq_len; s++) {
+        float *q_s = qkv + s * qkv_dim;
+        float *k_s = q_s + Q_dim;
+        float *v_s = k_s + K_dim;
+        float *out_s = out + s * hidden_size;
+
+        /* L2 normalize Q and K per KEY head */
+        for (int kh = 0; kh < KH; kh++) {
+            float *qh = q_s + kh * D;
+            float *kp = k_s + kh * D;
+            float nq = 0.0f, nk = 0.0f;
+            for (int d = 0; d < D; d++) { nq += qh[d] * qh[d]; nk += kp[d] * kp[d]; }
+            nq = 1.0f / sqrtf(nq + 1e-8f);
+            nk = 1.0f / sqrtf(nk + 1e-8f);
+            for (int d = 0; d < D; d++) { qh[d] *= nq; kp[d] *= nk; }
+        }
+
+        /* Threaded recurrence: dispatch heads to pool */
+        GDNRecurTask rtask;
+        rtask.gdn = gdn;
+        rtask.q_s = q_s; rtask.k_s = k_s; rtask.v_s = v_s;
+        rtask.a_buf = a_buf + s * H; rtask.b_buf = b_buf + s * H;
+        rtask.out_s = out_s;
+        rtask.H = H; rtask.KH = KH; rtask.D = D;
+        rtask.state_stride = state_stride;
+        pool_dispatch(gdn_recur_pool_fn, &rtask);
+
+        /* z-gate: output = recurrence_output * sigmoid(z) */
+        const float *z_s = z_buf + s * hidden_size;
+        sigmoid_mul_inplace(out_s, z_s, hidden_size);
+
+        /* out_proj: [hidden] -> [hidden] */
+        gdn_matmul(out_s, &gdn->out_proj, tmp, 1, hidden_size, hidden_size);
+        memcpy(out_s, tmp, (size_t)hidden_size * sizeof(float));
+    }
+
     return 0;
 }
 

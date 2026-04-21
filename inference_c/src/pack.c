@@ -1,5 +1,5 @@
 /*
- * pack.c — Qwen3-8B-BitNet C inference engine
+ * pack.c -- Qwen3.5-2B GwenBitNet C inference engine
  *
  * Ternary pack/unpack implementation.
  */

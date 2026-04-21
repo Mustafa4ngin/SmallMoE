@@ -1,7 +1,9 @@
 /*
- * safetensors.c — Qwen3-8B-BitNet C inference engine
+ * safetensors.c — Qwen3.5-2B GwenBitNet C inference engine
  *
  * Safetensors file reader implementation.
+ *
+ * Part of Qwen3.5-2B GwenBitNet C inference engine.
  */
 
 #include <stdio.h>

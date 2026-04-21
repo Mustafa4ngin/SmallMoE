@@ -1,294 +1,278 @@
-# 🧠 GwenBitNet — Qwen3 × BitNet b1.58
+# GwenBitNet -- Qwen3.5 x BitNet b1.58
 
-**Qwen3'ün düşünme (thinking/reasoning) yetenekli mimarisini BitNet b1.58 (1.58-bit ternary) ağırlıklarla sıfırdan eğitme projesi.**
+Qwen3.5'in hybrid mimarisini (Gated DeltaNet + Full Attention) BitNet b1.58 ternary agirliklarla calistiran, sifirdan yazilmis C inference engine.
 
-> Hedef: Qwen3.5-27B'nin bilgisini Knowledge Distillation ile GwenBitNet-4B'ye aktararak, yuksek performansi ternary agirliklarla (1.58-bit) ultra-hizli inference'a tasimak.
+**2B ve 9B model destegi. 1.58-bit ternary. CPU-only.**
 
-## 🏗️ Mimari
+| Model | Boyut | Decode | Prefill | RAM |
+|-------|-------|--------|---------|-----|
+| GwenBitNet-2B | 1.5 GB | 65 tok/s | 115 tok/s | 521 MB |
+| GwenBitNet-9B | 3.8 GB | 17 tok/s | 28 tok/s | 2.0 GB |
 
-```
-GwenBitNet = Qwen3 Yapısı + BitNet b1.58 Eğitim + TurboQuant KV Cache
-```
+*i9-13900H, DDR5-4800, 6 threads, AVX2*
 
-| Bileşen | Kaynak | Detay |
-|---------|--------|-------|
-| Tokenizer | Qwen3 | 151,936 vocab, BPE |
-| Attention | Qwen3 GQA | Grouped Query Attention |
-| FFN | SwiGLU | gate_proj + up_proj → silu → down_proj |
-| Ağırlıklar | BitNet b1.58 | Ternary {-1, 0, +1}, STE ile eğitim |
-| Aktivasyonlar | BitNet | 8-bit absmax quantization |
-| Sub-norm | BitNet | attn_sub_norm + ffn_sub_norm (RMSNorm) |
-| RoPE | Qwen3 | theta=1e6, head_dim=config-dependent |
-| KV Cache | TurboQuant | 4-bit compression, ~4x memory reduction |
-| Thinking | Qwen3 | `<think>` token desteği |
-
-## 📁 Proje Yapısı
+## Mimari
 
 ```
-gwentobitnet/
-├── configs/
-│   ├── gwen_bitnet_config.json       # 0.6B model konfigurasyonu
-│   ├── gwen_bitnet_1.7b_config.json  # 1.7B model konfigurasyonu
-│   ├── gwen_bitnet_4b_config.json    # 4B model konfigurasyonu
-│   ├── gwen_bitnet_8b_config.json    # 8B model konfigurasyonu
-│   ├── pretrain_config.json          # Stage 1: Pretraining ayarlari
-│   ├── distill_pretrain_config.json  # Stage 2a: Distill pretrain ayarlari
-│   ├── distill_config.json           # Stage 2b: Knowledge distillation ayarlari
-│   └── sft_config.json               # Stage 3: SFT ayarlari
-├── model/
-│   ├── configuration_gwen_bitnet.py  # HuggingFace config sinifi
-│   ├── bitlinear.py                  # BitLinear + aktivasyon quantization
-│   ├── turboquant.py                 # TurboQuant KV cache compression
-│   ├── lora.py                       # LoRA adapter (BitLinear uyumlu)
-│   └── modeling_gwen_bitnet.py       # Tam model mimarisi
-├── training/
-│   ├── data.py                       # Multi-dataset mixer + SFT formatter
-│   ├── distill.py                    # BitDistill knowledge distillation
-│   ├── train.py                      # 3-asamali egitim scripti (GPU)
-│   ├── train_tpu.py                  # TPU egitim scripti (FSDP + XLA)
-│   └── colab_train.ipynb             # Colab Pro+ notebook
-├── inference_c/                      # Pure C inference engine
-│   ├── main.c                        # CLI (chat, streaming, sampling)
-│   ├── bench.c                       # Benchmark tool
-│   ├── Makefile                      # Build (-O3 -flto, PGO, thread count)
-│   └── src/
-│       ├── ops.c                     # AVX2 SIMD matmul, thread pool, P-core pin
-│       ├── forward.c                 # 36-layer forward pass + generation
-│       ├── model.c                   # Safetensors mmap loading (zero-copy)
-│       ├── kv_cache.c                # KV cache + TurboQuant compression
-│       ├── tokenizer.c               # Full BPE tokenizer (151K vocab)
-│       ├── safetensors.c             # Safetensors parser (mmap)
-│       └── pack.c                    # Ternary pack/unpack (4 trit/byte)
-├── conversion/
-│   ├── convert_to_gguf.py            # GGUF donusturme
-│   ├── convert_qwen3_bitnet_to_gguf.py
-│   ├── convert_codys12_to_gwenbitnet.py
-│   └── requantize_to_safetensors.py
-├── inference/
-│   └── test_inference.py             # Python test & sanity check
-├── scripts/
-│   └── setup_tpu.sh                  # TPU VM kurulum scripti
-└── requirements.txt
+GwenBitNet = Qwen3.5 Backbone + BitNet b1.58 Ternary + Gated DeltaNet Hybrid
 ```
 
-## 📊 Eğitim Stratejisi: BitDistill Knowledge Distillation
+| Bilesen | Detay |
+|---------|-------|
+| Backbone | Qwen3.5 (2B / 9B) |
+| Attention | Hybrid: GDN (linear) + Full Attention (GQA) |
+| FFN | SwiGLU (gate + up -> silu -> down) |
+| Agirliklar | BitNet b1.58 ternary {-1, 0, +1}, packed uint8 (4 val/byte) |
+| Tokenizer | Qwen3.5 BPE, 248,320 vocab |
+| RoPE | theta=10M, partial_rotary_factor=0.25 |
+| Output Gate | Attention output gate (sigmoid, Qwen3.5 style) |
+| KV Cache | f32 standard + TurboQuant compressed (optional) |
 
-**Qwen3.5-27B (bf16 teacher) --> GwenBitNet-4B (ternary student)** bilgi aktarimi.
+### Model Konfigurasyonlari
 
-Sifirdan egitim yerine Knowledge Distillation kullanarak Qwen3.5-27B'nin bilgisini
-ternary modele aktariyoruz. Bu yaklasim ~10-15x daha az veri ile benzer performans saglar.
-
-Referans: [BitDistill (arXiv:2510.13998)](https://arxiv.org/abs/2510.13998)
-
-### Stage 1: Continual Pre-training (Ternary Weight Warm-up)
-
-Teacher olmadan, sadece causal LM loss ile ternary agirliklari stabilize eder.
-
-```bash
-python training/train.py --training-config configs/distill_pretrain_config.json
-```
-
-| Parametre | Deger |
-|-----------|-------|
-| Veri | PRETRAIN_SOURCES (20+ dil + kod + Turkce 100B+) |
-| Token | ~65B |
-| LR | 1e-3 (cosine decay) |
-| Batch | 4 x 16 accum = 64 effective |
-
-### Stage 2: Knowledge Distillation (BitDistill)
-
-Qwen3.5-27B teacher'dan logit KD ile bilgi aktarimi.
-
-```bash
-python training/train.py --training-config configs/distill_config.json --wandb
-```
-
-| Parametre | Deger |
-|-----------|-------|
-| Teacher | Qwen3.5-27B (bf16, frozen) |
-| Loss | CE + lambda * KL_div(student/T, teacher/T) * T^2 |
-| Temperature | 5.0 |
-| Lambda (LD) | 1.0 |
-| Token | ~105B |
-| LR | 5e-4 (cosine decay) |
-| VRAM | ~80 GB (A100 80GB veya 2x A100 40GB) |
-
-### Dataset Strategy
-
-KD'de student'a gosterilen verinin kalitesi ve cesitliligi, teacher'in urettigi logit
-zenginligini dogrudan etkiler. Zengin logit = derin bilgi transferi = daha zeki student.
-
-| Katman | Kaynak | Amac |
-|--------|--------|------|
-| **Core Knowledge** | FineWeb-Edu, DCLM | Yuksek kaliteli, filtrelenmis EN web text |
-| **Turkish** | Lumees TR 100B, Cosmos TR, CulturaX TR | 120B+ token deduplicated Turkce corpus |
-| **Multilingual** | CulturaX, FineWeb-2 | 20+ dil, domain cesitliligi |
-| **Code** | GitHub-Code-Clean | Cok dilli kaynak kodu (86 dil, Apache-2.0) |
-| **Reasoning** | Nemotron (25M), OpenHermes (1M), Orca-AgentInstruct (1M) | Derin reasoning, math, code, tool-calling |
-
-### Stage 3: SFT (Tool-Calling + Instruction Following + Reasoning)
-
-| Dataset | Boyut | Aciklama |
-|---------|-------|----------|
-| nvidia/Nemotron-Post-Training | 25M | Math, code, STEM, chat, tool-calling (CC BY 4.0) |
-| teknium/OpenHermes-2.5 | 1M+ | GPT-4 generated: code, math, CoT, roleplay |
-| microsoft/orca-agentinstruct-1M | 1M | Multi-skill: editing, writing, coding, reading |
-| Agent-Ark/Toucan-1.5M | 200K subset | 495 MCP server, gercek tool execution |
-| Salesforce/xlam-function-calling-60k | 60K | 3673 API, verified |
-| Mustafaege/qwen3.5-toolcalling-v2 | 60K | Qwen3 formatinda tool-calling |
-| Bingguang/FunReason-MT | 17K | Multi-turn reasoning + error recovery |
-| NousResearch/hermes-function-calling-v1 | 11K | Structured output |
-| CohereLabs/aya_dataset | 200K | 65 dilde instruction following |
-| atasoglu/turkish-tool-calling-10k | 10K | Turkce tool-calling |
-| barandinho/OpenTurkishDiverseReasoning-5k | 5K | Turkce reasoning + `<think>` traces |
-| AlicanKiraz0/Turkish-SFT-Dataset-v1.0 | 5.5K | Turkce genel instruction (RAG-destekli) |
-| ytu-ce-cosmos/gsm8k_tr | 8K | Turkce matematik reasoning |
-
-```bash
-python training/train.py --training-config configs/sft_config.json
-```
-
-## 🎯 Model Boyutları
-
-| Model | Layers | Hidden | Heads | KV Heads | Head Dim | FFN | Params |
-|-------|--------|--------|-------|----------|----------|-----|--------|
-| GwenBitNet-0.6B | 28 | 1024 | 16 | 8 | 64 | 3072 | ~0.6B |
-| GwenBitNet-1.7B | 28 | 2048 | 16 | 8 | 128 | 6144 | ~1.7B |
-| GwenBitNet-4B | 36 | 2560 | 32 | 8 | 80 | 9728 | ~4B |
-| **GwenBitNet-8B** | 36 | 4096 | 32 | 8 | 128 | 12288 | **~8.2B** |
-
-## C Inference Engine
-
-Sifirdan yazilmis, pure C inference engine. GPU gerektirmez, sadece CPU + AVX2.
-
-```bash
-cd inference_c
-
-# Build (6 P-core thread, -O3 -flto)
-make bench NUM_THREADS=6
-
-# Benchmark
-./bench --model ../Qwen3-8B-BitNet/model.safetensors \
-        --tokenizer ../Qwen3-8B-BitNet/tokenizer.bin \
-        --tokens 50
-
-# Chat
-make NUM_THREADS=6
-./gwen --model ../Qwen3-8B-BitNet/model.safetensors \
-       --tokenizer ../Qwen3-8B-BitNet/tokenizer.bin
-```
-
-### Benchmark (i9-13900H, 16GB DDR5-4800)
-
-| Metrik | Deger |
-|--------|-------|
-| Decode hizi | 17.86 tok/s |
-| Prefill | 22.3 tok/s (15 token) |
-| Model boyutu | 3140 MB (packed ternary) |
-| Peak RAM | 5414 MB |
-| Threadler | 6 (P-cores only) |
-| SIMD | AVX2 (256-bit) |
-
-### PGO (Profile-Guided Optimization)
-
-```bash
-make pgo-gen NUM_THREADS=6          # profil toplayan build
-./bench --model ... --tokens 50     # calistir (profil uretir)
-make pgo-use NUM_THREADS=6          # profil verisiyle optimize rebuild
-```
+| Parametre | 2B | 9B |
+|-----------|----|----|
+| Layers | 24 (18 GDN + 6 full attn) | 32 (24 GDN + 8 full attn) |
+| Hidden size | 2048 | 4096 |
+| Attention heads (Q/KV) | 8 / 2 | 16 / 4 |
+| Head dim | 256 | 256 |
+| FFN size | 6144 | 12288 |
+| GDN value heads | 16 | 32 |
+| GDN key heads | 16 | 16 |
+| GDN head dim | 128 | 128 |
+| GDN conv1d kernel | 4 | 4 |
+| Full attn interval | 4 | 4 |
+| Context | 262K max | 262K max |
+| Vocab | 248,320 | 248,320 |
 
 ## Hizli Baslangic
 
 ```bash
-# 1. Bagimliliklar
-pip install -r requirements.txt
-
-# 2. Stage 1: Continual pre-training (ternary warm-up, ~65B tokens)
-python training/train.py --training-config configs/distill_pretrain_config.json
-
-# 3. Stage 2: Knowledge distillation (Qwen3.5-27B teacher -> GwenBitNet student)
-python training/train.py --training-config configs/distill_config.json --wandb
-
-# 4. Stage 3: SFT (tool-calling + instruction following)
-python training/train.py --training-config configs/sft_config.json
-
-# 5. C inference engine ile calistir
-cd inference_c && make NUM_THREADS=6
-./gwen --model ../Qwen3-8B-BitNet/model.safetensors \
-       --tokenizer ../Qwen3-8B-BitNet/tokenizer.bin
+cd inference_c
+make NUM_THREADS=6
 ```
 
-## ☁️ Google Cloud TPU Egitimi
-
-TPU v4/v5e/v6e pod'larinda egitim icin `train_tpu.py` scripti mevcuttur.
+### 9B Model
 
 ```bash
-# 1. TPU VM olustur (v4-32 on-demand)
-gcloud compute tpus tpu-vm create gwenbitnet \
-    --zone=us-central2-b --accelerator-type=v4-32 \
-    --version=tpu-ubuntu2204-base --project=qwen2bitnet
+# Chat modu
+./gwen --model ../../Qwen3.5-9B/model_ternary.safetensors \
+       --tokenizer ../../Qwen3.5-9B/tokenizer.bin \
+       --preset 9b --chat --max-tokens 2048
 
-# 2. Setup scriptini calistir
-gcloud compute tpus tpu-vm ssh gwenbitnet --zone=us-central2-b \
-    --command="bash ~/gwentobitnet/scripts/setup_tpu.sh"
+# Think modu (reasoning)
+./gwen --model ../../Qwen3.5-9B/model_ternary.safetensors \
+       --tokenizer ../../Qwen3.5-9B/tokenizer.bin \
+       --preset 9b --chat --think --max-tokens 2048
 
-# 3. Egitimi baslat (tum worker'larda)
-gcloud compute tpus tpu-vm ssh gwenbitnet --worker=all --zone=us-central2-b \
-    --command="cd ~/gwentobitnet && PJRT_DEVICE=TPU python training/train_tpu.py \
-    --training-config configs/pretrain_config.json --wandb"
+# Benchmark
+./bench --model ../../Qwen3.5-9B/model_ternary.safetensors \
+        --tokenizer ../../Qwen3.5-9B/tokenizer.bin \
+        --preset 9b --tokens 300
+
+# Tek prompt
+./gwen --model ../../Qwen3.5-9B/model_ternary.safetensors \
+       --tokenizer ../../Qwen3.5-9B/tokenizer.bin \
+       --preset 9b --prompt "Explain quantum computing" --max-tokens 512
 ```
 
-| TPU | Chip | ~343B Token Suresi |
-|-----|------|--------------------|
-| v4-32 (on-demand) | 32 | ~7-10 gun |
-| v5e-64 (spot) | 64 | ~4-5 gun |
-| v6e-64 (spot) | 64 | ~3-4 gun |
+### 2B Model
 
-## ⚡ TurboQuant KV Cache Compression
+```bash
+# Benchmark
+./bench --model ../../Qwen3.5-2B/model_ternary.safetensors \
+        --tokenizer ../../Qwen3.5-2B/tokenizer.bin \
+        --tokens 300
 
-Inference sırasında KV cache'i ~4x sıkıştırarak uzun context'lerde bellek kullanımını dramatik şekilde azaltır. Google'ın TurboQuant algoritmasını (ICLR 2026) kullanır.
-
-```python
-from model import GwenBitNetForCausalLM, GwenBitNetConfig
-
-model = GwenBitNetForCausalLM(config)
-model.eval()
-
-# TurboQuant'ı etkinleştir (inference öncesi)
-model.enable_turboquant_cache()
-
-# Normal generation — KV cache otomatik sıkıştırılır
-output = model.generate(input_ids, max_new_tokens=512)
-
-# Bellek bilgisi
-print(model.turboquant_memory_info())
-# {'compression_ratio': 3.8, 'compressed_size_mb': 12.4, ...}
-
-# Yeni generation öncesi cache'i sıfırla
-model.reset_turboquant_cache()
+# Tek prompt
+./gwen --model ../../Qwen3.5-2B/model_ternary.safetensors \
+       --tokenizer ../../Qwen3.5-2B/tokenizer.bin \
+       --prompt "Explain quantum computing" --max-tokens 256
 ```
 
-| Ayar | Varsayılan | Açıklama |
-|------|-----------|----------|
-| `kv_cache_bits` | 4 | KV cache bit genişliği (3-4 önerilir) |
-| `kv_cache_use_qjl` | False | QJL residual correction (unbiased inner products) |
-| `kv_cache_keep_recent` | 64 | Full-precision tutulan son token sayısı |
+## Benchmark
 
-## 📖 Referanslar
+**Test ortami:** Intel i9-13900H, 16GB DDR5-4800 dual channel, 6 P-core threads, AVX2.
 
-- [BitNet: Scaling 1-bit Transformers](https://arxiv.org/abs/2310.11453)
-- [The Era of 1-bit LLMs](https://arxiv.org/abs/2402.17764)
-- [BitNet b1.58 2B4T](https://arxiv.org/abs/2504.12285)
+### GwenBitNet-9B
+
+| Metrik | Deger |
+|--------|-------|
+| Decode | ~17 tok/s |
+| Prefill | ~28 tok/s |
+| RAM | 2.0 GB (model) + 512 MB (KV cache) |
+| Chat mode | 13.7-14.5 tok/s |
+| Model boyutu | 3.8 GB (packed ternary, mmap) |
+| Bandwidth kullanimi | %86 (DDR5-4800 dual channel) |
+
+### GwenBitNet-2B
+
+| Metrik | Deger |
+|--------|-------|
+| Decode | ~65 tok/s |
+| Prefill | ~115 tok/s |
+| RAM | 521 MB |
+| Model boyutu | 1.5 GB (packed ternary, mmap) |
+
+### Optimizasyon Gecmisi
+
+Engine 3 tur optimizasyondan gecti:
+
+| Metrik | Baslangic | Round 1 | Round 2 | Round 3 | Toplam |
+|--------|-----------|---------|---------|---------|--------|
+| 2B decode | 34 tok/s | 40 tok/s | 61 tok/s | **65 tok/s** | **+92%** |
+| 2B prefill | 50 tok/s | 65 tok/s | 81 tok/s | **115 tok/s** | **+132%** |
+| 9B decode | 9.8 tok/s | 11.4 tok/s | 16.5 tok/s | **~17 tok/s** | **+73%** |
+| 9B prefill | 13.4 tok/s | 14.7 tok/s | 20.1 tok/s | **~28 tok/s** | **+109%** |
+
+## C Inference Engine
+
+Sifirdan yazilmis pure C engine. GPU gerektirmez, sadece CPU + SIMD (AVX2/NEON).
+
+### Engine Ozellikleri
+
+- **Zero-copy mmap**: Packed ternary weight'ler mmap'ten dogrudan okunur, 0 ekstra RAM
+- **Lock-free spinwait thread pool**: Atomic generation counter + yield backoff, mutex yok
+- **P-core detection**: Intel 12th gen+ hybrid CPU'larda HT sibling dedup ile fiziksel P-core tespiti
+- **AVX2 ternary matmul**: `_mm256_sign_epi8` sign trick, int8 accumulate + f32 reduce
+- **AVX2 RMSNorm**: Vectorized norm + scale
+- **AVX2 GDN recurrence**: State decay, kv_mem dot product, state update hepsi FMA ile
+- **AVX2 elemwise_add / silu_mul**: Vectorized activation ve residual
+- **Cache-friendly GDN output**: Row-wise transpose ile L1 cache hit orani arttirildi
+- **Multi-model preset**: `--preset 2b`, `--preset 9b`, `--preset 27b`
+- **Chat modu**: Qwen3.5 ChatML template, multi-turn konuşma
+- **Think modu**: `--think` ile `<think>...</think>` reasoning block
+- **Streaming callback**: Token-by-token output
+- **TurboQuant KV**: Opsiyonel 4-bit KV cache compression
+- **OpenCL GPU**: Mali GPU destegi (experimental)
+- **Android cross-compile**: NDK ile ARM64 build (Dimensity 7200 optimize)
+
+### CLI Secenekleri
+
+```
+./gwen --model PATH --tokenizer PATH [options]
+
+Modlar:
+  --prompt TEXT      Tek prompt (completion modu)
+  --chat             Interaktif chat modu
+
+Secenekler:
+  --preset NAME      Model preset: 2b (default), 9b, 27b
+  --max-tokens N     Max token sayisi (default 256)
+  --max-context N    Max context uzunlugu (default 2048)
+  --temp FLOAT       Temperature (default 0.7, 0=greedy)
+  --top-p FLOAT      Top-p nucleus sampling (default 0.9)
+  --top-k INT        Top-k filter (default 40)
+  --seed INT         Random seed (default: time-based)
+  --think            Thinking modu (default: off)
+  --no-chat-template Raw completion (ChatML yok)
+  --tq-cache         TurboQuant compressed KV cache
+  --tq-bits N        TQ quantization bits (default 4)
+  --tq-recent N      TQ full-precision recent tokens (default 64)
+  --gpu              OpenCL GPU (experimental)
+```
+
+### Build
+
+```bash
+make NUM_THREADS=6                   # standard build
+make bench NUM_THREADS=6             # benchmark build
+make android NDK=/path/to/ndk NUM_THREADS=6  # Android ARM64 cross-compile
+make android-compat NDK=/path/to/ndk         # Eski ARM64 (pre-2019, SDOT yok)
+```
+
+## Proje Yapisi
+
+```
+gwentobitnet/
+├── configs/
+│   ├── gwen_bitnet_2b_config.json     # Qwen3.5-2B config
+│   ├── gwen_bitnet_8b_config.json     # Qwen3-8B config
+│   ├── pretrain_config.json           # Stage 1: Pretraining
+│   ├── distill_pretrain_config.json   # Stage 2a: Distill pretrain
+│   ├── distill_config.json            # Stage 2b: Knowledge distillation
+│   └── sft_config.json               # Stage 3: SFT
+├── model/
+│   ├── configuration_gwen_bitnet.py   # HuggingFace config
+│   ├── bitlinear.py                   # BitLinear + activation quantization
+│   ├── modeling_gwen_bitnet.py        # Full model architecture
+│   ├── turboquant.py                  # TurboQuant KV cache
+│   └── lora.py                        # LoRA adapter
+├── training/
+│   ├── data.py                        # Multi-dataset mixer
+│   ├── distill.py                     # BitDistill KD
+│   ├── train.py                       # GPU training script
+│   └── train_tpu.py                   # TPU training (FSDP + XLA)
+├── inference_c/                       # Pure C inference engine
+│   ├── main.c                         # CLI (chat, streaming, think mode)
+│   ├── bench.c                        # Benchmark tool
+│   ├── Makefile                       # Build system (Linux + Android)
+│   └── src/
+│       ├── ops.c                      # AVX2/NEON SIMD ops, lock-free thread pool
+│       ├── forward.c                  # Hybrid forward pass (GDN + full attn)
+│       ├── model.c                    # Safetensors mmap loading, config presets
+│       ├── kv_cache.c                 # KV cache + TurboQuant
+│       ├── tokenizer.c               # BPE tokenizer (248K vocab)
+│       ├── safetensors.c             # Safetensors parser (mmap)
+│       └── pack.c                     # Ternary pack/unpack (4/byte)
+├── conversion/
+│   ├── convert_qwen35_2b_full_ternary.py    # Qwen3.5-2B bf16 -> packed ternary
+│   ├── convert_qwen35_to_ternary.py         # Qwen3.5 generic -> ternary
+│   ├── convert_qwen3_to_gwenbitnet.py       # Qwen3 -> GwenBitNet (training)
+│   ├── convert_codys12_to_gwenbitnet.py     # codys12 packed -> GwenBitNet
+│   ├── convert_qwen3_bitnet_to_gguf.py      # GGUF export
+│   ├── requantize_to_safetensors.py         # Re-pack after training
+│   └── convert_tokenizer_to_bin.py          # HF tokenizer -> binary
+├── TECHNICAL.md                       # Detayli teknik dokumantasyon
+├── PATENT_CLAIMS.md                   # Patent talepleri
+└── requirements.txt
+```
+
+## Egitim (Sonraki Adim)
+
+Mimari ve inference engine tamamlandi. Siradaki adim: sifirdan ternary egitim.
+
+**Hedef: Qwen3.5-27B (bf16 teacher) --> GwenBitNet-9B (ternary student)**
+
+### Stage 1: Continual Pre-training
+
+```bash
+python training/train.py --training-config configs/pretrain_config.json
+```
+
+### Stage 2: Knowledge Distillation (BitDistill)
+
+```bash
+python training/train.py --training-config configs/distill_config.json --wandb
+```
+
+### Stage 3: SFT
+
+```bash
+python training/train.py --training-config configs/sft_config.json
+```
+
+Referans: [BitDistill (arXiv:2510.13998)](https://arxiv.org/abs/2510.13998)
+
+## TurboQuant KV Cache
+
+Opsiyonel KV cache compression (~4x memory reduction). ICLR 2026.
+
+```bash
+./gwen --model ... --tokenizer ... --preset 9b --tq-cache --tq-bits 4 --tq-recent 64 --chat
+```
+
+## Referanslar
+
+- [BitNet b1.58: The Era of 1-bit LLMs](https://arxiv.org/abs/2402.17764)
 - [Qwen3 Technical Report](https://arxiv.org/abs/2505.09388)
-- [Microsoft BitNet.cpp](https://github.com/microsoft/BitNet)
+- [Gated DeltaNet](https://arxiv.org/abs/2412.06464)
 - [TurboQuant: Online Vector Quantization](https://arxiv.org/abs/2504.19874)
-- [BitDistill: Knowledge Distillation for 1-bit LLMs](https://arxiv.org/abs/2510.13998)
-- [Llama-Nemotron: Efficient Reasoning Models](https://arxiv.org/abs/2505.00949)
-- [AgentInstruct: Toward Generative Teaching](https://arxiv.org/abs/2407.03502)
+- [BitDistill: KD for 1-bit LLMs](https://arxiv.org/abs/2510.13998)
 
-## 📄 Lisans
+## Lisans
 
-[AGPL-3.0](https://www.gnu.org/licenses/agpl-3.0.html) — Dual Licensing
+[AGPL-3.0](https://www.gnu.org/licenses/agpl-3.0.html) -- Dual Licensing
 
 Acik kaynak kullanim serbesttir (AGPL-3.0 kosullariyla). Ticari/proprietary kullanim icin ayri lisans gereklidir.
 

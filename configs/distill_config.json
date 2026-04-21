@@ -1,9 +1,9 @@
 {
     "_stage": "distill",
-    "_description": "BitDistill Stage 3: Knowledge distillation from Qwen3.5-27B teacher to GwenBitNet-4B student",
+    "_description": "BitDistill Stage 3: Knowledge distillation from Qwen3.5-27B teacher to GwenBitNet-2B student",
 
-    "model_config": "configs/gwen_bitnet_4b_config.json",
-    "tokenizer_name": "Qwen/Qwen3-4B",
+    "model_config": "configs/gwen_bitnet_2b_config.json",
+    "tokenizer_name": "Qwen/Qwen3.5-2B",
     "tokenizer_path": "/home/m_engin2172/tokenizer_local",
     "resume_from": "checkpoints/distill_pretrain/final",
 
@@ -37,7 +37,7 @@
     "num_workers": 2,
 
     "wandb_project": "gwen-bitnet",
-    "run_name": "4B-distill-from-qwen3.5-27B",
+    "run_name": "2B-distill-from-qwen3.5-27B",
 
     "_note": "SPMD: global=64, eff=512. Teacher (Qwen3.5-27B bf16) frozen. ~210B tokens. Note: distill stage requires teacher model — may need larger TPU or offloading."
 }

@@ -1,5 +1,5 @@
 /*
- * kv_cache.h -- Qwen3-8B-BitNet C inference engine
+ * kv_cache.h -- Qwen3.5-2B GwenBitNet C inference engine
  *
  * KV cache for autoregressive generation.
  * Supports full-precision and TurboQuant compressed modes.
