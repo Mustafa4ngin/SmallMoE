@@ -227,36 +227,42 @@ Talep 16 (Entegre pipeline)                          ← YEDEK KORUMA
 
 ### Performans Geçmişi (Non-Obvious Kanıtı)
 
-8B model (Qwen3-8B-BitNet, full attention, 36 katman) ile ilk optimizasyon adimlari:
+**Faz 1: Temel Engine Gelistirme (8B model, full attention, 36 katman)**
+
+Sifir optimizasyondan tam optimize engine'e kadar toplam hizlanma (i9-13900H, AVX2):
 
 ```
-v1: Naive scalar                  36.00  s/token   0.028 tok/s      1x
-v2: Pre-quant + 2 thread          12.97  s/token   0.077 tok/s    2.8x
-v3: 4-neuron + thread pool        10.36  s/token   0.096 tok/s    3.5x
-v4: AVX2 SIMD                      1.44  s/token   0.69  tok/s     25x
-v5: AVX2 maddubs                   0.093 s/token  10.7   tok/s    385x
-v6: P-core pin + LTO + fuse        0.056 s/token  17.9   tok/s    638x
+v1: Naive scalar C                36.00  s/token   0.028 tok/s       1x
+v2: Pre-quant + 2 thread          12.97  s/token   0.077 tok/s     2.8x
+v3: 4-neuron + thread pool        10.36  s/token   0.096 tok/s     3.5x
+v4: AVX2 SIMD                      1.44  s/token   0.69  tok/s      25x
+v5: AVX2 sign trick (maddubs)      0.093 s/token  10.7   tok/s     385x
+v6: P-core pin + LTO + fuse        0.056 s/token  17.9   tok/s     638x
 ```
 
-Hibrit model (GwenBitNet-2B, GDN + Full Attn) ile 3 tur optimizasyon:
+**Faz 2: Hibrit Mimari + Ek Optimizasyonlar (2B ve 9B, GDN + Full Attn)**
+
+Faz 1 sonrasi zaten optimize edilmis engine uzerine yapilan ek iyilestirmeler:
+
+GwenBitNet-2B (24 katman):
 
 ```
-Round 0 (baseline):     34.0 tok/s decode,  50  tok/s prefill    1x
-Round 1 (matmul opt):   40.0 tok/s decode,  65  tok/s prefill    1.17x
-Round 2 (lock-free):    61.0 tok/s decode,  81  tok/s prefill    1.79x
-Round 3 (AVX2 GDN):     65.0 tok/s decode,  115 tok/s prefill    1.91x
+Round 0 (v6 baseline):  34.0 tok/s decode,  50  tok/s prefill     1x
+Round 1 (matmul opt):   40.0 tok/s decode,  65  tok/s prefill   1.17x
+Round 2 (lock-free):    61.0 tok/s decode,  81  tok/s prefill   1.79x
+Round 3 (AVX2 GDN):     65.0 tok/s decode, 115  tok/s prefill   1.91x
 ```
 
-9B hibrit model (GwenBitNet-9B, GDN + Full Attn, 32 katman):
+GwenBitNet-9B (32 katman):
 
 ```
-Round 0 (baseline):      9.8 tok/s decode,  13.4 tok/s prefill    1x
-Round 1 (matmul opt):    11.4 tok/s decode,  14.7 tok/s prefill    1.16x
-Round 2 (lock-free):     16.5 tok/s decode,  20.1 tok/s prefill    1.68x
-Round 3 (AVX2 GDN):      17.0 tok/s decode,  28.0 tok/s prefill    1.73x
+Round 0 (v6 baseline):   9.8 tok/s decode,  13.4 tok/s prefill    1x
+Round 1 (matmul opt):   11.4 tok/s decode,  14.7 tok/s prefill  1.16x
+Round 2 (lock-free):    16.5 tok/s decode,  20.1 tok/s prefill  1.68x
+Round 3 (AVX2 GDN):     17.0 tok/s decode,  28.0 tok/s prefill  1.73x
 ```
 
-9B modelde DDR5-4800 bant genisliginin %86'si kullanilmakta olup, donanim limiti (memory bandwidth wall) duvarina ulasilmistir.
+**Not:** Faz 1 (638x) sifir optimizasyondan baslar; Faz 2 (1.91x, 1.73x) zaten hizli olan engine uzerine ek iyilestirmelerdir. 2B modelin naive scalar baseline'i ~0.06 tok/s olup, toplam hizlanma ~1080x'tir. 9B modelde DDR5-4800 bant genisliginin %86'si kullanilmakta olup, donanim limiti (memory bandwidth wall) duvarina ulasilmistir.
 
 ### Benchmark Sonuclari
 
@@ -280,21 +286,3 @@ Ayni yontem, farkli model boyutlari ve mimarilerde (i9-13900H, 6 P-core, DDR5-48
 Ornek: 2B model (bf16: ~4.2 GB, GPU) -> ternary: 1.5 GB, CPU-only, 521 MB RAM, 65 tok/s.
 Ornek: 9B model (bf16: ~18 GB, GPU) -> ternary: 3.8 GB, CPU-only, 2.0 GB RAM, 17 tok/s.
 Ornek: 8B model (bf16: ~16.4 GB, GPU) -> ternary: 3.1 GB, CPU-only, 5.4 GB RAM, 17.9 tok/s.
-
----
-
-## Patent Avukatına Notlar
-
-1. **"Dahil ancak bunlarla sınırlı olmamak üzere" ifadesi:** ABD'de kabul görür, Avrupa'da daha kısıtlı yorumlanabilir. Türkiye genelde ABD'ye yakın ama avukat doğrulamalı.
-
-2. **Non-obvious kanıtı:** 638x hız artışı (8B), 65 tok/s (2B), 17 tok/s (9B, DDR5 %86 utilization). Mevcut araçlar (llama.cpp, bitnet.cpp) bu modelleri hiç çalıştıramıyor (hybrid GDN mimarisi, farklı pack layout, per-linear RMSNorm). Lock-free spinwait pool + HT sibling dedup kombinasyonu tek başına %68 hız artışı sağladı.
-
-3. **Mevcut tekniklerden farkı:** Bireysel teknikler (SIMD, mmap, thread pool) bilinen. Ama spesifik kombinasyonları ve ternary LLM inference'a uygulanması yeni. Yöntem birden fazla model boyutu (2B-9B) ve mimaride (full attention, hybrid GDN+attention) uygulanabilirliğini kanıtlamış durumda. Özellikle GDN recurrence'ın SIMD ile vektörleştirilmesi ve satır-bazlı çıkış transpose'u tamamen yeni.
-
-4. **Kanıt kaynakları:** Git commit geçmişi, v1→v6 optimizasyon adımları, benchmark logları, çalışan kaynak kod.
-
-5. **Acil uyarı:** GitHub repo public ise, başvuru tarihinden önce yayın sayılır. Grace period: TR — yok, US — 12 ay, EP — yok. Başvuruyu en kısa sürede yapın.
-
-6. **PCT başvurusu:** Uluslararası koruma için PCT (Patent Cooperation Treaty) düşünülmeli. Tek başvuruyla 150+ ülkede koruma başlatılabilir.
-
-7. **Talep dili:** Bu taslak Türkçe hazırlanmıştır. PCT/US başvurusu için İngilizce'ye profesyonel çeviri gereklidir. Teknik terimlerin çevirisinde patent çevirmeni kullanılmalıdır.

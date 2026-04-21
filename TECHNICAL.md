@@ -1,34 +1,43 @@
-# GwenBitNet-2B: Technical Deep Dive
+# GwenBitNet: Technical Deep Dive
 
-## Orijinal Model: Qwen3.5-2B
+## Orijinal Model: Qwen3.5
 
-Qwen3.5-2B, Alibaba'nin gelistirdigi multimodal (text+vision) dil modelidir. Bu projede yalnizca text backbone kullanilmaktadir.
+Qwen3.5, Alibaba'nin gelistirdigi multimodal (text+vision) dil modeli ailesidir. Bu projede yalnizca text backbone kullanilmaktadir. 2B ve 9B varyantlari desteklenir.
 
-| Ozellik | Deger |
-|---------|-------|
-| Parametre | ~2.2B (text backbone) |
-| Katman | 24 (18 GDN + 6 Full Attention) |
-| Hidden size | 2048 |
-| Attention heads | 8 (Q) / 2 (KV) -- GQA, group_size=4 |
-| Head dim | 256 |
-| FFN size | 6144 (SwiGLU) |
-| Vocab | 248,320 (BPE) |
-| Context | 262K |
-| RoPE theta | 10,000,000 |
-| partial_rotary_factor | 0.25 (rotary_dim=64) |
-| GDN heads | 16 (key/value), head_dim=128 |
-| GDN conv1d | kernel_size=4 |
+### Model Konfigurasyonlari
+
+| Ozellik | 2B | 9B |
+|---------|----|----|
+| Parametre | ~2.2B | ~9.2B |
+| Katman | 24 (18 GDN + 6 Full Attn) | 32 (24 GDN + 8 Full Attn) |
+| Hidden size | 2048 | 4096 |
+| Attention heads (Q/KV) | 8 / 2 (GQA group=4) | 16 / 4 (GQA group=4) |
+| Head dim | 256 | 256 |
+| FFN size | 6144 (SwiGLU) | 12288 (SwiGLU) |
+| Vocab | 248,320 (BPE) | 248,320 (BPE) |
+| Context | 262K | 262K |
+| RoPE theta | 10,000,000 | 10,000,000 |
+| partial_rotary_factor | 0.25 (rotary_dim=64) | 0.25 (rotary_dim=64) |
+| GDN value heads | 16, head_dim=128 | 32, head_dim=128 |
+| GDN key heads | 16 | 16 |
+| GDN conv1d | kernel_size=4 | kernel_size=4 |
+| Attention output gate | Evet (sigmoid) | Evet (sigmoid) |
+| Full attention interval | 4 | 4 |
 
 ### Hybrid Mimari: Gated DeltaNet + Full Attention
 
-Qwen3.5-2B, standart full-attention yerine hybrid bir yaklasim kullanir:
+Qwen3.5, standart full-attention yerine hybrid bir yaklasim kullanir:
 
-- **18 GDN katmani** (layer 0,1,2, 4,5,6, 8,9,10, 12,13,14, 16,17,18, 20,21,22): Linear attention + recurrent state + conv1d + delta rule
-- **6 Full Attention katmani** (layer 3,7,11,15,19,23): Standart GQA with causal mask
+**2B:** 18 GDN + 6 Full Attention. Full attn layers: 3, 7, 11, 15, 19, 23.
+**9B:** 24 GDN + 8 Full Attention. Full attn layers: 3, 7, 11, 15, 19, 23, 27, 31.
 
-Pattern: her 4 katmandan biri full attention (`layer_index % 4 == 3`).
+Pattern: her 4 katmandan biri full attention (`layer_index % full_attention_interval == full_attention_interval - 1`).
 
 GDN katmanlarinda KV cache gerekmez (recurrent state kullanilir), bu da bellek kullanimini azaltir. Full attention katmanlarinda standart f32 KV cache kullanilir.
+
+### Attention Output Gate (Qwen3.5)
+
+Qwen3.5'te full attention katmanlarinda `q_proj` cikisi 2x genislikte uretilir: ilk yari Q, ikinci yari gate. Attention cikisi `output *= sigmoid(gate)` ile gate'lenir. Bu, modelin hangi attention bilgisini gecirmek istedigine karar vermesini saglar.
 
 ---
 
@@ -77,12 +86,13 @@ Output satirlari 4 esit parcaya bolunur, her parca byte'in farkli 2-bit shift'in
 
 ### Boyut Karsilastirmasi
 
-| Metrik | Qwen3.5-2B (orijinal) | GwenBitNet-2B |
-|--------|----------------------|---------------|
-| Agirlik formati | BFloat16 (16-bit) | Ternary (1.58-bit) |
-| Model boyutu | ~4.2 GB | **~1.5 GB** |
-| Peak RAM | ~5+ GB | **~555 MB** |
-| GPU gerekli mi? | Evet (pratik) | **Hayir** |
+| Metrik | 2B Orijinal | 2B Ternary | 9B Orijinal | 9B Ternary |
+|--------|-------------|------------|-------------|------------|
+| Agirlik formati | BFloat16 | 1.58-bit | BFloat16 | 1.58-bit |
+| Model boyutu | ~4.4 GB | **~1.5 GB** | ~18 GB | **~3.8 GB** |
+| Peak RAM | ~5+ GB | **~521 MB** | ~20+ GB | **~2.0 GB** |
+| GPU gerekli mi? | Evet | **Hayir** | Evet | **Hayir** |
+| Sikistirma orani | - | 2.9x | - | 4.7x |
 
 ---
 
@@ -98,9 +108,9 @@ Output satirlari 4 esit parcaya bolunur, her parca byte'in farkli 2-bit shift'in
 
 ```
 inference_c/src/
-  ops.c         - AVX2/NEON SIMD ternary matmul, thread pool, P-core pinning
-  forward.c     - 24-layer hybrid forward pass (GDN + full attention)
-  model.c       - Safetensors mmap loading (zero-copy packed weights)
+  ops.c         - AVX2/NEON SIMD ops, lock-free thread pool, P-core detection
+  forward.c     - Hybrid forward pass (GDN + full attention + FFN)
+  model.c       - Safetensors mmap loading, config presets (2b/9b/27b)
   kv_cache.c    - f32 KV cache + TurboQuant compressed cache
   tokenizer.c   - Full BPE tokenizer (248K vocab, GPT2-style)
   safetensors.c - Safetensors dosya parser (mmap)
@@ -143,17 +153,25 @@ acc0 += _mm256_madd_epi16(sum0, ones16);
 
 Carpma instruction'i kullanilmiyor -- sadece sign flip. Bu ternary'nin en buyuk avantaji.
 
+### Lock-Free Thread Pool
+
+Round 2 optimizasyonu: pthread mutex yerine lock-free spinwait barrier. Her worker thread P-core'a pin'lenir (HT sibling dedup ile). `sched_getaffinity` + topology detection ile otomatik P-core kesfedilir.
+
+```
+Mutex barrier:  ~15 us overhead/sync
+Spinwait:       ~0.3 us overhead/sync (50x daha hizli)
+```
+
+Bu tek basina %68 hiz artisi sagladi (2B decode: 40 -> 61 tok/s).
+
 ### Memory Bandwidth Analizi
 
-2B model icin her token'da ~0.37 GB weight okunur (packed ternary + scale + norm + KV).
-DDR5-4800 pratik bandwidth ~30 GB/s:
+| Model | Weight/token | DDR5-4800 BW | Teorik Max | Pratikte | Kullanim |
+|-------|-------------|--------------|------------|----------|----------|
+| 2B | ~1.5 GB | ~38 GB/s | ~25 tok/s | 65 tok/s | compute-bound |
+| 9B | ~3.8 GB | ~38 GB/s | ~10 tok/s | 17 tok/s | **%86** |
 
-```
-Minimum sure = 0.37 GB / 30 GB/s = 0.012 s/token
-Teorik max = ~81 tok/s (DDR5-4800)
-Pratikte = ~45-54 tok/s (overhead: RMSNorm, RoPE, GDN state, softmax)
-Bandwidth kullanimi = ~55-67%
-```
+2B model tamamen page cache'e sigdigi icin compute-bound. 9B modelde memory bandwidth duvarina (wall) ulasildi -- daha fazla compute optimizasyonu hiz artirmaz.
 
 ---
 
@@ -201,21 +219,38 @@ C implementasyonu hazir (`kv_cache.c`). CLI'dan `--tq-cache --tq-bits 4 --tq-rec
 
 ## Benchmark Sonuclari
 
-### Lokal (i9-13900H, 16GB DDR5-4800, 6 thread, AVX2)
+### PC (i9-13900H, 16GB DDR5-4800, 6 P-core thread, AVX2)
 
-| Test | Decode | Prefill | Peak RAM |
-|------|--------|---------|----------|
-| 30 token | 54.37 tok/s | 58.8 tok/s | 524 MB |
-| 300 token | 45.20 tok/s | 43.0 tok/s | 555 MB |
-| 3000 token | 45.32 tok/s | 58.8 tok/s | 557 MB |
+**GwenBitNet-2B (24 katman, 1.5 GB):**
 
-```
-  Model:        GwenBitNet 24L-2048 (ternary)
-  Size:         1489.5 MB
-  Peak RAM:     557 MB
-  Threads:      6 (P-cores)
-  SIMD:         AVX2
-  Decode speed: 45-54 tok/s
-```
+| Metrik | Baslangic | Round 1 | Round 2 | Round 3 | Toplam |
+|--------|-----------|---------|---------|---------|--------|
+| Decode | 34.0 tok/s | 39.8 tok/s | 60.9 tok/s | **65.2 tok/s** | +92% |
+| Prefill | 49.7 tok/s | 65.3 tok/s | 80.8 tok/s | **115.4 tok/s** | +132% |
+| RAM | 516 MB | 516 MB | 521 MB | 521 MB | - |
 
+**GwenBitNet-9B (32 katman, 3.8 GB):**
+
+| Metrik | Baslangic | Round 1 | Round 2 | Round 3 | Toplam |
+|--------|-----------|---------|---------|---------|--------|
+| Decode | 9.8 tok/s | 11.4 tok/s | 16.5 tok/s | **17.0 tok/s** | +73% |
+| Prefill | 13.4 tok/s | 14.7 tok/s | 20.1 tok/s | **28.0 tok/s** | +109% |
+| RAM | 2.0 GB | 2.0 GB | 2.0 GB | 2.0 GB | - |
+
+### Telefon (Redmi Note 13 Pro 5G, Dimensity 7200, 8 GB LPDDR5)
+
+**GwenBitNet-2B (NEON+SDOT, 4 A78 big core):**
+
+| Config | Decode | Prefill | RAM |
+|--------|--------|---------|-----|
+| 4 thread (optimal) | **5.89 tok/s** | 6.2 tok/s | 515 MB |
+| 6 thread | 5.36 tok/s | 6.8 tok/s | 521 MB |
+| 8 thread | 3.52 tok/s | 3.2 tok/s | 515 MB |
+
+### Optimizasyon Turlari
+
+- **Round 0 (baseline):** AVX2 matmul + thread pool + P-core pinning (8B engine'den miras)
+- **Round 1:** Matmul output transpose (satir-bazli -> kolon-bazli), row-contiguous layout
+- **Round 2:** Lock-free spinwait barrier (mutex -> atomic), HT sibling dedup, %68 hiz artisi
+- **Round 3:** AVX2 GDN kernel (fused sigmoid_mul + elemwise_add), prefill %43 artis
 

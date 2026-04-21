@@ -190,9 +190,31 @@ static int ocl_load(void) {
  */
 static int detect_p_cores(int *core_ids, int max_cores) {
 #ifdef __ANDROID__
-    (void)core_ids; (void)max_cores;
-    return 0;  /* Android: /sys cpufreq restricted or absent; let scheduler handle big.LITTLE */
-#endif
+    int ncpus = (int)sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpus <= 0 || ncpus > 64) ncpus = 8;
+    int *freqs = (int *)calloc(ncpus, sizeof(int));
+    int max_freq = 0;
+    for (int i = 0; i < ncpus; i++) {
+        char path[128];
+        snprintf(path, sizeof(path),
+                 "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", i);
+        FILE *f = fopen(path, "r");
+        if (f) {
+            if (fscanf(f, "%d", &freqs[i]) == 1) {
+                if (freqs[i] > max_freq) max_freq = freqs[i];
+            }
+            fclose(f);
+        }
+    }
+    if (max_freq == 0) { free(freqs); return 0; }
+    int threshold = (int)(max_freq * 0.85);
+    int n = 0;
+    for (int i = 0; i < ncpus && n < max_cores; i++) {
+        if (freqs[i] >= threshold) core_ids[n++] = i;
+    }
+    free(freqs);
+    return n;
+#else
     int ncpus = (int)sysconf(_SC_NPROCESSORS_ONLN);
     if (ncpus <= 0) ncpus = max_cores;
 
@@ -251,6 +273,7 @@ static int detect_p_cores(int *core_ids, int max_cores) {
 
     if (count == 0) return 0;  /* uniform CPU -- no pinning benefit */
     return count;
+#endif
 }
 
 static void pin_self_to_core(int core_id) {
@@ -648,18 +671,51 @@ static inline void matmul_4neurons(const int8_t *input_q, const uint8_t *packed_
     const int8x16_t ones = vdupq_n_s8(1);
 
     int k = 0;
-    const int K16 = K & ~15;
-    for (; k < K16; k += 16) {
+    const int K32 = K & ~31;
+    for (; k < K32; k += 32) {
+        uint8x16_t pa = vld1q_u8(packed_row + k);
+        uint8x16_t pb = vld1q_u8(packed_row + k + 16);
+        int8x16_t ia = vld1q_s8(input_q + k);
+        int8x16_t ib = vld1q_s8(input_q + k + 16);
+        int8x16_t t0a = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(pa, mask2)), ones);
+        int8x16_t t1a = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(pa, 2), mask2)), ones);
+        int8x16_t t2a = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(pa, 4), mask2)), ones);
+        int8x16_t t3a = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(pa, 6)), ones);
+        int8x16_t t0b = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(pb, mask2)), ones);
+        int8x16_t t1b = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(pb, 2), mask2)), ones);
+        int8x16_t t2b = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(pb, 4), mask2)), ones);
+        int8x16_t t3b = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(pb, 6)), ones);
+#if defined(__ARM_FEATURE_DOTPROD)
+        acc0 = vdotq_s32(vdotq_s32(acc0, ia, t0a), ib, t0b);
+        acc1 = vdotq_s32(vdotq_s32(acc1, ia, t1a), ib, t1b);
+        acc2 = vdotq_s32(vdotq_s32(acc2, ia, t2a), ib, t2b);
+        acc3 = vdotq_s32(vdotq_s32(acc3, ia, t3a), ib, t3b);
+#else
+        acc0 = vpadalq_s16(acc0, vmull_s8(vget_low_s8(ia), vget_low_s8(t0a)));
+        acc0 = vpadalq_s16(acc0, vmull_high_s8(ia, t0a));
+        acc0 = vpadalq_s16(acc0, vmull_s8(vget_low_s8(ib), vget_low_s8(t0b)));
+        acc0 = vpadalq_s16(acc0, vmull_high_s8(ib, t0b));
+        acc1 = vpadalq_s16(acc1, vmull_s8(vget_low_s8(ia), vget_low_s8(t1a)));
+        acc1 = vpadalq_s16(acc1, vmull_high_s8(ia, t1a));
+        acc1 = vpadalq_s16(acc1, vmull_s8(vget_low_s8(ib), vget_low_s8(t1b)));
+        acc1 = vpadalq_s16(acc1, vmull_high_s8(ib, t1b));
+        acc2 = vpadalq_s16(acc2, vmull_s8(vget_low_s8(ia), vget_low_s8(t2a)));
+        acc2 = vpadalq_s16(acc2, vmull_high_s8(ia, t2a));
+        acc2 = vpadalq_s16(acc2, vmull_s8(vget_low_s8(ib), vget_low_s8(t2b)));
+        acc2 = vpadalq_s16(acc2, vmull_high_s8(ib, t2b));
+        acc3 = vpadalq_s16(acc3, vmull_s8(vget_low_s8(ia), vget_low_s8(t3a)));
+        acc3 = vpadalq_s16(acc3, vmull_high_s8(ia, t3a));
+        acc3 = vpadalq_s16(acc3, vmull_s8(vget_low_s8(ib), vget_low_s8(t3b)));
+        acc3 = vpadalq_s16(acc3, vmull_high_s8(ib, t3b));
+#endif
+    }
+    for (; k + 16 <= K; k += 16) {
         uint8x16_t packed = vld1q_u8(packed_row + k);
         int8x16_t inp = vld1q_s8(input_q + k);
-
-        /* Extract 4 ternary planes: {0,1,2} -> {-1,0,+1} */
         int8x16_t t0 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(packed, mask2)), ones);
         int8x16_t t1 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(packed, 2), mask2)), ones);
         int8x16_t t2 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(packed, 4), mask2)), ones);
         int8x16_t t3 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(packed, 6)), ones);
-
-        /* Accumulate: SDOT (single instruction) or vmull fallback */
 #if defined(__ARM_FEATURE_DOTPROD)
         acc0 = vdotq_s32(acc0, inp, t0);
         acc1 = vdotq_s32(acc1, inp, t1);
@@ -738,6 +794,8 @@ static void matmul_pool_fn(void *arg, int thread_id, int num_threads) {
             __builtin_prefetch(next + 64, 0, 1);
             __builtin_prefetch(next + 128, 0, 1);
             __builtin_prefetch(next + 192, 0, 1);
+            __builtin_prefetch(next + 256, 0, 1);
+            __builtin_prefetch(next + 320, 0, 1);
         }
         const uint8_t *w_row = t->weight_packed + (size_t)pr * t->K;
         float out4[4];
