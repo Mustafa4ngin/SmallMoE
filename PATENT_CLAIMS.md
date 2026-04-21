@@ -234,21 +234,3 @@ v6: P-core pin + LTO + fuse        0.056 s/token  17.9   tok/s    638x
 | RAM gereksinimi | ~20 GB | **~5.4 GB** |
 | GPU gerekli mi? | Evet | **Hayır** |
 | Telefonda çalışır mı? | Hayır | **Evet** |
-
----
-
-## Patent Avukatına Notlar
-
-1. **"Dahil ancak bunlarla sınırlı olmamak üzere" ifadesi:** ABD'de kabul görür, Avrupa'da daha kısıtlı yorumlanabilir. Türkiye genelde ABD'ye yakın ama avukat doğrulamalı.
-
-2. **Non-obvious kanıtı:** 638x hız artışı, %93 bandwidth kullanımı. Mevcut araçlar (llama.cpp, bitnet.cpp) bu modeli hiç çalıştıramıyor.
-
-3. **Mevcut tekniklerden farkı:** Bireysel teknikler (SIMD, mmap, thread pool) bilinen. Ama spesifik kombinasyonları ve ternary LLM inference'a uygulanması yeni. Hiçbir mevcut sistem 8B ternary modeli telefonda çalıştıramıyor.
-
-4. **Kanıt kaynakları:** Git commit geçmişi, v1→v6 optimizasyon adımları, benchmark logları, çalışan kaynak kod.
-
-5. **Acil uyarı:** GitHub repo public ise, başvuru tarihinden önce yayın sayılır. Grace period: TR — yok, US — 12 ay, EP — yok. Başvuruyu en kısa sürede yapın.
-
-6. **PCT başvurusu:** Uluslararası koruma için PCT (Patent Cooperation Treaty) düşünülmeli. Tek başvuruyla 150+ ülkede koruma başlatılabilir.
-
-7. **Talep dili:** Bu taslak Türkçe hazırlanmıştır. PCT/US başvurusu için İngilizce'ye profesyonel çeviri gereklidir. Teknik terimlerin çevirisinde patent çevirmeni kullanılmalıdır.
