@@ -177,9 +177,7 @@ static void gdn_layer_forward(Layer *layer, const Config *cfg,
 
     /* Residual: output = input + gdn_output */
     for (int s = 0; s < seq_len; s++) {
-        for (int j = 0; j < h; j++) {
-            output[s * h + j] += input[s * h + j];
-        }
+        elemwise_add(input + s * h, output + s * h, output + s * h, h);
     }
 
     /* FFN (all layers have FFN, including GDN layers) */
@@ -323,9 +321,7 @@ static void full_attn_layer_forward(Layer *layer, const Config *cfg,
         for (int s = 0; s < seq_len; s++) {
             float *ao = attn_out + s * actual_q_dim;
             float *g = Q + s * q_proj_out + actual_q_dim; /* gate part */
-            for (int j = 0; j < actual_q_dim; j++) {
-                ao[j] *= 1.0f / (1.0f + expf(-g[j]));
-            }
+            sigmoid_mul_inplace(ao, g, actual_q_dim);
         }
     }
 

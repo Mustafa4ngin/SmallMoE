@@ -1010,7 +1010,27 @@ void silu_mul(
     float       *output,
     int          size
 ) {
-#ifdef USE_NEON
+#ifdef USE_AVX2
+    /* Use exact expf() for bit-exact results, AVX2 for surrounding arithmetic */
+    int i = 0;
+    const __m256 vone = _mm256_set1_ps(1.0f);
+    for (; i + 8 <= size; i += 8) {
+        float e[8];
+        e[0] = expf(-gate[i+0]); e[1] = expf(-gate[i+1]);
+        e[2] = expf(-gate[i+2]); e[3] = expf(-gate[i+3]);
+        e[4] = expf(-gate[i+4]); e[5] = expf(-gate[i+5]);
+        e[6] = expf(-gate[i+6]); e[7] = expf(-gate[i+7]);
+        __m256 vg = _mm256_loadu_ps(gate + i);
+        __m256 vu = _mm256_loadu_ps(up + i);
+        __m256 vexp = _mm256_loadu_ps(e);
+        __m256 vsig = _mm256_div_ps(vone, _mm256_add_ps(vone, vexp));
+        _mm256_storeu_ps(output + i, _mm256_mul_ps(_mm256_mul_ps(vg, vsig), vu));
+    }
+    for (; i < size; i++) {
+        float x = gate[i];
+        output[i] = (x / (1.0f + expf(-x))) * up[i];
+    }
+#elif defined(USE_NEON)
     float32x4_t vone = vdupq_n_f32(1.0f);
     int i = 0;
     for (; i + 4 <= size; i += 4) {
@@ -1058,7 +1078,14 @@ void elemwise_add(
     float       *c,
     int          size
 ) {
-#ifdef USE_NEON
+#ifdef USE_AVX2
+    int i = 0;
+    for (; i + 8 <= size; i += 8) {
+        _mm256_storeu_ps(c + i, _mm256_add_ps(_mm256_loadu_ps(a + i),
+                                               _mm256_loadu_ps(b + i)));
+    }
+    for (; i < size; i++) c[i] = a[i] + b[i];
+#elif defined(USE_NEON)
     int i = 0;
     for (; i + 4 <= size; i += 4) {
         vst1q_f32(c + i, vaddq_f32(vld1q_f32(a + i), vld1q_f32(b + i)));
@@ -1067,6 +1094,53 @@ void elemwise_add(
 #else
     for (int i = 0; i < size; i++) {
         c[i] = a[i] + b[i];
+    }
+#endif
+}
+
+void sigmoid_mul_inplace(
+    float       *data,
+    const float *gate,
+    int          size
+) {
+#ifdef USE_AVX2
+    /* Use exact expf() for bit-exact results, AVX2 for surrounding arithmetic */
+    const __m256 vone = _mm256_set1_ps(1.0f);
+    int i = 0;
+    for (; i + 8 <= size; i += 8) {
+        float e[8];
+        e[0] = expf(-gate[i+0]); e[1] = expf(-gate[i+1]);
+        e[2] = expf(-gate[i+2]); e[3] = expf(-gate[i+3]);
+        e[4] = expf(-gate[i+4]); e[5] = expf(-gate[i+5]);
+        e[6] = expf(-gate[i+6]); e[7] = expf(-gate[i+7]);
+        __m256 vd = _mm256_loadu_ps(data + i);
+        __m256 vexp = _mm256_loadu_ps(e);
+        __m256 vsig = _mm256_div_ps(vone, _mm256_add_ps(vone, vexp));
+        _mm256_storeu_ps(data + i, _mm256_mul_ps(vd, vsig));
+    }
+    for (; i < size; i++) {
+        data[i] *= 1.0f / (1.0f + expf(-gate[i]));
+    }
+#elif defined(USE_NEON)
+    int i = 0;
+    for (; i + 4 <= size; i += 4) {
+        float32x4_t vd = vld1q_f32(data + i);
+        float32x4_t vg = vld1q_f32(gate + i);
+        float e[4];
+        e[0] = expf(-vgetq_lane_f32(vg, 0));
+        e[1] = expf(-vgetq_lane_f32(vg, 1));
+        e[2] = expf(-vgetq_lane_f32(vg, 2));
+        e[3] = expf(-vgetq_lane_f32(vg, 3));
+        float32x4_t vexp = vld1q_f32(e);
+        float32x4_t vsig = vdivq_f32(vdupq_n_f32(1.0f), vaddq_f32(vdupq_n_f32(1.0f), vexp));
+        vst1q_f32(data + i, vmulq_f32(vd, vsig));
+    }
+    for (; i < size; i++) {
+        data[i] *= 1.0f / (1.0f + expf(-gate[i]));
+    }
+#else
+    for (int i = 0; i < size; i++) {
+        data[i] *= 1.0f / (1.0f + expf(-gate[i]));
     }
 #endif
 }
@@ -1522,29 +1596,180 @@ static void gdn_recur_pool_fn(void *arg, int tid, int nthreads) {
         const float *vh = t->v_s + h * D;
         const float *qh = t->q_s + ki * D;
 
+        /* State decay: S *= g */
+#ifdef USE_AVX2
+        {
+            __m256 vg = _mm256_set1_ps(g);
+            int i = 0;
+            for (; i + 8 <= t->state_stride; i += 8) {
+                __m256 vs = _mm256_loadu_ps(S + i);
+                _mm256_storeu_ps(S + i, _mm256_mul_ps(vs, vg));
+            }
+            for (; i < t->state_stride; i++) S[i] *= g;
+        }
+#elif defined(USE_NEON)
+        {
+            float32x4_t vg = vdupq_n_f32(g);
+            int i = 0;
+            for (; i + 4 <= t->state_stride; i += 4) {
+                float32x4_t vs = vld1q_f32(S + i);
+                vst1q_f32(S + i, vmulq_f32(vs, vg));
+            }
+            for (; i < t->state_stride; i++) S[i] *= g;
+        }
+#else
         for (int i = 0; i < t->state_stride; i++) S[i] *= g;
+#endif
 
+        /* kv_mem = S @ k (matrix-vector: each row of S dot k) */
         float kv_mem[256];
+#ifdef USE_AVX2
+        for (int i = 0; i < D; i++) {
+            const float *Si = S + i * D;
+            __m256 vsum = _mm256_setzero_ps();
+            int j = 0;
+            for (; j + 8 <= D; j += 8) {
+                vsum = _mm256_fmadd_ps(_mm256_loadu_ps(Si + j),
+                                       _mm256_loadu_ps(kp + j), vsum);
+            }
+            __m128 hi = _mm256_extractf128_ps(vsum, 1);
+            __m128 lo = _mm256_castps256_ps128(vsum);
+            __m128 s4 = _mm_add_ps(hi, lo);
+            s4 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+            s4 = _mm_add_ss(s4, _mm_shuffle_ps(s4, s4, 1));
+            float sum = _mm_cvtss_f32(s4);
+            for (; j < D; j++) sum += Si[j] * kp[j];
+            kv_mem[i] = sum;
+        }
+#elif defined(USE_NEON)
+        for (int i = 0; i < D; i++) {
+            const float *Si = S + i * D;
+            float32x4_t vsum = vdupq_n_f32(0.0f);
+            int j = 0;
+            for (; j + 4 <= D; j += 4)
+                vsum = vmlaq_f32(vsum, vld1q_f32(Si + j), vld1q_f32(kp + j));
+            kv_mem[i] = vaddvq_f32(vsum);
+            for (; j < D; j++) kv_mem[i] += Si[j] * kp[j];
+        }
+#else
         for (int i = 0; i < D; i++) {
             float sum = 0.0f;
             for (int j = 0; j < D; j++) sum += S[i * D + j] * kp[j];
             kv_mem[i] = sum;
         }
+#endif
 
+        /* State update: S += outer(k*beta, v - kv_mem) */
+#ifdef USE_AVX2
+        {
+            __m256 vkvm[32]; /* D/8 vectors for (v - kv_mem), max D=256 */
+            int j = 0;
+            for (; j + 8 <= D; j += 8) {
+                vkvm[j / 8] = _mm256_sub_ps(_mm256_loadu_ps(vh + j),
+                                             _mm256_loadu_ps(kv_mem + j));
+            }
+            __m256 vbeta = _mm256_set1_ps(beta);
+            for (int i = 0; i < D; i++) {
+                __m256 vds = _mm256_mul_ps(_mm256_set1_ps(kp[i]), vbeta);
+                float *Si = S + i * D;
+                int jj = 0;
+                for (; jj + 8 <= D; jj += 8) {
+                    __m256 vs = _mm256_loadu_ps(Si + jj);
+                    _mm256_storeu_ps(Si + jj, _mm256_fmadd_ps(vds, vkvm[jj / 8], vs));
+                }
+                float ds_s = kp[i] * beta;
+                for (; jj < D; jj++) Si[jj] += ds_s * (vh[jj] - kv_mem[jj]);
+            }
+        }
+#elif defined(USE_NEON)
+        {
+            float diff_buf[256];
+            int j = 0;
+            for (; j + 4 <= D; j += 4) {
+                vst1q_f32(diff_buf + j,
+                    vsubq_f32(vld1q_f32(vh + j), vld1q_f32(kv_mem + j)));
+            }
+            for (; j < D; j++) diff_buf[j] = vh[j] - kv_mem[j];
+            for (int i = 0; i < D; i++) {
+                float32x4_t vds = vdupq_n_f32(kp[i] * beta);
+                float *Si = S + i * D;
+                int jj = 0;
+                for (; jj + 4 <= D; jj += 4) {
+                    vst1q_f32(Si + jj,
+                        vmlaq_f32(vld1q_f32(Si + jj), vds, vld1q_f32(diff_buf + jj)));
+                }
+                float ds_s = kp[i] * beta;
+                for (; jj < D; jj++) Si[jj] += ds_s * diff_buf[jj];
+            }
+        }
+#else
         for (int i = 0; i < D; i++) {
             float ds = kp[i] * beta;
             for (int j = 0; j < D; j++) {
                 S[i * D + j] += ds * (vh[j] - kv_mem[j]);
             }
         }
+#endif
 
+        /* Output: o = (q^T @ S) / sqrt(D) -- row-wise accumulation (cache-friendly) */
         float *oh = t->out_s + h * D;
         float inv_sqrt_d = 1.0f / sqrtf((float)D);
-        for (int j = 0; j < D; j++) {
-            float sum = 0.0f;
-            for (int i = 0; i < D; i++) sum += qh[i] * S[i * D + j];
-            oh[j] = sum * inv_sqrt_d;
+#ifdef USE_AVX2
+        {
+            /* Zero output */
+            int j = 0;
+            for (; j + 8 <= D; j += 8)
+                _mm256_storeu_ps(oh + j, _mm256_setzero_ps());
+            for (; j < D; j++) oh[j] = 0.0f;
+            /* Accumulate: oh += q[i] * S[i,:] */
+            for (int i = 0; i < D; i++) {
+                __m256 vqi = _mm256_set1_ps(qh[i]);
+                const float *Si = S + i * D;
+                j = 0;
+                for (; j + 8 <= D; j += 8) {
+                    __m256 vo = _mm256_loadu_ps(oh + j);
+                    _mm256_storeu_ps(oh + j, _mm256_fmadd_ps(vqi, _mm256_loadu_ps(Si + j), vo));
+                }
+                for (; j < D; j++) oh[j] += qh[i] * Si[j];
+            }
+            /* Scale by inv_sqrt_d */
+            __m256 vscale = _mm256_set1_ps(inv_sqrt_d);
+            j = 0;
+            for (; j + 8 <= D; j += 8) {
+                _mm256_storeu_ps(oh + j, _mm256_mul_ps(_mm256_loadu_ps(oh + j), vscale));
+            }
+            for (; j < D; j++) oh[j] *= inv_sqrt_d;
         }
+#elif defined(USE_NEON)
+        {
+            int j = 0;
+            for (; j + 4 <= D; j += 4)
+                vst1q_f32(oh + j, vdupq_n_f32(0.0f));
+            for (; j < D; j++) oh[j] = 0.0f;
+            for (int i = 0; i < D; i++) {
+                float32x4_t vqi = vdupq_n_f32(qh[i]);
+                const float *Si = S + i * D;
+                j = 0;
+                for (; j + 4 <= D; j += 4) {
+                    vst1q_f32(oh + j,
+                        vmlaq_f32(vld1q_f32(oh + j), vqi, vld1q_f32(Si + j)));
+                }
+                for (; j < D; j++) oh[j] += qh[i] * Si[j];
+            }
+            float32x4_t vscale = vdupq_n_f32(inv_sqrt_d);
+            j = 0;
+            for (; j + 4 <= D; j += 4)
+                vst1q_f32(oh + j, vmulq_f32(vld1q_f32(oh + j), vscale));
+            for (; j < D; j++) oh[j] *= inv_sqrt_d;
+        }
+#else
+        memset(oh, 0, D * sizeof(float));
+        for (int i = 0; i < D; i++) {
+            float qi = qh[i];
+            for (int j = 0; j < D; j++) oh[j] += qi * S[i * D + j];
+        }
+        for (int j = 0; j < D; j++) oh[j] *= inv_sqrt_d;
+#endif
 
         if (t->gdn->norm.weight) {
             rms_norm_inplace(oh, t->gdn->norm.weight, D, 1e-6f);
@@ -1692,10 +1917,7 @@ int gated_delta_net_forward(const float *x, struct GatedDeltaNetLayer *gdn,
 
         /* z-gate: output = recurrence_output * sigmoid(z) */
         const float *z_s = z_buf + s * hidden_size;
-        for (int j = 0; j < hidden_size; j++) {
-            float sig = 1.0f / (1.0f + expf(-z_s[j]));
-            out_s[j] *= sig;
-        }
+        sigmoid_mul_inplace(out_s, z_s, hidden_size);
 
         /* out_proj: [hidden] -> [hidden] */
         gdn_matmul(out_s, &gdn->out_proj, tmp, 1, hidden_size, hidden_size);

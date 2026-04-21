@@ -164,6 +164,13 @@ void elemwise_add(
     int          size
 );
 
+/* Sigmoid-gated multiply: data[i] *= sigmoid(gate[i]) */
+void sigmoid_mul_inplace(
+    float       *data,
+    const float *gate,
+    int          size
+);
+
 /* BF16 -> float vector conversion (NEON-accelerated on AArch64) */
 void bf16_to_float_vec(const uint16_t *src, float *dst, int n);
 

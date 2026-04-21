@@ -12,7 +12,7 @@
 
 Bu buluş, ternary ({-1, 0, +1}) ağırlıklara sahip büyük dil modellerinin (LLM), grafik işlem birimi (GPU) gerektirmeden, yalnızca genel amaçlı merkezi işlem birimi (CPU) kullanılarak mobil telefon, tablet ve masaüstü bilgisayar gibi kaynak-kısıtlı cihazlarda gerçek zamanlı olarak çalıştırılmasını sağlayan bir yöntem ve sistem tanımlar.
 
-Buluş, farklı boyut ve mimarideki ternary dil modellerini (1B-10B+ parametre aralığında) orijinal bf16 hallerinin ~1/10'u boyutunda, GPU gerektirmeksizin CPU üzerinde gerçek zamanlı çalıştıran entegre bir çıkarım (inference) pipeline'ı sunar. Yöntem, hem standart Transformer mimarilerinde (full attention) hem de hibrit mimarilerde (linear attention + full attention) uygulanabilirliğini kanıtlamıştır. Referans implementasyonlarda, 2B parametreli hibrit modelde 45-54 tok/s, 8B parametreli tam-attention modelde 17.9 tok/s hız elde edilmiştir.
+Buluş, farklı boyut ve mimarideki ternary dil modellerini (1B-10B+ parametre aralığında) orijinal bf16 hallerinin ~1/10'u boyutunda, GPU gerektirmeksizin CPU üzerinde gerçek zamanlı çalıştıran entegre bir çıkarım (inference) pipeline'ı sunar. Yöntem, hem standart Transformer mimarilerinde (full attention) hem de hibrit mimarilerde (linear attention + full attention) uygulanabilirliğini kanıtlamıştır. Referans implementasyonlarda, 2B parametreli hibrit modelde 65 tok/s, 9B parametreli hibrit modelde 17 tok/s (DDR5 bant genişliğinin %86'sı), 8B parametreli tam-attention modelde 17.9 tok/s hız elde edilmiştir.
 
 ---
 
@@ -65,7 +65,9 @@ Ternary ağırlıklı ({-1, 0, +1}) bir yapay sinir ağı modelinin, grafik işl
 
 **(d)** Yeni görevlerin, iş parçacığı oluşturma/sonlandırma maliyeti olmaksızın, bir nesil sayacı (generation counter) veya eşdeğer senkronizasyon mekanizması aracılığıyla dağıtılması;
 
-**(e)** İş parçacıklarının, düşük güç tüketimli bekleme döngüsü (spin-wait) ile görev beklemesi ve görev geldiğinde mikrosaniye-altı gecikmeyle başlatılması.
+**(e)** İş parçacıklarının, düşük güç tüketimli bekleme döngüsü (spin-wait) ile görev beklemesi ve görev geldiğinde mikrosaniye-altı gecikmeyle başlatılması; söz konusu bekleme döngüsünün, belirli bir tekrar eşiği aşıldığında (örneğin 256 döngü) işlemci talimatı (yield, pause) veya işletim sistemi çağrısı ile güç tüketimini azaltan bir geri-çekilme (backoff) mekanizması içermesi;
+
+**(f)** Eş-zamanlı çoklu iş parçacığı (Hyper-Threading / SMT) destekleyen işlemcilerde, aynı fiziksel çekirdeği paylaşan mantıksal çekirdeklerin (sibling threads) donanım topoloji bilgisi (core_id, thread_siblings veya eşdeğer) kullanılarak tespit edilmesi ve her fiziksel çekirdekten yalnızca bir mantıksal çekirdeğe iş parçacığı atanması suretiyle, eş-zamanlı çoklu iş parçacığı kaynaklı önbellek ve boru hattı çekişmesinin ortadan kaldırılması.
 
 ---
 
@@ -109,13 +111,25 @@ Büyük yapay sinir ağı modellerinin sınırlı bellekli cihazlarda çalışt�
 
 **Talep 10.** Talep 1'e bağımlı olup, yöntemin ayrıca, anahtar-değer (key-value) önbelleğindeki geçmiş token bilgilerinin, norma göre normalizasyon, ortogonal rotasyon ve skaler kuantizasyon adımlarıyla sıkıştırıldığı ve son N tokenın sıkıştırılmadan tam hassasiyette tutulduğu bir hibrit önbellek yönetimi içerdiği yöntem.
 
+**Talep 10a.** Talep 1'e bağımlı olup, yöntemin, modelin doğrusal dikkat (linear attention) katmanlarındaki yinelemeli durum güncelleme (recurrent state update) hesaplamalarının vektör talimatları (SIMD) kullanılarak hızlandırıldığı; burada:
+
+  (i) durum bozunması (state decay) işleminin, durum matrisinin her satırının bir bozunma katsayısı vektörü ile eleman-bazlı çarpılması yoluyla gerçekleştirildiği;
+
+  (ii) anahtar-değer bellek hesaplamasının (kv_mem), sorgu vektörü ile durum matrisi arasındaki iç çarpımın birleşik çarpma-toplama (fused multiply-add, FMA) talimatları ile gerçekleştirildiği;
+
+  (iii) çıkış hesaplamasının, sütun-bazlı (column-wise) erişim yerine satır-bazlı (row-wise) erişim düzenine dönüştürülerek önbellek isabet oranının artırıldığı
+
+yöntem.
+
 ---
 
 ### Talep 2'ye Bağımlı Talepler
 
 **Talep 11.** Talep 2'ye bağımlı olup, adım (a)'daki çekirdek performans tespitinin, işletim sistemi tarafından raporlanan maksimum çekirdek frekanslarının karşılaştırılması yoluyla yapıldığı ve belirli bir eşik değerinin (%90-99 arası) üzerindeki çekirdeklerin yüksek performanslı olarak sınıflandırıldığı yöntem.
 
-**Talep 12.** Talep 2'ye bağımlı olup, adım (d)'deki nesil sayacının atomik tamsayı (atomic integer) olarak gerçekleştirildiği ve iş parçacıklarının sayaç değişimini tespit ederek yeni göreve geçiş yaptığı yöntem.
+**Talep 12.** Talep 2'ye bağımlı olup, adım (d)'deki nesil sayacının atomik tamsayı (atomic integer) olarak gerçekleştirildiği ve iş parçacıklarının sayaç değişimini tespit ederek yeni göreve geçiş yaptığı; söz konusu mekanizmanın kilit tabanlı (mutex/lock) senkronizasyon kullanmaksızın, yalnızca atomik okuma-yazma ve bellek bariyerleri ile gerçekleştirildiği (lock-free) yöntem.
+
+**Talep 12a.** Talep 2'ye bağımlı olup, adım (f)'deki HT sibling tespitinin, işletim sistemi tarafından sağlanan topoloji bilgisinden (sysfs core_id, cpuid, veya eşdeğer arayüz) elde edilen fiziksel çekirdek numaralarının karşılaştırılması yoluyla gerçekleştirildiği yöntem.
 
 ---
 
@@ -184,17 +198,19 @@ içeren sistem.
 
 ```
 Talep 1 (Ana yöntem — ternary çıkarım)              ← EN KRİTİK
-├── Talep 4  (4-per-byte paketleme)
-├── Talep 5  (SIMD vektör talimatları)
-│   └── Talep 6  (SIMD alt-adımları)
-├── Talep 7  (çoklu nöron per okuma)
-├── Talep 8  (per-linear normalizasyon)
-├── Talep 9  (fused operations)
-└── Talep 10 (hibrit KV cache)
+├── Talep 4   (4-per-byte paketleme)
+├── Talep 5   (SIMD vektör talimatları)
+│   └── Talep 6   (SIMD alt-adımları)
+├── Talep 7   (çoklu nöron per okuma)
+├── Talep 8   (per-linear normalizasyon)
+├── Talep 9   (fused operations)
+├── Talep 10  (hibrit KV cache)
+└── Talep 10a (SIMD linear attention recurrence)     ← YENİ
 
 Talep 2 (Thread yönetimi)                            ← GÜÇLÜ
-├── Talep 11 (frekans-bazlı çekirdek tespiti)
-└── Talep 12 (atomic generation counter)
+├── Talep 11  (frekans-bazlı çekirdek tespiti)
+├── Talep 12  (lock-free atomic generation counter)
+└── Talep 12a (HT sibling dedup)                     ← YENİ
 
 Talep 3 (Bellek yönetimi)                            ← GÜÇLÜ
 └── Talep 13 (seçici format dönüşümü)
@@ -211,7 +227,7 @@ Talep 16 (Entegre pipeline)                          ← YEDEK KORUMA
 
 ### Performans Geçmişi (Non-Obvious Kanıtı)
 
-8B model (Qwen3-8B-BitNet, full attention, 36 katman) ile optimizasyon adimlari:
+8B model (Qwen3-8B-BitNet, full attention, 36 katman) ile ilk optimizasyon adimlari:
 
 ```
 v1: Naive scalar                  36.00  s/token   0.028 tok/s      1x
@@ -222,13 +238,34 @@ v5: AVX2 maddubs                   0.093 s/token  10.7   tok/s    385x
 v6: P-core pin + LTO + fuse        0.056 s/token  17.9   tok/s    638x
 ```
 
+Hibrit model (GwenBitNet-2B, GDN + Full Attn) ile 3 tur optimizasyon:
+
+```
+Round 0 (baseline):     34.0 tok/s decode,  50  tok/s prefill    1x
+Round 1 (matmul opt):   40.0 tok/s decode,  65  tok/s prefill    1.17x
+Round 2 (lock-free):    61.0 tok/s decode,  81  tok/s prefill    1.79x
+Round 3 (AVX2 GDN):     65.0 tok/s decode,  115 tok/s prefill    1.91x
+```
+
+9B hibrit model (GwenBitNet-9B, GDN + Full Attn, 32 katman):
+
+```
+Round 0 (baseline):      9.8 tok/s decode,  13.4 tok/s prefill    1x
+Round 1 (matmul opt):    11.4 tok/s decode,  14.7 tok/s prefill    1.16x
+Round 2 (lock-free):     16.5 tok/s decode,  20.1 tok/s prefill    1.68x
+Round 3 (AVX2 GDN):      17.0 tok/s decode,  28.0 tok/s prefill    1.73x
+```
+
+9B modelde DDR5-4800 bant genisliginin %86'si kullanilmakta olup, donanim limiti (memory bandwidth wall) duvarina ulasilmistir.
+
 ### Benchmark Sonuclari
 
 Ayni yontem, farkli model boyutlari ve mimarilerde (i9-13900H, 6 P-core, DDR5-4800):
 
 | Model | Mimari | Parametre | Model Boyutu | Decode Hizi | Peak RAM |
 |-------|--------|-----------|-------------|-------------|----------|
-| GwenBitNet-2B | Hybrid (GDN + Full Attn, 24L) | ~2.2B | 1.5 GB | **45-54 tok/s** | 555 MB |
+| GwenBitNet-2B | Hybrid (GDN + Full Attn, 24L) | ~2.2B | 1.5 GB | **65 tok/s** | 521 MB |
+| GwenBitNet-9B | Hybrid (GDN + Full Attn, 32L) | ~9.2B | 3.8 GB | **17 tok/s** | 2.0 GB |
 | GwenBitNet-8B | Full Attention (36L) | ~8.2B | 3.1 GB | **17.9 tok/s** | 5.4 GB |
 
 ### Boyut Karsilastirmasi (Genel)
@@ -240,7 +277,8 @@ Ayni yontem, farkli model boyutlari ve mimarilerde (i9-13900H, 6 P-core, DDR5-48
 | GPU gerekli mi? | Evet (pratik) | **Hayir** | -- |
 | Telefonda calisir mi? | Hayir | **Evet** | -- |
 
-Ornek: 2B model (bf16: ~4.2 GB, GPU) -> ternary: 1.5 GB, CPU-only, 555 MB RAM, 45+ tok/s.
+Ornek: 2B model (bf16: ~4.2 GB, GPU) -> ternary: 1.5 GB, CPU-only, 521 MB RAM, 65 tok/s.
+Ornek: 9B model (bf16: ~18 GB, GPU) -> ternary: 3.8 GB, CPU-only, 2.0 GB RAM, 17 tok/s.
 Ornek: 8B model (bf16: ~16.4 GB, GPU) -> ternary: 3.1 GB, CPU-only, 5.4 GB RAM, 17.9 tok/s.
 
 ---
@@ -249,9 +287,9 @@ Ornek: 8B model (bf16: ~16.4 GB, GPU) -> ternary: 3.1 GB, CPU-only, 5.4 GB RAM, 
 
 1. **"Dahil ancak bunlarla sınırlı olmamak üzere" ifadesi:** ABD'de kabul görür, Avrupa'da daha kısıtlı yorumlanabilir. Türkiye genelde ABD'ye yakın ama avukat doğrulamalı.
 
-2. **Non-obvious kanıtı:** 638x hız artışı (8B), 45+ tok/s (2B). Mevcut araçlar (llama.cpp, bitnet.cpp) bu modelleri hiç çalıştıramıyor (hybrid GDN mimarisi, farklı pack layout, per-linear RMSNorm).
+2. **Non-obvious kanıtı:** 638x hız artışı (8B), 65 tok/s (2B), 17 tok/s (9B, DDR5 %86 utilization). Mevcut araçlar (llama.cpp, bitnet.cpp) bu modelleri hiç çalıştıramıyor (hybrid GDN mimarisi, farklı pack layout, per-linear RMSNorm). Lock-free spinwait pool + HT sibling dedup kombinasyonu tek başına %68 hız artışı sağladı.
 
-3. **Mevcut tekniklerden farkı:** Bireysel teknikler (SIMD, mmap, thread pool) bilinen. Ama spesifik kombinasyonları ve ternary LLM inference'a uygulanması yeni. Yöntem birden fazla model boyutu (2B-8B) ve mimaride (full attention, hybrid GDN+attention) uygulanabilirliğini kanıtlamış durumda.
+3. **Mevcut tekniklerden farkı:** Bireysel teknikler (SIMD, mmap, thread pool) bilinen. Ama spesifik kombinasyonları ve ternary LLM inference'a uygulanması yeni. Yöntem birden fazla model boyutu (2B-9B) ve mimaride (full attention, hybrid GDN+attention) uygulanabilirliğini kanıtlamış durumda. Özellikle GDN recurrence'ın SIMD ile vektörleştirilmesi ve satır-bazlı çıkış transpose'u tamamen yeni.
 
 4. **Kanıt kaynakları:** Git commit geçmişi, v1→v6 optimizasyon adımları, benchmark logları, çalışan kaynak kod.
 
