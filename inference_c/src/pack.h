@@ -37,4 +37,25 @@ static inline void unpack_ternary_byte_inline(uint8_t byte, int8_t out[4]) {
 
 uint8_t pack_ternary_byte(const int8_t in[4]);
 
+/* ============================================================================
+ * Base-5 packing: 5 ternary values per byte
+ * ============================================================================
+ * byte = v0 + v1*3 + v2*9 + v3*27 + v4*81
+ * where each vi maps: {-1,0,+1} -> {0,1,2}
+ * Range: 0..242, fits in uint8.
+ *
+ * Decode via pre-computed LUT (243 entries x 5 values = 1215 bytes, L1 cache).
+ */
+
+/* LUT: BASE5_LUT[byte][i] = ternary value {-1,0,+1} for position i (0..4) */
+extern int8_t BASE5_LUT[243][5];
+
+/* Call once at startup to populate the LUT */
+void base5_init_lut(void);
+
+/* Inline base-5 unpack via LUT (for hot loops) */
+static inline const int8_t *base5_decode(uint8_t byte) {
+    return BASE5_LUT[byte];
+}
+
 #endif /* PACK_H */
