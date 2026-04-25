@@ -29,9 +29,13 @@ models/
 
 # C build artifacts
 inference_c/gwen
+inference_c/gwen-arm64
+inference_c/gwen_asan
 inference_c/bench
 inference_c/bench_*
+inference_c/bench-arm64*
 inference_c/test_tok
+inference_c/test_gdn
 inference_c/src/*.o
 *.gcda
 *.gcno
@@ -44,6 +48,7 @@ Thumbs.db
 logs/
 wandb/
 *.log
+wget-log*
 
 # Jupyter
 .ipynb_checkpoints/
