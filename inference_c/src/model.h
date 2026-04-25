@@ -1,5 +1,5 @@
 /*
- * model.h -- Qwen3.5-2B GwenBitNet C inference engine
+ * model.h -- UmAI C inference engine
  *
  * Struct definitions for model, config, layers, and weights.
  * All weights are stored in packed format (uint8 for ternary).

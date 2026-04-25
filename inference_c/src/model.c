@@ -1,5 +1,5 @@
 /*
- * model.c -- Qwen3.5-2B GwenBitNet C inference engine
+ * model.c -- UmAI C inference engine
  *
  * Model loading from safetensors → Model struct.
  * Maps tensor names to struct fields.

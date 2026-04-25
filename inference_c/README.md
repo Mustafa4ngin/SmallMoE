@@ -1,4 +1,4 @@
-# GwenBitNet C Inference Engine
+# UmAI C Inference Engine
 
 Qwen3.5 ternary (1.58-bit) modeller icin sifirdan yazilmis pure C inference engine. Harici bagimliligi yok -- sadece libc, libm, pthreads.
 

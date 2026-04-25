@@ -1,4 +1,4 @@
-# Makefile -- Qwen3.5-2B GwenBitNet C inference engine
+# Makefile -- UmAI C inference engine
 
 CC = gcc
 CFLAGS = -Wall -O3 -flto -I. -pthread -march=native

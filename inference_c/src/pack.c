@@ -1,5 +1,5 @@
 /*
- * pack.c -- Qwen3.5-2B GwenBitNet C inference engine
+ * pack.c -- UmAI C inference engine
  *
  * Ternary pack/unpack implementation.
  */

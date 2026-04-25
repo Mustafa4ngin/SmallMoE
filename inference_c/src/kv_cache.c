@@ -1,5 +1,5 @@
 /*
- * kv_cache.c -- Qwen3.5-2B GwenBitNet C inference engine
+ * kv_cache.c -- UmAI C inference engine
  *
  * KV cache implementation.
  */
