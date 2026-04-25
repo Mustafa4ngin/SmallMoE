@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 /*
- * ops.c -- Qwen3.5-2B GwenBitNet C inference engine
+ * ops.c -- UmAI C inference engine
  *
  * Core mathematical operations implementation.
  */
@@ -1000,50 +1000,143 @@ static inline void base5_decode_row(const uint8_t *w_row, int8_t *decoded,
 
 #ifdef USE_AVX2
 
+/* Fused arithmetic base5 decode + dot product.
+ * Replaces the LUT-based two-pass approach (decode -> buffer -> dot) with a
+ * single-pass that decodes 16 packed bytes at a time using AVX2 integer
+ * arithmetic (div-mod-3) and immediately dots with pre-permuted input.
+ *
+ * Why: the LUT decode has a ~4-cycle dependent-load chain per byte that
+ * serialises the inner loop.  Arithmetic decode is fully parallel across
+ * all 16 bytes in a SIMD register. */
+
 static void base5_matmul_pool_fn(void *arg, int thread_id, int num_threads) {
     Base5MatmulTask *t = (Base5MatmulTask *)arg;
     int rows_per_thread = (t->N + num_threads - 1) / num_threads;
     int n_start = thread_id * rows_per_thread;
     int n_end = n_start + rows_per_thread;
     if (n_end > t->N) n_end = t->N;
+    if (n_start >= n_end) return;
 
-    /* Thread-local decode buffer on stack (max 16 KB, covers K up to 16384) */
-    int8_t decoded[16384];
-    int pad_start = t->K;
-    int pad_end = (t->K + 31) & ~31;
-    if (pad_end > 16384) pad_end = 16384;
-    memset(decoded + pad_start, 0, (size_t)(pad_end - pad_start));
+    /* Pre-permute input_q into 5 sub-sampled buffers (one-time per thread).
+     * sub[d][j] = input_q[5*j + d].  Aligns with the arithmetic decode
+     * which produces ternary planes v0-v4 for 16 packed bytes at a time. */
+    int pK = t->packed_K;
+    int8_t sub0[3280], sub1[3280], sub2[3280], sub3[3280], sub4[3280];
+    memset(sub0, 0, sizeof(sub0));
+    memset(sub1, 0, sizeof(sub1));
+    memset(sub2, 0, sizeof(sub2));
+    memset(sub3, 0, sizeof(sub3));
+    memset(sub4, 0, sizeof(sub4));
+    {
+        int full = t->K / 5;
+        int rem  = t->K % 5;
+        const int8_t *iq = t->input_q;
+        for (int j = 0; j < full; j++) {
+            int b = j * 5;
+            sub0[j] = iq[b];     sub1[j] = iq[b + 1];
+            sub2[j] = iq[b + 2]; sub3[j] = iq[b + 3];
+            sub4[j] = iq[b + 4];
+        }
+        if (rem > 0) { int b = full * 5; sub0[full] = iq[b]; }
+        if (rem > 1) { int b = full * 5; sub1[full] = iq[b + 1]; }
+        if (rem > 2) { int b = full * 5; sub2[full] = iq[b + 2]; }
+        if (rem > 3) { int b = full * 5; sub3[full] = iq[b + 3]; }
+    }
 
-    const __m256i ones   = _mm256_set1_epi8(1);
-    const __m256i ones16 = _mm256_set1_epi16(1);
+    /* SIMD constants */
+    const __m256i c171  = _mm256_set1_epi16(171);
+    const __m256i c3    = _mm256_set1_epi16(3);
+    const __m256i c1_16 = _mm256_set1_epi16(1);
+    const __m256i ones  = _mm256_set1_epi8(1);
+    const __m256i ones16= _mm256_set1_epi16(1);
+    const __m128i ones_128  = _mm_set1_epi8(1);
+    const __m128i ones16_128= _mm_set1_epi16(1);
 
     for (int n = n_start; n < n_end; n++) {
-        const uint8_t *w_row = t->weight_packed + (size_t)n * t->packed_K;
+        const uint8_t *w_row = t->weight_packed + (size_t)n * pK;
 
-        /* Prefetch next row's packed data */
         if (n + 1 < n_end) {
-            const uint8_t *next = t->weight_packed + (size_t)(n + 1) * t->packed_K;
-            __builtin_prefetch(next, 0, 1);
-            __builtin_prefetch(next + 64, 0, 1);
+            __builtin_prefetch(t->weight_packed + (size_t)(n + 1) * pK, 0, 1);
+            __builtin_prefetch(t->weight_packed + (size_t)(n + 1) * pK + 64, 0, 1);
         }
 
-        /* Step 1: LUT decode packed base5 -> int8 ternary */
-        base5_decode_row(w_row, decoded, t->packed_K, t->K);
+        __m256i acc01 = _mm256_setzero_si256();
+        __m256i acc23 = _mm256_setzero_si256();
+        __m128i acc4  = _mm_setzero_si128();
 
-        /* Step 2: AVX2 sign+maddubs dot product (same trick as 2-bit kernel) */
-        __m256i acc = _mm256_setzero_si256();
-        int k = 0;
-        for (; k + 32 <= t->K; k += 32) {
-            __m256i inp = _mm256_loadu_si256((const __m256i *)(t->input_q + k));
-            __m256i wgt = _mm256_loadu_si256((const __m256i *)(decoded + k));
-            __m256i si  = _mm256_sign_epi8(inp, wgt);
-            acc = _mm256_add_epi32(acc,
-                _mm256_madd_epi16(_mm256_maddubs_epi16(ones, si), ones16));
+        int j = 0;
+        for (; j + 16 <= pK; j += 16) {
+            /* --- Arithmetic decode: 16 packed bytes -> 5 planes of 16 int16 --- */
+            __m256i p = _mm256_cvtepu8_epi16(
+                            _mm_loadu_si128((const __m128i *)(w_row + j)));
+
+            __m256i q, r, v0, v1x, v2, v3x, v4;
+
+            q = _mm256_srli_epi16(_mm256_mullo_epi16(p, c171), 9);
+            r = _mm256_sub_epi16(p, _mm256_mullo_epi16(q, c3));
+            v0 = _mm256_sub_epi16(r, c1_16);  p = q;
+
+            q = _mm256_srli_epi16(_mm256_mullo_epi16(p, c171), 9);
+            r = _mm256_sub_epi16(p, _mm256_mullo_epi16(q, c3));
+            v1x = _mm256_sub_epi16(r, c1_16);  p = q;
+
+            q = _mm256_srli_epi16(_mm256_mullo_epi16(p, c171), 9);
+            r = _mm256_sub_epi16(p, _mm256_mullo_epi16(q, c3));
+            v2 = _mm256_sub_epi16(r, c1_16);  p = q;
+
+            q = _mm256_srli_epi16(_mm256_mullo_epi16(p, c171), 9);
+            r = _mm256_sub_epi16(p, _mm256_mullo_epi16(q, c3));
+            v3x = _mm256_sub_epi16(r, c1_16);  p = q;
+
+            v4 = _mm256_sub_epi16(p, c1_16);
+
+            /* Narrow to int8 and combine pairs (packs_epi16 per-lane layout):
+             * w01 = [v0[0..7], v1[0..7], v0[8..15], v1[8..15]] */
+            __m256i w01 = _mm256_packs_epi16(v0, v1x);
+            __m256i w23 = _mm256_packs_epi16(v2, v3x);
+            __m128i w4i = _mm_packs_epi16(_mm256_castsi256_si128(v4),
+                                          _mm256_extracti128_si256(v4, 1));
+
+            /* Load pre-permuted input in matching layout */
+            __m128i s0 = _mm_loadu_si128((const __m128i *)(sub0 + j));
+            __m128i s1 = _mm_loadu_si128((const __m128i *)(sub1 + j));
+            __m128i s2 = _mm_loadu_si128((const __m128i *)(sub2 + j));
+            __m128i s3 = _mm_loadu_si128((const __m128i *)(sub3 + j));
+            __m128i s4 = _mm_loadu_si128((const __m128i *)(sub4 + j));
+
+            __m256i inp01 = _mm256_inserti128_si256(
+                _mm256_castsi128_si256(_mm_unpacklo_epi64(s0, s1)),
+                _mm_unpackhi_epi64(s0, s1), 1);
+            __m256i inp23 = _mm256_inserti128_si256(
+                _mm256_castsi128_si256(_mm_unpacklo_epi64(s2, s3)),
+                _mm_unpackhi_epi64(s2, s3), 1);
+
+            /* Dot product: sign trick + maddubs + madd + accumulate */
+            acc01 = _mm256_add_epi32(acc01, _mm256_madd_epi16(
+                _mm256_maddubs_epi16(ones, _mm256_sign_epi8(inp01, w01)), ones16));
+            acc23 = _mm256_add_epi32(acc23, _mm256_madd_epi16(
+                _mm256_maddubs_epi16(ones, _mm256_sign_epi8(inp23, w23)), ones16));
+            acc4  = _mm_add_epi32(acc4, _mm_madd_epi16(
+                _mm_maddubs_epi16(ones_128, _mm_sign_epi8(s4, w4i)), ones16_128));
         }
-        int32_t total = hsum_avx2(acc);
-        for (; k < t->K; k++) {
-            total += (int32_t)t->input_q[k] * (int32_t)decoded[k];
+
+        /* Horizontal sum of all accumulators */
+        __m256i acc_all = _mm256_add_epi32(acc01, acc23);
+        int32_t total = hsum_avx2(acc_all);
+        acc4 = _mm_hadd_epi32(acc4, acc4);
+        acc4 = _mm_hadd_epi32(acc4, acc4);
+        total += _mm_cvtsi128_si32(acc4);
+
+        /* Scalar tail for remaining packed bytes */
+        for (; j < pK; j++) {
+            const int8_t *v = BASE5_LUT[w_row[j]];
+            int base = j * 5;
+            int end = base + 5;
+            if (end > t->K) end = t->K;
+            for (int d = 0; d < end - base; d++)
+                total += (int32_t)t->input_q[base + d] * (int32_t)v[d];
         }
+
         t->output[n] = (float)total * t->dequant_scale;
     }
 }
