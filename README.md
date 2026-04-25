@@ -2,12 +2,13 @@
 
 Qwen3.5'in hybrid mimarisini (Gated DeltaNet + Full Attention) BitNet b1.58 ternary agirliklarla calistiran, sifirdan yazilmis C inference engine.
 
-**2B ve 9B model destegi. 1.58-bit ternary. CPU-only.**
+**2B, 9B ve Mixtral-8x7B MoE destegi. 1.58-bit ternary. CPU-only.**
 
 | Model | Boyut | Decode | Prefill | RAM |
 |-------|-------|--------|---------|-----|
 | GwenBitNet-2B | 1.5 GB | 65 tok/s | 115 tok/s | 521 MB |
 | GwenBitNet-9B | 3.8 GB | 17 tok/s | 28 tok/s | 2.0 GB |
+| Mixtral-8x7B MoE | 9.8 GB | ~1.6 tok/s | - | ~10 GB |
 
 *i9-13900H, DDR5-4800, 6 threads, AVX2*
 
@@ -22,7 +23,7 @@ GwenBitNet = Qwen3.5 Backbone + BitNet b1.58 Ternary + Gated DeltaNet Hybrid
 | Backbone | Qwen3.5 (2B / 9B) |
 | Attention | Hybrid: GDN (linear) + Full Attention (GQA) |
 | FFN | SwiGLU (gate + up -> silu -> down) |
-| Agirliklar | BitNet b1.58 ternary {-1, 0, +1}, packed uint8 (4 val/byte) |
+| Agirliklar | BitNet b1.58 ternary {-1, 0, +1}, packed uint8 (base-5: 5 val/byte) |
 | Tokenizer | Qwen3.5 BPE, 248,320 vocab |
 | RoPE | theta=10M, partial_rotary_factor=0.25 |
 | Output Gate | Attention output gate (sigmoid, Qwen3.5 style) |
@@ -90,6 +91,18 @@ make NUM_THREADS=6
        --prompt "Explain quantum computing" --max-tokens 256
 ```
 
+### Mixtral-8x7B MoE
+
+```bash
+# Tek prompt
+./gwen --model ../../Mixtral-8x7B/model_ternary_base5.safetensors \
+       --tokenizer ../../Mixtral-8x7B/tokenizer.bin \
+       --preset mixtral --prompt "Hello, how are you?" --max-tokens 100
+
+# Not: Naive ternary quantization Mixtral icin dusuk kaliteli cikti uretir.
+# Calibration-based quantization veya ternary-aware training gereklidir.
+```
+
 ## Benchmark
 
 **Test ortami:** Intel i9-13900H, 16GB DDR5-4800 dual channel, 6 P-core threads, AVX2.
@@ -139,7 +152,9 @@ Sifirdan yazilmis pure C engine. GPU gerektirmez, sadece CPU + SIMD (AVX2/NEON).
 - **AVX2 GDN recurrence**: State decay, kv_mem dot product, state update hepsi FMA ile
 - **AVX2 elemwise_add / silu_mul**: Vectorized activation ve residual
 - **Cache-friendly GDN output**: Row-wise transpose ile L1 cache hit orani arttirildi
-- **Multi-model preset**: `--preset 2b`, `--preset 9b`, `--preset 27b`
+- **Multi-model preset**: `--preset 2b`, `--preset 9b`, `--preset 27b`, `--preset mixtral`
+- **MoE (Mixture of Experts)**: Mixtral-8x7B, 8 expert top-2 routing, per-expert SwiGLU FFN
+- **bf16 MatMul**: lm_head gibi non-quantized layer'lar icin AVX2 bf16 matmul
 - **Chat modu**: Qwen3.5 ChatML template, multi-turn konuşma
 - **Think modu**: `--think` ile `<think>...</think>` reasoning block
 - **Streaming callback**: Token-by-token output
@@ -157,7 +172,7 @@ Modlar:
   --chat             Interaktif chat modu
 
 Secenekler:
-  --preset NAME      Model preset: 2b (default), 9b, 27b
+  --preset NAME      Model preset: 2b (default), 9b, 27b, mixtral
   --max-tokens N     Max token sayisi (default 256)
   --max-context N    Max context uzunlugu (default 2048)
   --temp FLOAT       Temperature (default 0.7, 0=greedy)
@@ -214,13 +229,14 @@ gwentobitnet/
 │       ├── kv_cache.c                 # KV cache + TurboQuant
 │       ├── tokenizer.c               # BPE tokenizer (248K vocab)
 │       ├── safetensors.c             # Safetensors parser (mmap)
-│       └── pack.c                     # Ternary pack/unpack (4/byte)
+│       └── pack.c                     # Ternary pack/unpack (4/byte + base5 5/byte)
 ├── conversion/
 │   ├── convert_qwen35_2b_full_ternary.py    # Qwen3.5-2B bf16 -> packed ternary
 │   ├── convert_qwen35_to_ternary.py         # Qwen3.5 generic -> ternary
 │   ├── convert_qwen3_to_gwenbitnet.py       # Qwen3 -> GwenBitNet (training)
 │   ├── convert_codys12_to_gwenbitnet.py     # codys12 packed -> GwenBitNet
 │   ├── convert_qwen3_bitnet_to_gguf.py      # GGUF export
+│   ├── convert_mixtral_to_ternary.py         # Mixtral-8x7B -> packed ternary (base5)
 │   ├── requantize_to_safetensors.py         # Re-pack after training
 │   └── convert_tokenizer_to_bin.py          # HF tokenizer -> binary
 ├── TECHNICAL.md                       # Detayli teknik dokumantasyon

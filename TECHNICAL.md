@@ -67,7 +67,7 @@ input -> LayerNorm -> RMSNorm -> Q_proj -> ...
 
 24 katman x (full attention: 7 proj + GDN: 5 proj + FFN: 3 proj) + lm_head = cok sayida ek RMSNorm.
 
-### Packed Uint8 Format (codys12 layout)
+### Packed Uint8 Format (codys12 layout, legacy)
 
 4 ternary deger 1 byte'a paketlenir:
 
@@ -84,6 +84,33 @@ Output satirlari 4 esit parcaya bolunur, her parca byte'in farkli 2-bit shift'in
 - bits 4-5: rows [N/2, 3N/4)
 - bits 6-7: rows [3N/4, N)
 
+### Base-5 Packed Format (varsayilan)
+
+5 ternary deger 1 byte'a paketlenir (3^5 = 243 <= 255). codys12'ye gore %20 daha kucuk.
+
+```
+Encoding: mapped = ternary + 1  (yani {-1,0,+1} -> {0,1,2})
+byte = v0 + v1*3 + v2*9 + v3*27 + v4*81
+
+Packed shape: 1D uint8 array, uzunluk = out_features * ceil(in_features / 5)
+Her satir bagimsiz paketlenir. Row n offset: n * packed_K (packed_K = ceil(K/5))
+```
+
+C engine'de decode LUT ile yapilir (243 entry, 1.2 KB, L1 cache'e sigar):
+
+```c
+// base5_init_lut() -- bir kere cagrilir
+for (int b = 0; b < 243; b++) {
+    int r = b;
+    for (int i = 0; i < 5; i++) {
+        BASE5_LUT[b][i] = (int8_t)(r % 3) - 1;  // {0,1,2} -> {-1,0,+1}
+        r /= 3;
+    }
+}
+```
+
+Auto-detection: safetensors'daki ilk ternary tensor `dtype=U8, ndim=1` ise base-5 olarak algilanir.
+
 ### Boyut Karsilastirmasi
 
 | Metrik | 2B Orijinal | 2B Ternary | 9B Orijinal | 9B Ternary |
@@ -93,6 +120,93 @@ Output satirlari 4 esit parcaya bolunur, her parca byte'in farkli 2-bit shift'in
 | Peak RAM | ~5+ GB | **~521 MB** | ~20+ GB | **~2.0 GB** |
 | GPU gerekli mi? | Evet | **Hayir** | Evet | **Hayir** |
 | Sikistirma orani | - | 2.9x | - | 4.7x |
+
+---
+
+## Mixtral-8x7B MoE Destegi
+
+### Model Konfigurasyonu
+
+| Ozellik | Mixtral-8x7B |
+|---------|--------------|
+| Parametre | ~46.7B (aktif: ~12.9B/token) |
+| Katman | 32 (tumu full attention) |
+| Hidden size | 4096 |
+| Attention heads (Q/KV) | 32 / 8 (GQA group=4) |
+| Head dim | 128 |
+| FFN size | 14336 (SwiGLU, per expert) |
+| Vocab | 32,000 (SentencePiece) |
+| RoPE theta | 1,000,000 |
+| partial_rotary_factor | 1.0 (full RoPE) |
+| Expert sayisi | 8 |
+| Aktif expert/token | 2 (top-K routing) |
+| Output gate | Yok |
+| GDN | Yok (tum katmanlar full attention) |
+
+### MoE Forward Pass
+
+```
+1. input_layernorm(hidden)
+2. Q/K/V projections (ternary matmul)
+3. RoPE (full rotary, theta=1M)
+4. GQA attention (32 Q heads, 8 KV heads)
+5. O projection (ternary matmul)
+6. Residual: hidden += attn_output
+7. post_attention_layernorm(hidden)
+8. Router: softmax(hidden @ gate_weight)  -- gate bf16, NOT quantized
+9. Top-2 expert secimi
+10. Per-expert SwiGLU FFN (ternary matmul)
+11. Weighted accumulate: output = sum(w_k * expert_k_output)
+12. Residual: hidden += moe_output
+```
+
+### Conversion (convert_mixtral_to_ternary.py)
+
+Mixtral donusumunde quantize edilen ve edilmeyen tensorlar:
+
+**Ternary quantize edilen (896 tensor):**
+- Attention: q_proj, k_proj, v_proj, o_proj (32 layer x 4 = 128)
+- Expert FFN: w1, w2, w3 (32 layer x 8 expert x 3 = 768)
+
+**bf16 olarak korunan (99 tensor):**
+- model.embed_tokens.weight [32000, 4096]
+- model.layers.X.input_layernorm.weight [4096] x 32
+- model.layers.X.post_attention_layernorm.weight [4096] x 32
+- model.layers.X.block_sparse_moe.gate.weight [8, 4096] x 32
+- model.norm.weight [4096]
+- lm_head.weight [32000, 4096] -- bf16 olarak korunuyor (ternary degil!)
+
+**Boyut:** ~9.82 GB (base-5 packing, bf16 lm_head dahil)
+
+### bf16 MatMul (lm_head icin)
+
+lm_head bf16 olarak korundugundan, ternary matmul yerine bf16 matmul kullanilir:
+
+```c
+// forward.c
+if (m->lm_head.dtype == 1) {
+    matmul_bf16(last_hidden, (const uint16_t *)lm_head.weight, logits, 1, h, V);
+} else {
+    ternary_matmul_cl(last_hidden, lm_head.weight, lm_head.scale, logits, 1, h, V);
+}
+```
+
+matmul_bf16: AVX2 ile bf16->f32 on-the-fly conversion + FMA dot product + thread pool parallelism.
+
+### Mixtral Ternary Quantization Sonuclari
+
+Naive post-training ternary quantization Mixtral icin yetersiz:
+
+- Hidden state 32 layer'da 525x buyuyor (0.69 -> 363.3)
+- Cikti sadece noktalama karakterleri (`. , " ' %`)
+- bf16 lm_head biraz yardim ediyor ama yeterli degil
+- Temel sorun: 32 ternary layer hidden state kalitesini yok ediyor
+
+Olasi iyilestirme yollari:
+1. Calibration-based quantization (GPTQ/AWQ tarzi)
+2. Per-channel scale (per-tensor yerine)
+3. Ternary-aware training (BitDistill)
+4. Daha az layer quantize etme (ilk/son layer'lari bf16 birakma)
 
 ---
 
@@ -108,13 +222,14 @@ Output satirlari 4 esit parcaya bolunur, her parca byte'in farkli 2-bit shift'in
 
 ```
 inference_c/src/
-  ops.c         - AVX2/NEON SIMD ops, lock-free thread pool, P-core detection
-  forward.c     - Hybrid forward pass (GDN + full attention + FFN)
-  model.c       - Safetensors mmap loading, config presets (2b/9b/27b)
+  ops.c         - AVX2/NEON SIMD ops, lock-free thread pool, P-core detection,
+                  ternary matmul (2-bit + base5), bf16 matmul (lm_head)
+  forward.c     - Hybrid forward pass (GDN + full attention + FFN + MoE)
+  model.c       - Safetensors mmap loading, config presets (2b/9b/27b/mixtral)
   kv_cache.c    - f32 KV cache + TurboQuant compressed cache
-  tokenizer.c   - Full BPE tokenizer (248K vocab, GPT2-style)
+  tokenizer.c   - Full BPE tokenizer (248K / 32K vocab, GPT2-style)
   safetensors.c - Safetensors dosya parser (mmap)
-  pack.c        - Ternary pack/unpack (4 trit per byte)
+  pack.c        - Ternary pack/unpack (4 trit/byte codys12 + 5 trit/byte base5)
 ```
 
 ### Ternary MatMul
@@ -246,6 +361,15 @@ C implementasyonu hazir (`kv_cache.c`). CLI'dan `--tq-cache --tq-bits 4 --tq-rec
 | 4 thread (optimal) | **5.89 tok/s** | 6.2 tok/s | 515 MB |
 | 6 thread | 5.36 tok/s | 6.8 tok/s | 521 MB |
 | 8 thread | 3.52 tok/s | 3.2 tok/s | 515 MB |
+
+**Mixtral-8x7B MoE (32 katman, 9.82 GB, bf16 lm_head):**
+
+| Metrik | Deger | Not |
+|--------|-------|-----|
+| Decode | ~1.6 tok/s | Memory-bandwidth limited (9.8 GB model) |
+| RAM | ~10 GB (model mmap + KV cache 512 MB) | |
+| Aktif agirlik/token | ~2.9 GB | 2/8 expert aktif |
+| Cikti kalitesi | Cop (noktalama) | Naive ternary quantization yetersiz |
 
 ### Optimizasyon Turlari
 
