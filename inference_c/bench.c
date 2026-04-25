@@ -1,5 +1,5 @@
 /*
- * bench.c -- GwenBitNet benchmark: speed + resource usage
+ * bench.c -- UmAI benchmark: speed + resource usage
  *
  * Build: make bench
  * Run:   ./bench --model PATH --tokenizer PATH [--tokens N] [--threads N]
@@ -52,7 +52,7 @@ int main(int argc, char **argv) {
     }
 
     printf("========================================\n");
-    printf("  GwenBitNet Benchmark\n");
+    printf("  UmAI Benchmark\n");
     printf("========================================\n\n");
 
     /* CPU info */
@@ -127,6 +127,7 @@ int main(int argc, char **argv) {
     }
     if (strcmp(preset, "9b") == 0) config_9b(&cfg);
     else if (strcmp(preset, "27b") == 0) config_27b(&cfg);
+    else if (strcmp(preset, "mixtral") == 0) config_mixtral(&cfg);
     else config_default(&cfg);
     ops_thread_pool_init(num_threads);
 
@@ -156,10 +157,11 @@ int main(int argc, char **argv) {
     {
         int q_dim  = cfg.num_attention_heads * cfg.head_dim;
         int kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+        int num_experts = cfg.is_moe ? 8 : 1;
         est_params += (long long)cfg.vocab_size * cfg.hidden_size * 2; /* embed + lm_head */
         est_params += (long long)cfg.num_layers * (
             (long long)cfg.hidden_size * (q_dim + 2 * kv_dim + q_dim) +
-            (long long)cfg.hidden_size * cfg.intermediate_size * 3 +
+            (long long)cfg.hidden_size * cfg.intermediate_size * 3 * num_experts +
             (long long)cfg.hidden_size * 4
         );
     }
@@ -253,7 +255,8 @@ int main(int argc, char **argv) {
     printf("\n========================================\n");
     printf("  SUMMARY\n");
     printf("========================================\n");
-    printf("  Model:        GwenBitNet %dL-%d (ternary)\n", cfg.num_layers, cfg.hidden_size);
+    printf("  Model:        UmAI %dL-%d (ternary)%s\n", cfg.num_layers, cfg.hidden_size,
+           cfg.is_moe ? " [MoE]" : "");
     printf("  Size:         %.1f MB\n", model_file_size / 1e6);
     printf("  Peak RAM:     %ld MB\n", ru_after.ru_maxrss / 1024);
     printf("  Threads:      %d\n", num_threads);
