@@ -28,25 +28,24 @@ typedef struct {
     int        in_think;       /* 1 = inside <think>...</think>, suppress output */
     int        thinking_done;  /* 1 = saw </think>, start printing */
     int        enable_thinking; /* show think content to user */
+    int        think_open_id;  /* token id for <think>, -1 = disabled */
+    int        think_close_id; /* token id for </think>, -1 = disabled */
     struct timespec start_time;
 } StreamState;
-
-#define TOKEN_THINK_OPEN  248068   /* Qwen3.5: <think> */
-#define TOKEN_THINK_CLOSE 248069   /* Qwen3.5: </think> */
 
 static int stream_callback(int token_id, void *user_data) {
     StreamState *st = (StreamState *)user_data;
     st->count++;
 
-    /* Track <think>...</think> blocks */
-    if (token_id == TOKEN_THINK_OPEN) {
+    /* Track <think>...</think> blocks (Qwen3.5 only) */
+    if (st->think_open_id >= 0 && token_id == st->think_open_id) {
         st->in_think = 1;
         if (st->enable_thinking) {
             fprintf(stderr, "[thinking] ");
         }
         return 0;
     }
-    if (token_id == TOKEN_THINK_CLOSE) {
+    if (st->think_close_id >= 0 && token_id == st->think_close_id) {
         st->in_think = 0;
         st->thinking_done = 1;
         if (st->enable_thinking) {
@@ -58,7 +57,6 @@ static int stream_callback(int token_id, void *user_data) {
     /* Suppress think content unless --think is enabled */
     if (st->in_think) {
         if (st->enable_thinking) {
-            /* Print thinking to stderr */
             if (st->tok && !tokenizer_is_special(st->tok, token_id)) {
                 char buf[256];
                 int len = tokenizer_decode(st->tok, &token_id, 1, buf, sizeof(buf));
@@ -74,29 +72,36 @@ static int stream_callback(int token_id, void *user_data) {
         int len = tokenizer_decode(st->tok, &token_id, 1, buf, sizeof(buf));
         if (len > 0) {
             fwrite(buf, 1, len, stdout);
-            if ((st->count % 8) == 0) fflush(stdout);  /* reduce flush overhead on Android */
+            if ((st->count % 8) == 0) fflush(stdout);
         }
     }
     return 0;
 }
 
 /* ============================================================================
- * Chat template: wrap user message in Qwen3 ChatML format
+ * Chat template: wrap user message based on model type
  * ============================================================================ */
 
 static int build_chat_prompt(Tokenizer *tok, const char *user_msg,
-                              int *ids, int max_ids, int enable_thinking) {
+                              int *ids, int max_ids, int enable_thinking,
+                              int model_type) {
     char template_buf[65536];
-    if (enable_thinking) {
-        /* Thinking mode: model generates <think>...</think> then answer */
+
+    if (model_type == 1) {
+        /* Mixtral: [INST] ... [/INST] format (base model, no system prompt) */
         snprintf(template_buf, sizeof(template_buf),
-                 "<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n",
-                 user_msg);
+                 "[INST] %s [/INST]", user_msg);
     } else {
-        /* No-think mode: force empty think block then answer */
-        snprintf(template_buf, sizeof(template_buf),
-                 "<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n",
-                 user_msg);
+        /* Qwen3.5: ChatML format */
+        if (enable_thinking) {
+            snprintf(template_buf, sizeof(template_buf),
+                     "<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n",
+                     user_msg);
+        } else {
+            snprintf(template_buf, sizeof(template_buf),
+                     "<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n",
+                     user_msg);
+        }
     }
     return tokenizer_encode(tok, template_buf, ids, max_ids);
 }
@@ -133,7 +138,7 @@ static void usage(const char *prog) {
         "  --tq-cache         Use TurboQuant compressed KV cache\n"
         "  --tq-bits N        TQ quantization bits (default 4)\n"
         "  --tq-recent N      TQ full-precision recent tokens (default 64)\n"
-        "  --preset NAME      Model preset: 2b (default), 9b, 27b\n"
+        "  --preset NAME      Model preset: 2b (default), 9b, 27b, mixtral\n"
         "  --gpu              Enable OpenCL GPU acceleration (experimental)\n"
         "  --help             Show this help\n",
         prog);
@@ -183,6 +188,7 @@ int main(int argc, char **argv) {
             enable_thinking = 1;
         } else if (strcmp(argv[i], "--no-chat-template") == 0) {
             use_chat_template = 0;
+
         } else if (strcmp(argv[i], "--tq-cache") == 0) {
             use_tq_cache = 1;
         } else if (strcmp(argv[i], "--tq-bits") == 0 && i + 1 < argc) {
@@ -229,6 +235,8 @@ int main(int argc, char **argv) {
         config_9b(&cfg);
     } else if (strcmp(preset, "27b") == 0) {
         config_27b(&cfg);
+    } else if (strcmp(preset, "mixtral") == 0) {
+        config_mixtral(&cfg);
     } else {
         config_default(&cfg);
     }
@@ -247,8 +255,9 @@ int main(int argc, char **argv) {
         model_free(&model);
         return 1;
     }
-    fprintf(stderr, "Model: %d layers, %d hidden, %d vocab, %d threads\n",
-            cfg.num_layers, cfg.hidden_size, cfg.vocab_size, NUM_THREADS);
+    fprintf(stderr, "Model: %d layers, %d hidden, %d vocab, %d threads%s\n",
+            cfg.num_layers, cfg.hidden_size, cfg.vocab_size, NUM_THREADS,
+            cfg.is_moe ? " [MoE]" : "");
 
     /* KV cache */
     KVCache cache;
@@ -310,7 +319,7 @@ int main(int argc, char **argv) {
             /* Build prompt with chat template */
             int prompt_len;
             if (use_chat_template) {
-                prompt_len = build_chat_prompt(&tok, input_buf, prompt_ids, max_context, enable_thinking);
+                prompt_len = build_chat_prompt(&tok, input_buf, prompt_ids, max_context, enable_thinking, cfg.model_type);
             } else {
                 prompt_len = tokenizer_encode(&tok, input_buf, prompt_ids, max_context);
             }
@@ -326,6 +335,8 @@ int main(int argc, char **argv) {
             StreamState ss = {0};
             ss.tok = &tok;
             ss.enable_thinking = enable_thinking;
+            ss.think_open_id  = cfg.think_open_id;
+            ss.think_close_id = cfg.think_close_id;
             clock_gettime(CLOCK_MONOTONIC, &ss.start_time);
 
             int gen_len = model_generate_ex(&model, prompt_ids, prompt_len,
@@ -351,7 +362,7 @@ int main(int argc, char **argv) {
          * ============================================================ */
         int prompt_len;
         if (use_chat_template) {
-            prompt_len = build_chat_prompt(&tok, prompt, prompt_ids, max_context, enable_thinking);
+            prompt_len = build_chat_prompt(&tok, prompt, prompt_ids, max_context, enable_thinking, cfg.model_type);
         } else {
             prompt_len = tokenizer_encode(&tok, prompt, prompt_ids, max_context);
         }
@@ -361,10 +372,13 @@ int main(int argc, char **argv) {
         }
 
         fprintf(stderr, "Prompt: %d tokens, generating max %d...\n", prompt_len, max_new_tokens);
+        fflush(stderr);
 
         StreamState ss = {0};
         ss.tok = &tok;
         ss.enable_thinking = enable_thinking;
+        ss.think_open_id  = cfg.think_open_id;
+        ss.think_close_id = cfg.think_close_id;
         clock_gettime(CLOCK_MONOTONIC, &ss.start_time);
 
         int gen_len = model_generate_ex(&model, prompt_ids, prompt_len,
