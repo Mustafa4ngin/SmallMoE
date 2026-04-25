@@ -27,7 +27,10 @@ typedef struct {
     float rope_theta;            /* 10000000.0 */
     float rms_norm_eps;          /* 1e-6 */
     int max_position_embeddings; /* 262144 */
+    int bos_token_id;            /* Mixtral:1, Qwen:-1 */
     int eos_token_id;            /* 248046 */
+    int eos_token_id2;           /* secondary EOS: Qwen3.5=248044 (<|endoftext|>), Mixtral=-1 */
+    int model_type;              /* 0=qwen3.5, 1=mixtral */
     float partial_rotary_factor; /* 0.25 for Qwen3.5 (apply RoPE to first 25% of head_dim) */
     int   attn_output_gate;      /* 1 = q_proj outputs Q+gate (2x width), Qwen3.5 style */
     int   full_attention_interval; /* every Nth layer is full_attention (4 for Qwen3.5) */
@@ -35,6 +38,18 @@ typedef struct {
     int   gdn_num_key_heads;     /* Q/K heads in GDN: 16 for both 2B and 9B */
     int   gdn_key_head_dim;      /* 128 */
     int   gdn_conv_kernel_size;  /* 4 */
+
+    /* MoE (Mixture of Experts) -- 0 = dense FFN (default) */
+    int   num_local_experts;     /* total experts per layer (Mixtral: 8, Grok-1: 8) */
+    int   num_experts_per_tok;   /* top-K experts per token (Mixtral: 2, Grok-1: 2) */
+    int   is_moe;                /* 1 = MoE model, 0 = dense */
+
+    /* Think tokens (Qwen3.5 only, -1 = disabled) */
+    int   think_open_id;         /* <think> token id */
+    int   think_close_id;        /* </think> token id */
+
+    /* Packing format: 0 = 2-bit (4/byte, codys12), 1 = base5 (5/byte) */
+    int   packing_base5;
 } Config;
 
 /* ============================================================================
@@ -52,6 +67,7 @@ typedef struct {
     int      in_features;
     int      is_mmap;   /* 1 if weight points into mmap'd region (don't free) */
     int      dtype;     /* 0 = packed ternary (uint8), 1 = bf16, 2 = f32 */
+    int      packed_len; /* total packed bytes: 2bit=(N/4)*K, base5=N*ceil(K/5) */
 } PackedLinear;
 
 /* ============================================================================
@@ -106,6 +122,24 @@ typedef struct {
 } FFNLayer;
 
 /* ============================================================================
+ * MoE (Mixture of Experts) FFN Layer
+ * ============================================================================
+ * Each MoE layer has N experts (each a full SwiGLU FFN) + a router gate.
+ * Router: linear(hidden_size -> num_experts), no bias.
+ * Per token: softmax(router) -> top-K -> weighted sum of expert outputs.
+ */
+
+typedef struct {
+    /* Router gate: hidden_size -> num_experts (small, always f32 or bf16) */
+    float *gate_weight;          /* (num_experts, hidden_size) f32 */
+    int    num_experts;
+    int    num_experts_per_tok;  /* top-K */
+
+    /* Expert FFNs: array of FFNLayer */
+    FFNLayer *experts;           /* [num_experts] */
+} MoELayer;
+
+/* ============================================================================
  * Gated DeltaNet Layer (Qwen3.5-2B linear_attention)
  * ============================================================================ */
 
@@ -141,9 +175,10 @@ typedef struct GatedDeltaNetLayer {
 
 typedef struct {
     AttentionLayer     attn;       /* for full_attention layers */
-    FFNLayer           ffn;        /* for full_attention layers */
+    FFNLayer           ffn;        /* dense FFN (used when layer_type != 2) */
     GatedDeltaNetLayer gdn;        /* for linear_attention layers */
-    int                layer_type; /* 0 = full_attention, 1 = linear_attention */
+    MoELayer           moe;        /* MoE FFN (used when layer_type == 2) */
+    int                layer_type; /* 0 = full_attention, 1 = linear_attention, 2 = moe_attention */
 } Layer;
 
 /* ============================================================================
@@ -186,6 +221,7 @@ int  model_load(Model *m, const char *path);
 void config_default(Config *cfg);   /* Qwen3.5-2B */
 void config_9b(Config *cfg);       /* Qwen3.5-9B */
 void config_27b(Config *cfg);      /* Qwen3.5-27B */
+void config_mixtral(Config *cfg);  /* Mixtral-8x7B MoE */
 
 /* ============================================================================
  * Forward Pass

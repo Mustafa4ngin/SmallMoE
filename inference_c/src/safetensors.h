@@ -21,7 +21,7 @@
  *   - data_offsets: [start, end] in bytes from tensor data start
  */
 
-#define ST_MAX_TENSORS 1024
+#define ST_MAX_TENSORS 4096
 #define ST_MAX_NAME 128
 #define ST_MAX_DIMS 8
 

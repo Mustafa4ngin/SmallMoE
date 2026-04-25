@@ -10,6 +10,8 @@
 #include <string.h>
 #include <math.h>
 #include "model.h"
+#include "ops.h"
+#include "pack.h"
 #include "safetensors.h"
 
 /* ============================================================================
@@ -82,26 +84,34 @@ static int load_packed_linear(Safetensors *st, PackedLinear *pl,
         pl->scale = *scale_ptr;
     }
 
-    int real_out = (int)wt.shape[0];
-    int real_in  = (int)wt.shape[1];
     /* Zero-copy mmap */
     if (pl->weight && !pl->is_mmap) free(pl->weight);
     pl->weight = (uint8_t *)safetensors_data_ptr(st, &wt);
     pl->is_mmap = 1;
-
-    pl->out_features = real_out;   /* use real shape */
-    pl->in_features  = real_in;
+    pl->packed_len = (int)wt.size;
 
     /* Detect dtype from safetensors tensor dtype */
-    /* StDtype: 0=f32, 1=f16, 2=bf16, 7=u8 (packed ternary) */
-    if (wt.dtype == 2) {        /* bf16 */
+    /* StDtype enum in our header: F16=0, F32=1, BF16=2, U8=3 */
+    if (wt.dtype == ST_DTYPE_BF16) {
         pl->dtype = 1;
-    } else if (wt.dtype == 0) { /* f32 */
+        pl->out_features = (int)wt.shape[0];
+        pl->in_features  = wt.ndim > 1 ? (int)wt.shape[1] : 1;
+    } else if (wt.dtype == ST_DTYPE_F32) {
         pl->dtype = 2;
-    } else if (wt.dtype == 7) { /* u8 (packed ternary) */
+        pl->out_features = (int)wt.shape[0];
+        pl->in_features  = wt.ndim > 1 ? (int)wt.shape[1] : 1;
+    } else if (wt.dtype == ST_DTYPE_U8 && wt.ndim == 1) {
+        /* Base-5 format: 1D uint8 tensor, shape from caller (config) */
         pl->dtype = 0;
+        pl->out_features = expected_out;
+        pl->in_features  = expected_in;
     } else {
-        pl->dtype = 0;  /* default: assume packed ternary */
+        /* 2-bit format: 2D uint8 tensor (N/4, K).
+         * Use expected dimensions (real N and K from config), not packed shape.
+         * wt.shape[0] = N/4, but callers pass the real N as expected_out. */
+        pl->dtype = 0;
+        pl->out_features = expected_out;
+        pl->in_features  = expected_in;
     }
 
     return 0;
@@ -212,10 +222,24 @@ int model_init(Model *m, const Config *cfg) {
         layer->ffn.up_proj.weight = NULL;
         layer->ffn.down_proj.weight = NULL;
 
+        /* MoE layer setup */
+        if (cfg->is_moe) {
+            layer->layer_type = 2;  /* MoE attention (full attn + MoE FFN) */
+            int ne = cfg->num_local_experts;
+            layer->moe.num_experts = ne;
+            layer->moe.num_experts_per_tok = cfg->num_experts_per_tok;
+            layer->moe.gate_weight = NULL;  /* loaded from safetensors */
+            layer->moe.experts = (FFNLayer *)calloc(ne, sizeof(FFNLayer));
+            if (!layer->moe.experts) {
+                fprintf(stderr, "Error: MoE expert alloc failed layer %d\n", l);
+                return -1;
+            }
+        }
+
         /* GatedDeltaNetLayer allocation (Qwen3.5 hybrid -- config-driven) */
-        if (cfg->full_attention_interval > 0) {
+        if (!cfg->is_moe && cfg->full_attention_interval > 0) {
             layer->layer_type = ((l % cfg->full_attention_interval) != (cfg->full_attention_interval - 1)) ? 1 : 0;
-        } else {
+        } else if (!cfg->is_moe) {
             layer->layer_type = 0;
         }
         if (layer->layer_type == 1) {
@@ -308,6 +332,21 @@ void model_free(Model *m) {
                 free(layer->gdn.conv1d_weight);
                 free(layer->gdn.state);
             }
+
+            /* Free MoE allocations */
+            if (layer->layer_type == 2 && layer->moe.experts) {
+                for (int e = 0; e < layer->moe.num_experts; e++) {
+                    FFNLayer *exp = &layer->moe.experts[e];
+                    free(exp->gate_proj_norm.weight);
+                    free(exp->up_proj_norm.weight);
+                    free(exp->down_proj_norm.weight);
+                    free_packed_linear(&exp->gate_proj);
+                    free_packed_linear(&exp->up_proj);
+                    free_packed_linear(&exp->down_proj);
+                }
+                free(layer->moe.experts);
+                free(layer->moe.gate_weight);
+            }
         }
         free(m->layers);
     }
@@ -340,6 +379,25 @@ int model_load(Model *m, const char *path) {
     int i = cfg->intermediate_size;
     int hd = cfg->head_dim;
     int V = cfg->vocab_size;
+    int qh = cfg->num_attention_heads;
+    int kvh = cfg->num_key_value_heads;
+    int q_out = qh * hd * (cfg->attn_output_gate ? 2 : 1);
+    int k_out = kvh * hd;
+    int v_out = kvh * hd;
+    int o_out = h;
+
+    /* Auto-detect base-5 format: check if first ternary tensor is 1D */
+    {
+        StTensor probe;
+        if (safetensors_get_tensor(st, "model.layers.0.self_attn.q_proj.weight", &probe) == 0) {
+            if (probe.dtype == ST_DTYPE_U8 && probe.ndim == 1) {
+                cfg->packing_base5 = 1;
+                base5_init_lut();
+                ops_set_packing_base5(1);
+                printf("[INFO] Base-5 packing detected (5 values/byte)\n");
+            }
+        }
+    }
 
     /* Embedding (lazy: zero-copy bf16 from mmap) */
     if (load_embedding_lazy(st, m, "model.embed_tokens.weight", V, h) != 0) {
@@ -362,25 +420,25 @@ int model_load(Model *m, const char *path) {
         snprintf(name, sizeof(name), "model.layers.%d.self_attn.q_proj.weight", l);
         char scale_name[ST_MAX_NAME];
         snprintf(scale_name, sizeof(scale_name), "model.layers.%d.self_attn.q_proj.weight_scale", l);
-        load_packed_linear(st, &layer->attn.q_proj, name, scale_name, 0, 0);  /* real shape */
+        load_packed_linear(st, &layer->attn.q_proj, name, scale_name, q_out, h);
 
         snprintf(name, sizeof(name), "model.layers.%d.self_attn.k_proj.rms_norm.weight", l);
         load_rmsnorm(st, &layer->attn.k_proj_norm, name, h);
         snprintf(name, sizeof(name), "model.layers.%d.self_attn.k_proj.weight", l);
         snprintf(scale_name, sizeof(scale_name), "model.layers.%d.self_attn.k_proj.weight_scale", l);
-        load_packed_linear(st, &layer->attn.k_proj, name, scale_name, 0, 0);
+        load_packed_linear(st, &layer->attn.k_proj, name, scale_name, k_out, h);
 
         snprintf(name, sizeof(name), "model.layers.%d.self_attn.v_proj.rms_norm.weight", l);
         load_rmsnorm(st, &layer->attn.v_proj_norm, name, h);
         snprintf(name, sizeof(name), "model.layers.%d.self_attn.v_proj.weight", l);
         snprintf(scale_name, sizeof(scale_name), "model.layers.%d.self_attn.v_proj.weight_scale", l);
-        load_packed_linear(st, &layer->attn.v_proj, name, scale_name, 0, 0);
+        load_packed_linear(st, &layer->attn.v_proj, name, scale_name, v_out, h);
 
         snprintf(name, sizeof(name), "model.layers.%d.self_attn.o_proj.rms_norm.weight", l);
         load_rmsnorm(st, &layer->attn.o_proj_norm, name, h);
         snprintf(name, sizeof(name), "model.layers.%d.self_attn.o_proj.weight", l);
         snprintf(scale_name, sizeof(scale_name), "model.layers.%d.self_attn.o_proj.weight_scale", l);
-        load_packed_linear(st, &layer->attn.o_proj, name, scale_name, 0, 0);
+        load_packed_linear(st, &layer->attn.o_proj, name, scale_name, o_out, qh * hd);
 
         /* Q/K norms */
         snprintf(name, sizeof(name), "model.layers.%d.self_attn.q_norm.weight", l);
@@ -392,24 +450,92 @@ int model_load(Model *m, const char *path) {
         snprintf(name, sizeof(name), "model.layers.%d.post_attention_layernorm.weight", l);
         load_rmsnorm(st, &layer->ffn.post_attention_layernorm, name, h);
 
-        /* FFN per-proj RMSNorms */
-        snprintf(name, sizeof(name), "model.layers.%d.mlp.gate_proj.rms_norm.weight", l);
-        load_rmsnorm(st, &layer->ffn.gate_proj_norm, name, h);
-        snprintf(name, sizeof(name), "model.layers.%d.mlp.gate_proj.weight", l);
-        snprintf(scale_name, sizeof(scale_name), "model.layers.%d.mlp.gate_proj.weight_scale", l);
-        load_packed_linear(st, &layer->ffn.gate_proj, name, scale_name, 0, 0);
+        /* Dense FFN loading (skip for MoE layers — experts loaded below) */
+        if (layer->layer_type != 2) {
+            snprintf(name, sizeof(name), "model.layers.%d.mlp.gate_proj.rms_norm.weight", l);
+            load_rmsnorm(st, &layer->ffn.gate_proj_norm, name, h);
+            snprintf(name, sizeof(name), "model.layers.%d.mlp.gate_proj.weight", l);
+            snprintf(scale_name, sizeof(scale_name), "model.layers.%d.mlp.gate_proj.weight_scale", l);
+            load_packed_linear(st, &layer->ffn.gate_proj, name, scale_name, i, h);
 
-        snprintf(name, sizeof(name), "model.layers.%d.mlp.up_proj.rms_norm.weight", l);
-        load_rmsnorm(st, &layer->ffn.up_proj_norm, name, h);
-        snprintf(name, sizeof(name), "model.layers.%d.mlp.up_proj.weight", l);
-        snprintf(scale_name, sizeof(scale_name), "model.layers.%d.mlp.up_proj.weight_scale", l);
-        load_packed_linear(st, &layer->ffn.up_proj, name, scale_name, 0, 0);
+            snprintf(name, sizeof(name), "model.layers.%d.mlp.up_proj.rms_norm.weight", l);
+            load_rmsnorm(st, &layer->ffn.up_proj_norm, name, h);
+            snprintf(name, sizeof(name), "model.layers.%d.mlp.up_proj.weight", l);
+            snprintf(scale_name, sizeof(scale_name), "model.layers.%d.mlp.up_proj.weight_scale", l);
+            load_packed_linear(st, &layer->ffn.up_proj, name, scale_name, i, h);
 
-        snprintf(name, sizeof(name), "model.layers.%d.mlp.down_proj.rms_norm.weight", l);
-        load_rmsnorm(st, &layer->ffn.down_proj_norm, name, i);
-        snprintf(name, sizeof(name), "model.layers.%d.mlp.down_proj.weight", l);
-        snprintf(scale_name, sizeof(scale_name), "model.layers.%d.mlp.down_proj.weight_scale", l);
-        load_packed_linear(st, &layer->ffn.down_proj, name, scale_name, 0, 0);
+            snprintf(name, sizeof(name), "model.layers.%d.mlp.down_proj.rms_norm.weight", l);
+            load_rmsnorm(st, &layer->ffn.down_proj_norm, name, i);
+            snprintf(name, sizeof(name), "model.layers.%d.mlp.down_proj.weight", l);
+            snprintf(scale_name, sizeof(scale_name), "model.layers.%d.mlp.down_proj.weight_scale", l);
+            load_packed_linear(st, &layer->ffn.down_proj, name, scale_name, h, i);
+        }
+
+        /* MoE (Mixture of Experts) loading for Mixtral/Grok-1 */
+        if (layer->layer_type == 2) {
+            char moe_name[ST_MAX_NAME];
+
+            /* Router gate: model.layers.N.block_sparse_moe.gate.weight */
+            snprintf(moe_name, sizeof(moe_name),
+                     "model.layers.%d.block_sparse_moe.gate.weight", l);
+            StTensor gate_t;
+            if (safetensors_get_tensor(st, moe_name, &gate_t) == 0) {
+                int ne = cfg->num_local_experts;
+                int gate_elems = ne * h;
+                layer->moe.gate_weight = (float *)malloc((size_t)gate_elems * sizeof(float));
+                void *src = safetensors_data_ptr(st, &gate_t);
+                if (gate_t.dtype == ST_DTYPE_BF16) {
+                    copy_bf16_to_float(src, layer->moe.gate_weight, gate_elems);
+                } else if (gate_t.dtype == ST_DTYPE_F16) {
+                    copy_f16_to_float(src, layer->moe.gate_weight, gate_elems);
+                } else {
+                    memcpy(layer->moe.gate_weight, src, (size_t)gate_elems * sizeof(float));
+                }
+            } else {
+                fprintf(stderr, "[WARN] MoE gate not found for layer %d\n", l);
+            }
+
+            /* Expert FFNs: w1=gate_proj, w2=down_proj, w3=up_proj */
+            for (int e = 0; e < cfg->num_local_experts; e++) {
+                FFNLayer *exp = &layer->moe.experts[e];
+
+                /* w1 (gate_proj) */
+                snprintf(moe_name, sizeof(moe_name),
+                         "model.layers.%d.block_sparse_moe.experts.%d.w1.weight", l, e);
+                snprintf(scale_name, sizeof(scale_name),
+                         "model.layers.%d.block_sparse_moe.experts.%d.w1.weight_scale", l, e);
+                load_packed_linear(st, &exp->gate_proj, moe_name, scale_name, i, h);
+
+                /* w1 rms_norm (ternary models only) */
+                snprintf(moe_name, sizeof(moe_name),
+                         "model.layers.%d.block_sparse_moe.experts.%d.w1.rms_norm.weight", l, e);
+                load_rmsnorm(st, &exp->gate_proj_norm, moe_name, h);
+
+                /* w3 (up_proj) */
+                snprintf(moe_name, sizeof(moe_name),
+                         "model.layers.%d.block_sparse_moe.experts.%d.w3.weight", l, e);
+                snprintf(scale_name, sizeof(scale_name),
+                         "model.layers.%d.block_sparse_moe.experts.%d.w3.weight_scale", l, e);
+                load_packed_linear(st, &exp->up_proj, moe_name, scale_name, i, h);
+
+                /* w3 rms_norm (ternary models only) */
+                snprintf(moe_name, sizeof(moe_name),
+                         "model.layers.%d.block_sparse_moe.experts.%d.w3.rms_norm.weight", l, e);
+                load_rmsnorm(st, &exp->up_proj_norm, moe_name, h);
+
+                /* w2 (down_proj) */
+                snprintf(moe_name, sizeof(moe_name),
+                         "model.layers.%d.block_sparse_moe.experts.%d.w2.weight", l, e);
+                snprintf(scale_name, sizeof(scale_name),
+                         "model.layers.%d.block_sparse_moe.experts.%d.w2.weight_scale", l, e);
+                load_packed_linear(st, &exp->down_proj, moe_name, scale_name, h, i);
+
+                /* w2 rms_norm (ternary models only) */
+                snprintf(moe_name, sizeof(moe_name),
+                         "model.layers.%d.block_sparse_moe.experts.%d.w2.rms_norm.weight", l, e);
+                load_rmsnorm(st, &exp->down_proj_norm, moe_name, i);
+            }
+        }
 
         /* Gated DeltaNet (linear_attention) loading for Qwen3.5-2B hybrid */
         if (layer->layer_type == 1) {
@@ -420,27 +546,33 @@ int model_load(Model *m, const char *path) {
             snprintf(gdn_name, sizeof(gdn_name), "model.layers.%d.linear_attn.norm.weight", l);
             load_rmsnorm(st, &layer->gdn.norm, gdn_name, h);
             
+            /* GDN dimension calculations */
+            int gdn_nh  = layer->gdn.num_heads;
+            int gdn_nkh = layer->gdn.num_key_heads;
+            int gdn_hd  = layer->gdn.head_dim;
+            int gdn_qkv_out = 2 * gdn_nkh * gdn_hd + gdn_nh * gdn_hd;
+
             /* GDN input projections (QKV combined + A/B/Z gates) */
             snprintf(gdn_name, sizeof(gdn_name), "model.layers.%d.linear_attn.in_proj_qkv.weight", l);
             snprintf(scale_name, sizeof(scale_name), "model.layers.%d.linear_attn.in_proj_qkv.weight_scale", l);
-            load_packed_linear(st, &layer->gdn.in_proj_qkv, gdn_name, scale_name, 0, 0);
+            load_packed_linear(st, &layer->gdn.in_proj_qkv, gdn_name, scale_name, gdn_qkv_out, h);
             
             snprintf(gdn_name, sizeof(gdn_name), "model.layers.%d.linear_attn.in_proj_a.weight", l);
             snprintf(scale_name, sizeof(scale_name), "model.layers.%d.linear_attn.in_proj_a.weight_scale", l);
-            load_packed_linear(st, &layer->gdn.in_proj_a, gdn_name, scale_name, 0, 0);
+            load_packed_linear(st, &layer->gdn.in_proj_a, gdn_name, scale_name, gdn_nh, h);
             
             snprintf(gdn_name, sizeof(gdn_name), "model.layers.%d.linear_attn.in_proj_b.weight", l);
             snprintf(scale_name, sizeof(scale_name), "model.layers.%d.linear_attn.in_proj_b.weight_scale", l);
-            load_packed_linear(st, &layer->gdn.in_proj_b, gdn_name, scale_name, 0, 0);
+            load_packed_linear(st, &layer->gdn.in_proj_b, gdn_name, scale_name, gdn_nh, h);
             
             snprintf(gdn_name, sizeof(gdn_name), "model.layers.%d.linear_attn.in_proj_z.weight", l);
             snprintf(scale_name, sizeof(scale_name), "model.layers.%d.linear_attn.in_proj_z.weight_scale", l);
-            load_packed_linear(st, &layer->gdn.in_proj_z, gdn_name, scale_name, 0, 0);
+            load_packed_linear(st, &layer->gdn.in_proj_z, gdn_name, scale_name, h, h);
             
             /* GDN output projection */
             snprintf(gdn_name, sizeof(gdn_name), "model.layers.%d.linear_attn.out_proj.weight", l);
             snprintf(scale_name, sizeof(scale_name), "model.layers.%d.linear_attn.out_proj.weight_scale", l);
-            load_packed_linear(st, &layer->gdn.out_proj, gdn_name, scale_name, 0, 0);
+            load_packed_linear(st, &layer->gdn.out_proj, gdn_name, scale_name, h, h);
             
             /* GDN recurrent parameters (A_log, dt_bias, conv1d) - fp32 arrays, not PackedLinear */
             /* These are CRITICAL for GDN to function. If not loaded, fall back to full_attention. */
@@ -525,7 +657,7 @@ int model_load(Model *m, const char *path) {
 
     /* LM head */
     load_rmsnorm(st, &m->lm_head_rms_norm, "lm_head.rms_norm.weight", h);
-    if (load_packed_linear(st, &m->lm_head, "lm_head.weight", "lm_head.weight_scale", 0, 0) != 0) {
+    if (load_packed_linear(st, &m->lm_head, "lm_head.weight", "lm_head.weight_scale", V, h) != 0) {
         fprintf(stderr, "Error: failed to load lm_head weights\n");
         return -1;
     }
@@ -537,17 +669,23 @@ int model_load(Model *m, const char *path) {
 
 /* Shared Qwen3.5 defaults (same across all sizes) */
 static void config_common(Config *cfg) {
+    memset(cfg, 0, sizeof(*cfg));
     cfg->head_dim = 256;
     cfg->vocab_size = 248320;
     cfg->rope_theta = 10000000.0f;
     cfg->rms_norm_eps = 1e-6f;
     cfg->max_position_embeddings = 262144;
+    cfg->bos_token_id = -1;
     cfg->eos_token_id = 248046;
+    cfg->eos_token_id2 = 248044;   /* <|endoftext|> */
+    cfg->model_type = 0;           /* qwen3.5 */
     cfg->partial_rotary_factor = 0.25f;
     cfg->attn_output_gate = 1;
     cfg->full_attention_interval = 4;
     cfg->gdn_key_head_dim = 128;
     cfg->gdn_conv_kernel_size = 4;
+    cfg->think_open_id  = 248068;  /* <think> */
+    cfg->think_close_id = 248069;  /* </think> */
 }
 
 /* Qwen3.5-2B preset */
@@ -584,4 +722,38 @@ void config_27b(Config *cfg) {
     cfg->intermediate_size = 17408;
     cfg->gdn_num_heads = 48;
     cfg->gdn_num_key_heads = 16;
+}
+
+/* Mixtral-8x7B MoE preset */
+void config_mixtral(Config *cfg) {
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->num_layers = 32;
+    cfg->hidden_size = 4096;
+    cfg->num_attention_heads = 32;
+    cfg->num_key_value_heads = 8;
+    cfg->head_dim = 128;
+    cfg->intermediate_size = 14336;
+    cfg->vocab_size = 32000;
+    cfg->rope_theta = 1000000.0f;
+    cfg->rms_norm_eps = 1e-5f;
+    cfg->max_position_embeddings = 32768;
+    cfg->bos_token_id = 1;
+    cfg->eos_token_id = 2;
+    cfg->eos_token_id2 = -1;            /* no secondary EOS */
+    cfg->model_type = 1;                /* mixtral */
+    cfg->partial_rotary_factor = 1.0f;  /* full RoPE */
+    cfg->attn_output_gate = 0;          /* no output gate */
+    cfg->full_attention_interval = 0;   /* all layers are full attention */
+    cfg->gdn_num_heads = 0;             /* no GDN */
+    cfg->gdn_num_key_heads = 0;
+    cfg->gdn_key_head_dim = 0;
+    cfg->gdn_conv_kernel_size = 0;
+    /* MoE */
+    cfg->num_local_experts = 8;
+    cfg->num_experts_per_tok = 2;
+    cfg->is_moe = 1;
+    /* No think tokens for Mixtral */
+    cfg->think_open_id  = -1;
+    cfg->think_close_id = -1;
+    cfg->packing_base5  = 0;  /* auto-detected from tensor shape at load time */
 }
