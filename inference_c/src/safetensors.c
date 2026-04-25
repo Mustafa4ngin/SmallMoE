@@ -1,9 +1,9 @@
 /*
- * safetensors.c — Qwen3.5-2B GwenBitNet C inference engine
+ * safetensors.c — UmAI C inference engine
  *
  * Safetensors file reader implementation.
  *
- * Part of Qwen3.5-2B GwenBitNet C inference engine.
+ * Part of UmAI C inference engine.
  */
 
 #include <stdio.h>
@@ -168,12 +168,12 @@ int safetensors_open(Safetensors *st, const char *path) {
     if (fstat(st->fd, &sb) < 0) { close(st->fd); return -1; }
     st->map_size = sb.st_size;
 
-    st->map = mmap(NULL, st->map_size, PROT_READ, MAP_PRIVATE, st->fd, 0);
+    st->map = mmap(NULL, st->map_size, PROT_READ, MAP_PRIVATE | MAP_POPULATE,
+                   st->fd, 0);
     if (st->map == MAP_FAILED) { close(st->fd); return -1; }
 
-    /* Hint sequential access: layers are read in order during forward pass.
-     * Helps kernel prefetch next layer's pages while current layer runs. */
-    madvise(st->map, st->map_size, MADV_SEQUENTIAL);
+    madvise(st->map, st->map_size, MADV_RANDOM);
+    madvise(st->map, st->map_size, MADV_HUGEPAGE);
 
     /* Validate minimum file size */
     if (st->map_size < 8) {

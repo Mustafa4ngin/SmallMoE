@@ -1,5 +1,5 @@
 /*
- * main.c -- Qwen3.5-2B GwenBitNet C inference engine
+ * main.c -- UmAI C inference engine
  *
  * CLI with streaming output, chat mode, and sampling.
  */
@@ -161,6 +161,7 @@ int main(int argc, char **argv) {
     int tq_bits = 4;
     int tq_recent = 64;
     int use_gpu = 0;
+    int num_threads = NUM_THREADS;
     const char *preset = "2b";
 
     for (int i = 1; i < argc; i++) {
@@ -199,6 +200,8 @@ int main(int argc, char **argv) {
             preset = argv[++i];
         } else if (strcmp(argv[i], "--gpu") == 0) {
             use_gpu = 1;
+        } else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) {
+            num_threads = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--help") == 0) {
             usage(argv[0]);
             return 0;
@@ -240,7 +243,7 @@ int main(int argc, char **argv) {
     } else {
         config_default(&cfg);
     }
-    ops_thread_pool_init(NUM_THREADS);
+    ops_thread_pool_init(num_threads);
     if (use_gpu) ops_opencl_init();
 
     /* Model */
@@ -256,7 +259,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     fprintf(stderr, "Model: %d layers, %d hidden, %d vocab, %d threads%s\n",
-            cfg.num_layers, cfg.hidden_size, cfg.vocab_size, NUM_THREADS,
+            cfg.num_layers, cfg.hidden_size, cfg.vocab_size, num_threads,
             cfg.is_moe ? " [MoE]" : "");
 
     /* KV cache */
