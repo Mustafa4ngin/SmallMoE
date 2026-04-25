@@ -950,6 +950,408 @@ void ternary_matmul(
 }
 
 /* ============================================================================
+ * Base-5 Ternary MatMul
+ * ============================================================================
+ * 5 ternary values per byte using base-3 positional encoding.
+ * Decoded via pre-computed LUT (243 entries, 1.2 KB, L1-resident).
+ *
+ * Weight layout: flat 1D, row-major. Row n starts at n * packed_K.
+ * packed_K = ceil(K / 5). Each byte at position j decodes to 5 values
+ * at input positions [5j, 5j+1, 5j+2, 5j+3, 5j+4].
+ */
+
+#include "pack.h"
+
+typedef struct {
+    const int8_t  *input_q;
+    const uint8_t *weight_packed;
+    float         *output;
+    float          dequant_scale;
+    int            K;
+    int            N;
+    int            packed_K;
+} Base5MatmulTask;
+
+/*
+ * Decode one base5 weight row to int8 ternary values via LUT.
+ * decoded[] must have room for at least K bytes (padded to SIMD width).
+ */
+static inline void base5_decode_row(const uint8_t *w_row, int8_t *decoded,
+                                     int packed_K, int K) {
+    int j_full = packed_K;
+    int rem = K % 5;
+    if (rem != 0) j_full--;
+
+    int dk = 0;
+    for (int j = 0; j < j_full; j++) {
+        const int8_t *v = BASE5_LUT[w_row[j]];
+        decoded[dk]   = v[0];
+        decoded[dk+1] = v[1];
+        decoded[dk+2] = v[2];
+        decoded[dk+3] = v[3];
+        decoded[dk+4] = v[4];
+        dk += 5;
+    }
+    if (rem != 0) {
+        const int8_t *v = BASE5_LUT[w_row[j_full]];
+        for (int r = 0; r < rem; r++) decoded[dk + r] = v[r];
+    }
+}
+
+#ifdef USE_AVX2
+
+static void base5_matmul_pool_fn(void *arg, int thread_id, int num_threads) {
+    Base5MatmulTask *t = (Base5MatmulTask *)arg;
+    int rows_per_thread = (t->N + num_threads - 1) / num_threads;
+    int n_start = thread_id * rows_per_thread;
+    int n_end = n_start + rows_per_thread;
+    if (n_end > t->N) n_end = t->N;
+
+    /* Thread-local decode buffer on stack (max 16 KB, covers K up to 16384) */
+    int8_t decoded[16384];
+    int pad_start = t->K;
+    int pad_end = (t->K + 31) & ~31;
+    if (pad_end > 16384) pad_end = 16384;
+    memset(decoded + pad_start, 0, (size_t)(pad_end - pad_start));
+
+    const __m256i ones   = _mm256_set1_epi8(1);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+
+    for (int n = n_start; n < n_end; n++) {
+        const uint8_t *w_row = t->weight_packed + (size_t)n * t->packed_K;
+
+        /* Prefetch next row's packed data */
+        if (n + 1 < n_end) {
+            const uint8_t *next = t->weight_packed + (size_t)(n + 1) * t->packed_K;
+            __builtin_prefetch(next, 0, 1);
+            __builtin_prefetch(next + 64, 0, 1);
+        }
+
+        /* Step 1: LUT decode packed base5 -> int8 ternary */
+        base5_decode_row(w_row, decoded, t->packed_K, t->K);
+
+        /* Step 2: AVX2 sign+maddubs dot product (same trick as 2-bit kernel) */
+        __m256i acc = _mm256_setzero_si256();
+        int k = 0;
+        for (; k + 32 <= t->K; k += 32) {
+            __m256i inp = _mm256_loadu_si256((const __m256i *)(t->input_q + k));
+            __m256i wgt = _mm256_loadu_si256((const __m256i *)(decoded + k));
+            __m256i si  = _mm256_sign_epi8(inp, wgt);
+            acc = _mm256_add_epi32(acc,
+                _mm256_madd_epi16(_mm256_maddubs_epi16(ones, si), ones16));
+        }
+        int32_t total = hsum_avx2(acc);
+        for (; k < t->K; k++) {
+            total += (int32_t)t->input_q[k] * (int32_t)decoded[k];
+        }
+        t->output[n] = (float)total * t->dequant_scale;
+    }
+}
+
+#elif defined(USE_NEON)
+
+static void base5_matmul_pool_fn(void *arg, int thread_id, int num_threads) {
+    Base5MatmulTask *t = (Base5MatmulTask *)arg;
+    int rows_per_thread = (t->N + num_threads - 1) / num_threads;
+    int n_start = thread_id * rows_per_thread;
+    int n_end = n_start + rows_per_thread;
+    if (n_end > t->N) n_end = t->N;
+
+    int8_t decoded[16384];
+    memset(decoded + t->K, 0, (size_t)(((t->K + 15) & ~15) - t->K));
+
+    for (int n = n_start; n < n_end; n++) {
+        const uint8_t *w_row = t->weight_packed + (size_t)n * t->packed_K;
+        base5_decode_row(w_row, decoded, t->packed_K, t->K);
+
+        int32x4_t vacc = vdupq_n_s32(0);
+        int k = 0;
+#ifdef __ARM_FEATURE_DOTPROD
+        for (; k + 16 <= t->K; k += 16) {
+            vacc = vdotq_s32(vacc, vld1q_s8(t->input_q + k),
+                                    vld1q_s8(decoded + k));
+        }
+#else
+        for (; k + 16 <= t->K; k += 16) {
+            int8x16_t vi = vld1q_s8(t->input_q + k);
+            int8x16_t vw = vld1q_s8(decoded + k);
+            vacc = vpadalq_s16(vacc, vmull_s8(vget_low_s8(vi), vget_low_s8(vw)));
+            vacc = vpadalq_s16(vacc, vmull_s8(vget_high_s8(vi), vget_high_s8(vw)));
+        }
+#endif
+        int32_t total = vaddvq_s32(vacc);
+        for (; k < t->K; k++)
+            total += (int32_t)t->input_q[k] * (int32_t)decoded[k];
+        t->output[n] = (float)total * t->dequant_scale;
+    }
+}
+
+#else
+/* Scalar fallback */
+
+static void base5_matmul_pool_fn(void *arg, int thread_id, int num_threads) {
+    Base5MatmulTask *t = (Base5MatmulTask *)arg;
+    int rows_per_thread = (t->N + num_threads - 1) / num_threads;
+    int n_start = thread_id * rows_per_thread;
+    int n_end = n_start + rows_per_thread;
+    if (n_end > t->N) n_end = t->N;
+
+    for (int n = n_start; n < n_end; n++) {
+        const uint8_t *w_row = t->weight_packed + (size_t)n * t->packed_K;
+        int32_t acc = 0;
+        int k = 0;
+        int j_end = t->packed_K;
+        if (t->K % 5 != 0) j_end--;
+        for (int j = 0; j < j_end; j++) {
+            const int8_t *vals = BASE5_LUT[w_row[j]];
+            acc += t->input_q[k]   * (int32_t)vals[0];
+            acc += t->input_q[k+1] * (int32_t)vals[1];
+            acc += t->input_q[k+2] * (int32_t)vals[2];
+            acc += t->input_q[k+3] * (int32_t)vals[3];
+            acc += t->input_q[k+4] * (int32_t)vals[4];
+            k += 5;
+        }
+        if (t->K % 5 != 0) {
+            const int8_t *vals = BASE5_LUT[w_row[j_end]];
+            int rem = t->K - k;
+            for (int r = 0; r < rem; r++)
+                acc += t->input_q[k + r] * (int32_t)vals[r];
+        }
+        t->output[n] = (float)acc * t->dequant_scale;
+    }
+}
+
+#endif
+
+void ternary_matmul_base5(
+    const float   *input,
+    const uint8_t *weight_packed,
+    float          scale,
+    float         *output,
+    int            M,
+    int            K,
+    int            N
+) {
+    int packed_K = (K + 4) / 5;
+
+    if (K > s_input_q_cap) {
+        free(s_input_q);
+        s_input_q = (int8_t *)malloc((size_t)K * sizeof(int8_t));
+        s_input_q_cap = K;
+    }
+    int8_t *input_q = s_input_q;
+
+    for (int m = 0; m < M; m++) {
+        const float *inp_row = input + m * K;
+
+        /* Step 1: Activation quantization (SIMD-accelerated, same as 2-bit) */
+#ifdef USE_AVX2
+        __m256 vabsmax = _mm256_setzero_ps();
+        const __m256 absmask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+        int k = 0;
+        for (; k + 8 <= K; k += 8) {
+            __m256 v = _mm256_loadu_ps(inp_row + k);
+            vabsmax = _mm256_max_ps(vabsmax, _mm256_and_ps(v, absmask));
+        }
+        __m128 mhi = _mm256_extractf128_ps(vabsmax, 1);
+        __m128 mlo = _mm256_castps256_ps128(vabsmax);
+        __m128 m4 = _mm_max_ps(mhi, mlo);
+        m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+        m4 = _mm_max_ss(m4, _mm_shuffle_ps(m4, m4, 1));
+        float abs_max = _mm_cvtss_f32(m4);
+        for (; k < K; k++) {
+            float a = fabsf(inp_row[k]);
+            if (a > abs_max) abs_max = a;
+        }
+#elif defined(USE_NEON)
+        float32x4_t vmax = vdupq_n_f32(0.0f);
+        int k = 0;
+        for (; k + 4 <= K; k += 4) {
+            vmax = vmaxq_f32(vmax, vabsq_f32(vld1q_f32(inp_row + k)));
+        }
+        float abs_max = vmaxvq_f32(vmax);
+        for (; k < K; k++) {
+            float a = fabsf(inp_row[k]);
+            if (a > abs_max) abs_max = a;
+        }
+#else
+        float abs_max = 0.0f;
+        for (int k = 0; k < K; k++) {
+            float a = fabsf(inp_row[k]);
+            if (a > abs_max) abs_max = a;
+        }
+#endif
+        if (abs_max < 1e-5f) abs_max = 1e-5f;
+        float input_scale = 127.0f / abs_max;
+
+#ifdef USE_AVX2
+        {
+            __m256 vscale = _mm256_set1_ps(input_scale);
+            __m256 vlo = _mm256_set1_ps(-128.0f);
+            __m256 vhi = _mm256_set1_ps(127.0f);
+            k = 0;
+            for (; k + 8 <= K; k += 8) {
+                __m256 v = _mm256_mul_ps(_mm256_loadu_ps(inp_row + k), vscale);
+                v = _mm256_round_ps(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+                v = _mm256_max_ps(vlo, _mm256_min_ps(v, vhi));
+                __m256i i32 = _mm256_cvtps_epi32(v);
+                __m256i i16 = _mm256_packs_epi32(i32, _mm256_setzero_si256());
+                i16 = _mm256_permute4x64_epi64(i16, 0xD8);
+                __m128i i8 = _mm_packs_epi16(_mm256_castsi256_si128(i16),
+                                              _mm_setzero_si128());
+                _mm_storel_epi64((__m128i *)(input_q + k), i8);
+            }
+            for (; k < K; k++) {
+                float x_q = rintf(inp_row[k] * input_scale);
+                if (x_q < -128.0f) x_q = -128.0f;
+                if (x_q > 127.0f) x_q = 127.0f;
+                input_q[k] = (int8_t)x_q;
+            }
+        }
+#elif defined(USE_NEON)
+        {
+            float32x4_t vscale = vdupq_n_f32(input_scale);
+            float32x4_t vnlo = vdupq_n_f32(-128.0f);
+            float32x4_t vnhi = vdupq_n_f32(127.0f);
+            k = 0;
+            for (; k + 8 <= K; k += 8) {
+                float32x4_t a = vmulq_f32(vld1q_f32(inp_row + k), vscale);
+                float32x4_t b = vmulq_f32(vld1q_f32(inp_row + k + 4), vscale);
+                a = vminq_f32(vmaxq_f32(vrndnq_f32(a), vnlo), vnhi);
+                b = vminq_f32(vmaxq_f32(vrndnq_f32(b), vnlo), vnhi);
+                int16x4_t sa = vmovn_s32(vcvtq_s32_f32(a));
+                int16x4_t sb = vmovn_s32(vcvtq_s32_f32(b));
+                vst1_s8(input_q + k, vmovn_s16(vcombine_s16(sa, sb)));
+            }
+            for (; k < K; k++) {
+                float x_q = rintf(inp_row[k] * input_scale);
+                if (x_q < -128.0f) x_q = -128.0f;
+                if (x_q > 127.0f) x_q = 127.0f;
+                input_q[k] = (int8_t)x_q;
+            }
+        }
+#else
+        for (int k = 0; k < K; k++) {
+            float x_q = rintf(inp_row[k] * input_scale);
+            if (x_q < -128.0f) x_q = -128.0f;
+            if (x_q > 127.0f) x_q = 127.0f;
+            input_q[k] = (int8_t)x_q;
+        }
+#endif
+
+        float dequant_scale = scale / input_scale;
+        float *out_row = output + m * N;
+
+        Base5MatmulTask task;
+        task.input_q = input_q;
+        task.weight_packed = weight_packed;
+        task.output = out_row;
+        task.dequant_scale = dequant_scale;
+        task.K = K;
+        task.N = N;
+        task.packed_K = packed_K;
+        pool_dispatch(base5_matmul_pool_fn, &task);
+    }
+}
+
+/* ============================================================================
+ * BF16 MatMul (for non-quantized layers like lm_head)
+ * ============================================================================
+ * output = input_f32 @ weight_bf16^T
+ * weight is [N, K] stored as bf16 (uint16), row-major.
+ */
+
+typedef struct {
+    const float    *input;
+    const uint16_t *weight;
+    float          *output;
+    int             K;
+    int             N;
+} BF16MatmulTask;
+
+#ifdef USE_AVX2
+static void bf16_matmul_pool_fn(void *arg, int thread_id, int num_threads) {
+    BF16MatmulTask *t = (BF16MatmulTask *)arg;
+    int rows_per_thread = (t->N + num_threads - 1) / num_threads;
+    int n_start = thread_id * rows_per_thread;
+    int n_end = n_start + rows_per_thread;
+    if (n_end > t->N) n_end = t->N;
+
+    for (int n = n_start; n < n_end; n++) {
+        const uint16_t *w_row = t->weight + (size_t)n * t->K;
+
+        if (n + 1 < n_end) {
+            __builtin_prefetch(t->weight + (size_t)(n + 1) * t->K, 0, 1);
+        }
+
+        __m256 acc = _mm256_setzero_ps();
+        int k = 0;
+        for (; k + 8 <= t->K; k += 8) {
+            __m128i bf16_vals = _mm_loadu_si128((const __m128i *)(w_row + k));
+            __m256i i32 = _mm256_cvtepu16_epi32(bf16_vals);
+            __m256 wf = _mm256_castsi256_ps(_mm256_slli_epi32(i32, 16));
+            __m256 inp = _mm256_loadu_ps(t->input + k);
+            acc = _mm256_fmadd_ps(wf, inp, acc);
+        }
+        /* Horizontal sum */
+        __m128 hi = _mm256_extractf128_ps(acc, 1);
+        __m128 lo = _mm256_castps256_ps128(acc);
+        __m128 s4 = _mm_add_ps(hi, lo);
+        s4 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+        s4 = _mm_add_ss(s4, _mm_shuffle_ps(s4, s4, 1));
+        float sum = _mm_cvtss_f32(s4);
+        /* Scalar tail */
+        for (; k < t->K; k++) {
+            uint32_t f32 = (uint32_t)w_row[k] << 16;
+            float wf;
+            memcpy(&wf, &f32, 4);
+            sum += t->input[k] * wf;
+        }
+        t->output[n] = sum;
+    }
+}
+#else
+static void bf16_matmul_pool_fn(void *arg, int thread_id, int num_threads) {
+    BF16MatmulTask *t = (BF16MatmulTask *)arg;
+    int rows_per_thread = (t->N + num_threads - 1) / num_threads;
+    int n_start = thread_id * rows_per_thread;
+    int n_end = n_start + rows_per_thread;
+    if (n_end > t->N) n_end = t->N;
+
+    for (int n = n_start; n < n_end; n++) {
+        const uint16_t *w_row = t->weight + (size_t)n * t->K;
+        float sum = 0.0f;
+        for (int k = 0; k < t->K; k++) {
+            uint32_t f32 = (uint32_t)w_row[k] << 16;
+            float wf;
+            memcpy(&wf, &f32, 4);
+            sum += t->input[k] * wf;
+        }
+        t->output[n] = sum;
+    }
+}
+#endif
+
+void matmul_bf16(
+    const float    *input,   /* (M, K) */
+    const uint16_t *weight,  /* (N, K) bf16 */
+    float          *output,  /* (M, N) */
+    int             M,
+    int             K,
+    int             N
+) {
+    for (int m = 0; m < M; m++) {
+        BF16MatmulTask task;
+        task.input  = input + m * K;
+        task.weight = weight;
+        task.output = output + m * N;
+        task.K = K;
+        task.N = N;
+        pool_dispatch(bf16_matmul_pool_fn, &task);
+    }
+}
+
+/* ============================================================================
  * Softmax
  * ============================================================================ */
 
@@ -1220,6 +1622,64 @@ void bf16_to_float_vec(const uint16_t *src, float *dst, int n) {
         uint32_t f32 = (uint32_t)src[i] << 16;
         memcpy(&dst[i], &f32, 4);
     }
+#endif
+}
+
+/* ============================================================================
+ * Float vector helpers (SIMD-accelerated)
+ * ============================================================================ */
+
+float vec_dot_f32(const float *a, const float *b, int n) {
+#ifdef USE_AVX2
+    __m256 acc = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        acc = _mm256_fmadd_ps(_mm256_loadu_ps(a + i),
+                              _mm256_loadu_ps(b + i), acc);
+    }
+    __m128 lo = _mm256_castps256_ps128(acc);
+    __m128 hi = _mm256_extractf128_ps(acc, 1);
+    __m128 s4 = _mm_add_ps(lo, hi);
+    s4 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+    s4 = _mm_add_ss(s4, _mm_shuffle_ps(s4, s4, 1));
+    float sum = _mm_cvtss_f32(s4);
+    for (; i < n; i++) sum += a[i] * b[i];
+    return sum;
+#elif defined(USE_NEON)
+    float32x4_t vacc = vdupq_n_f32(0.0f);
+    int i = 0;
+    for (; i + 4 <= n; i += 4)
+        vacc = vfmaq_f32(vacc, vld1q_f32(a + i), vld1q_f32(b + i));
+    float sum = vaddvq_f32(vacc);
+    for (; i < n; i++) sum += a[i] * b[i];
+    return sum;
+#else
+    float sum = 0.0f;
+    for (int i = 0; i < n; i++) sum += a[i] * b[i];
+    return sum;
+#endif
+}
+
+void vec_fma_f32(float *dst, const float *src, float alpha, int n) {
+#ifdef USE_AVX2
+    __m256 va = _mm256_set1_ps(alpha);
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 d = _mm256_loadu_ps(dst + i);
+        __m256 s = _mm256_loadu_ps(src + i);
+        _mm256_storeu_ps(dst + i, _mm256_fmadd_ps(va, s, d));
+    }
+    for (; i < n; i++) dst[i] += alpha * src[i];
+#elif defined(USE_NEON)
+    float32x4_t va = vdupq_n_f32(alpha);
+    int i = 0;
+    for (; i + 4 <= n; i += 4) {
+        float32x4_t d = vld1q_f32(dst + i);
+        vst1q_f32(dst + i, vfmaq_f32(d, va, vld1q_f32(src + i)));
+    }
+    for (; i < n; i++) dst[i] += alpha * src[i];
+#else
+    for (int i = 0; i < n; i++) dst[i] += alpha * src[i];
 #endif
 }
 
@@ -1536,8 +1996,17 @@ void ops_opencl_shutdown(void) {
     g_use_gpu = 0;
 }
 
+/* Global packing flag: set by model_load when base-5 format detected */
+static int g_packing_base5 = 0;
+void ops_set_packing_base5(int flag) { g_packing_base5 = flag; }
+
 int ternary_matmul_cl(const float *input, const uint8_t *weight_packed, float scale,
                       float *output, int M, int K, int N) {
+    /* Base-5 format: always CPU (no GPU kernel yet) */
+    if (g_packing_base5) {
+        ternary_matmul_base5(input, weight_packed, scale, output, M, K, N);
+        return 0;
+    }
     /* GPU only for decode (M=1); batch/prefill uses CPU thread pool */
     if (!g_use_gpu || M != 1) {
         ternary_matmul(input, weight_packed, scale, output, M, K, N);
@@ -1863,8 +2332,9 @@ void gated_delta_net_reset_state(GatedDeltaNetLayer *gdn) {
 static void gdn_matmul(const float *input, const PackedLinear *pl,
                         float *output, int M, int K, int N) {
     if (pl->dtype == 0) {
-        /* Packed ternary uint8 */
-        ternary_matmul(input, pl->weight, pl->scale, output, M, K, N);
+        /* Packed ternary uint8 — dispatch via ternary_matmul_cl
+         * which selects base-5 or 2-bit decode based on g_packing_base5 */
+        ternary_matmul_cl(input, pl->weight, pl->scale, output, M, K, N);
     } else {
         /* bf16 or f32 fallback: naive matmul (slow but correct) */
         const uint16_t *w_bf16 = (const uint16_t *)pl->weight;

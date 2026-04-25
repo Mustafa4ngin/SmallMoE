@@ -27,6 +27,7 @@ typedef struct {
     float *V;         /* (max_seq, kv_heads * head_dim) */
     float *hidden;    /* (max_seq, hidden) */
     float *layer_out; /* (max_seq, hidden) */
+    float *moe_tmp;   /* MoE expert temp buffer (3 * intermediate_size) */
     int   *pos_ids;   /* (max_seq) */
     int    max_seq;
 } ForwardBufs;
@@ -39,7 +40,8 @@ static int bufs_ensure(const Config *cfg, int max_seq) {
     /* Free old if any */
     free(g_bufs.buf_a); free(g_bufs.buf_b); free(g_bufs.buf_c);
     free(g_bufs.Q); free(g_bufs.K); free(g_bufs.V);
-    free(g_bufs.hidden); free(g_bufs.layer_out); free(g_bufs.pos_ids);
+    free(g_bufs.hidden); free(g_bufs.layer_out); free(g_bufs.moe_tmp);
+    free(g_bufs.pos_ids);
 
     int h = cfg->hidden_size;
     int ffn = cfg->intermediate_size;
@@ -55,11 +57,14 @@ static int bufs_ensure(const Config *cfg, int max_seq) {
     g_bufs.V         = (float *)calloc((size_t)max_seq * cfg->num_key_value_heads * cfg->head_dim, sizeof(float));
     g_bufs.hidden    = (float *)calloc((size_t)max_seq * h, sizeof(float));
     g_bufs.layer_out = (float *)calloc((size_t)max_seq * h, sizeof(float));
+    /* MoE temp: 3 buffers of intermediate_size for single-token expert FFN */
+    g_bufs.moe_tmp   = cfg->is_moe ? (float *)calloc(3 * (size_t)ffn, sizeof(float)) : NULL;
     g_bufs.pos_ids   = (int *)calloc((size_t)max_seq, sizeof(int));
 
     if (!g_bufs.buf_a || !g_bufs.buf_b || !g_bufs.buf_c ||
         !g_bufs.Q || !g_bufs.K || !g_bufs.V ||
-        !g_bufs.hidden || !g_bufs.layer_out || !g_bufs.pos_ids) {
+        !g_bufs.hidden || !g_bufs.layer_out || !g_bufs.pos_ids ||
+        (cfg->is_moe && !g_bufs.moe_tmp)) {
         fprintf(stderr, "Error: forward buffer allocation failed (OOM)\n");
         return -1;
     }
@@ -103,16 +108,11 @@ static void ffn_forward(FFNLayer *ffn, const Config *cfg,
         return;
     }
 
-    /* Derive actual FFN dim from packed weight shape */
+    /* FFN dimensions (always real/unpacked, set by load_packed_linear from config) */
     int gate_out = ffn->gate_proj.out_features;
     int gate_in  = ffn->gate_proj.in_features;
     int down_in  = ffn->down_proj.in_features;
     int down_out = ffn->down_proj.out_features;
-
-    /* For packed ternary (dtype=0): out_features is packed/4, real = *4 */
-    if (ffn->gate_proj.dtype == 0) gate_out *= 4;
-    if (ffn->down_proj.dtype == 0) { down_out *= 4; }
-    /* down_proj in_features is NOT packed (it's the K dimension) */
 
     /* post_attention_layernorm -> buf_a */
     for (int s = 0; s < seq_len; s++) {
@@ -153,6 +153,122 @@ static void ffn_forward(FFNLayer *ffn, const Config *cfg,
     /* Residual: output = input + ffn_output */
     for (int s = 0; s < seq_len; s++) {
         elemwise_add(input + s * h, buf_a + s * h, output + s * h, h);
+    }
+}
+
+/* ============================================================================
+ * MoE FFN forward (Mixture of Experts)
+ * ============================================================================
+ * For each token: router(hidden) -> softmax -> top-K experts -> weighted sum
+ */
+
+static void moe_ffn_forward(MoELayer *moe, const Config *cfg,
+                              const float *input, float *output,
+                              int seq_len) {
+    int h = cfg->hidden_size;
+    int ffn_dim = cfg->intermediate_size;
+    int ne = moe->num_experts;
+    int topk = moe->num_experts_per_tok;
+    float eps = cfg->rms_norm_eps;
+
+    /* Dedicated MoE temp buffers (each intermediate_size floats) */
+    float *m_buf_a = g_bufs.moe_tmp;
+    float *m_buf_b = g_bufs.moe_tmp + ffn_dim;
+    float *m_buf_c = g_bufs.moe_tmp + 2 * ffn_dim;
+
+    /* Process each token independently */
+    for (int s = 0; s < seq_len; s++) {
+        const float *tok_in = input + s * h;
+        float *tok_out = output + s * h;
+
+        /* Router: SIMD dot product of hidden with gate_weight rows */
+        float router_logits[ne];
+        for (int e = 0; e < ne; e++) {
+            router_logits[e] = vec_dot_f32(tok_in, moe->gate_weight + e * h, h);
+        }
+
+        /* Softmax over router logits */
+        float max_logit = router_logits[0];
+        for (int e = 1; e < ne; e++) {
+            if (router_logits[e] > max_logit) max_logit = router_logits[e];
+        }
+        float sum_exp = 0.0f;
+        for (int e = 0; e < ne; e++) {
+            router_logits[e] = expf(router_logits[e] - max_logit);
+            sum_exp += router_logits[e];
+        }
+        for (int e = 0; e < ne; e++) {
+            router_logits[e] /= sum_exp;
+        }
+
+        /* Top-K selection */
+        int top_idx[topk];
+        float top_weight[topk];
+        for (int k = 0; k < topk; k++) {
+            int best = -1;
+            float best_val = -1e30f;
+            for (int e = 0; e < ne; e++) {
+                /* Skip already selected */
+                int skip = 0;
+                for (int j = 0; j < k; j++) {
+                    if (top_idx[j] == e) { skip = 1; break; }
+                }
+                if (skip) continue;
+                if (router_logits[e] > best_val) {
+                    best_val = router_logits[e];
+                    best = e;
+                }
+            }
+            top_idx[k] = best;
+            top_weight[k] = best_val;
+        }
+
+        /* Renormalize top-K weights */
+        float wsum = 0.0f;
+        for (int k = 0; k < topk; k++) wsum += top_weight[k];
+        float inv_wsum = 1.0f / (wsum + 1e-9f);
+        for (int k = 0; k < topk; k++) top_weight[k] *= inv_wsum;
+
+        /* Zero output for this token */
+        memset(tok_out, 0, (size_t)h * sizeof(float));
+
+        /* Run each selected expert and accumulate */
+        for (int k = 0; k < topk; k++) {
+            int eidx = top_idx[k];
+            float w = top_weight[k];
+            FFNLayer *exp = &moe->experts[eidx];
+
+            if (!exp->gate_proj.weight) continue;
+
+            int gate_out = exp->gate_proj.out_features;
+            int gate_in  = exp->gate_proj.in_features;
+            int down_in  = exp->down_proj.in_features;
+            int down_out = exp->down_proj.out_features;
+
+            /* gate_proj: tok_in -> norm -> matmul -> m_buf_a */
+            safe_rms_norm(tok_in, exp->gate_proj_norm.weight,
+                          m_buf_c, h, eps);
+            ternary_matmul_cl(m_buf_c, exp->gate_proj.weight, exp->gate_proj.scale,
+                              m_buf_a, 1, gate_in, gate_out);
+
+            /* up_proj: tok_in -> norm -> matmul -> m_buf_b */
+            safe_rms_norm(tok_in, exp->up_proj_norm.weight,
+                          m_buf_c, h, eps);
+            ternary_matmul_cl(m_buf_c, exp->up_proj.weight, exp->up_proj.scale,
+                              m_buf_b, 1, gate_in, gate_out);
+
+            /* SiLU(gate) * up */
+            silu_mul(m_buf_a, m_buf_b, m_buf_a, gate_out);
+
+            /* down_proj: m_buf_a -> norm -> matmul -> m_buf_b */
+            safe_rms_norm(m_buf_a, exp->down_proj_norm.weight,
+                          m_buf_a, gate_out, eps);
+            ternary_matmul_cl(m_buf_a, exp->down_proj.weight, exp->down_proj.scale,
+                              m_buf_c, 1, down_in, down_out);
+
+            /* Weighted accumulate: tok_out += w * expert_output (SIMD) */
+            vec_fma_f32(tok_out, m_buf_c, w, h);
+        }
     }
 }
 
@@ -200,9 +316,8 @@ static void full_attn_layer_forward(Layer *layer, const Config *cfg,
     int kv_heads_hd = kv_heads * hd;
     float eps = cfg->rms_norm_eps;
 
-    /* q_proj output dimension: with attn_output_gate, q_proj outputs 2x (Q + gate) */
+    /* q_proj output dimension (real, set by load_packed_linear from config) */
     int q_proj_out = layer->attn.q_proj.out_features;
-    if (layer->attn.q_proj.dtype == 0) q_proj_out *= 4; /* unpack */
 
     float *buf_a = g_bufs.buf_a;
     float *buf_b = g_bufs.buf_b;
@@ -338,9 +453,24 @@ static void full_attn_layer_forward(Layer *layer, const Config *cfg,
         elemwise_add(input + s * h, attn_out + s * h, output + s * h, h);
     }
 
-    /* FFN */
-    ffn_forward(&layer->ffn, cfg, output, output, seq_len,
-                g_bufs.buf_a, g_bufs.buf_b, g_bufs.buf_c);
+    /* FFN: dense or MoE */
+    if (layer->layer_type == 2) {
+        /* MoE FFN: post_attention_layernorm then MoE dispatch */
+        float *moe_in = g_bufs.buf_a;
+        for (int s = 0; s < seq_len; s++) {
+            safe_rms_norm(output + s * h, layer->ffn.post_attention_layernorm.weight,
+                          moe_in + s * h, h, eps);
+        }
+        float *moe_out = g_bufs.buf_b;
+        moe_ffn_forward(&layer->moe, cfg, moe_in, moe_out, seq_len);
+        /* Residual: output = output + moe_out */
+        for (int s = 0; s < seq_len; s++) {
+            elemwise_add(output + s * h, moe_out + s * h, output + s * h, h);
+        }
+    } else {
+        ffn_forward(&layer->ffn, cfg, output, output, seq_len,
+                    g_bufs.buf_a, g_bufs.buf_b, g_bufs.buf_c);
+    }
 }
 
 /* ============================================================================
@@ -372,6 +502,7 @@ void model_forward(Model *m, int *input_ids, int seq_len,
     float *layer_out = g_bufs.layer_out;
     for (int l = 0; l < cfg->num_layers; l++) {
         Layer *layer = &m->layers[l];
+
         if (layer->layer_type == 1) {
             gdn_layer_forward(layer, cfg, hidden, layer_out, seq_len);
         } else {
@@ -381,6 +512,7 @@ void model_forward(Model *m, int *input_ids, int seq_len,
         float *tmp = hidden;
         hidden = layer_out;
         layer_out = tmp;
+
     }
     if (cache != NULL) cache->seq_len += seq_len;
     if (tq_cache != NULL) tq_cache->seq_len += seq_len;
@@ -397,8 +529,17 @@ void model_forward(Model *m, int *input_ids, int seq_len,
         rms_norm(last_hidden, m->lm_head_rms_norm.weight,
                  last_hidden, h, cfg->rms_norm_eps);
     }
-    ternary_matmul_cl(last_hidden, m->lm_head.weight, m->lm_head.scale,
-                      logits_out, 1, h, V);
+    if (m->lm_head.dtype == 1) {
+        /* bf16 lm_head: use float matmul (mmap'd bf16 data) */
+        matmul_bf16(last_hidden, (const uint16_t *)m->lm_head.weight,
+                    logits_out, 1, h, V);
+    } else {
+        ternary_matmul_cl(last_hidden, m->lm_head.weight, m->lm_head.scale,
+                          logits_out, 1, h, V);
+    }
+
+
+
 }
 
 /* ============================================================================
@@ -408,6 +549,7 @@ void model_forward(Model *m, int *input_ids, int seq_len,
 /* Simple xorshift32 RNG */
 static unsigned int xorshift32(unsigned int *state) {
     unsigned int x = *state;
+    if (x == 0) x = 0x12345678u;  /* xorshift has fixed point at 0 */
     x ^= x << 13;
     x ^= x >> 17;
     x ^= x << 5;
@@ -561,7 +703,7 @@ int model_generate_ex(Model *m, int *prompt, int prompt_len,
 
         if (callback && callback(next_token, cb_data)) break;
         if (next_token == m->config.eos_token_id) break;
-        if (next_token == 248044) break;  /* Qwen3.5: <|endoftext|> */
+        if (m->config.eos_token_id2 >= 0 && next_token == m->config.eos_token_id2) break;
     }
 
     /* DO NOT free static buffer */

@@ -63,6 +63,25 @@ void ternary_matmul(
     int            N
 );
 
+/* Base-5 ternary matmul: 5 values per byte, LUT decode.
+ *
+ * weight_packed: 1D uint8 array, length = N * ceil(K/5)
+ *   Row-major: row i starts at offset i * packed_K
+ *   Each byte encodes 5 consecutive ternary values via base-3:
+ *     byte = v0 + v1*3 + v2*9 + v3*27 + v4*81
+ *
+ * Must call base5_init_lut() once before first use.
+ */
+void ternary_matmul_base5(
+    const float   *input,         /* (M, K) */
+    const uint8_t *weight_packed, /* (N * packed_K) flat */
+    float          scale,
+    float         *output,        /* (M, N) */
+    int            M,
+    int            K,
+    int            N
+);
+
 /* ============================================================================
  * Rotary Position Embedding (RoPE)
  * ============================================================================
@@ -174,6 +193,12 @@ void sigmoid_mul_inplace(
 /* BF16 -> float vector conversion (NEON-accelerated on AArch64) */
 void bf16_to_float_vec(const uint16_t *src, float *dst, int n);
 
+/* SIMD-accelerated float dot product: sum(a[i]*b[i]) */
+float vec_dot_f32(const float *a, const float *b, int n);
+
+/* SIMD-accelerated fused multiply-add: dst[i] += alpha * src[i] */
+void vec_fma_f32(float *dst, const float *src, float alpha, int n);
+
 /* ============================================================================
  * Reshape / Transpose helpers
  * ============================================================================
@@ -236,6 +261,19 @@ void gqa_attention_causal(
     int          num_kv_heads,
     int          head_dim
 );
+
+/* BF16 matmul: output = input_f32 @ weight_bf16^T (for non-quantized layers) */
+void matmul_bf16(
+    const float    *input,   /* (M, K) */
+    const uint16_t *weight,  /* (N, K) bf16 */
+    float          *output,  /* (M, N) */
+    int             M,
+    int             K,
+    int             N
+);
+
+/* Global packing format flag (set once at model load) */
+void ops_set_packing_base5(int flag);
 
 /* OpenCL GPU acceleration (Mali-G610 MC4 on Dimensity 7200 Ultra for Redmi Note 13 Pro 5G) */
 int  ops_opencl_init(void);
