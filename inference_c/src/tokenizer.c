@@ -588,14 +588,15 @@ static Segment *split_special_tokens(Tokenizer *tok, const char *text, int text_
         }
         if (matched) continue;
 
-        /* Normal text: consume until next special token or end */
+        /* Normal text: consume until next special token (that IS in vocab) or end */
         int seg_start = pos;
         while (pos < text_len) {
             int found = 0;
             for (int s = 0; SPECIAL_PATTERNS[s]; s++) {
                 int slen = strlen(SPECIAL_PATTERNS[s]);
                 if (pos + slen <= text_len && memcmp(text + pos, SPECIAL_PATTERNS[s], slen) == 0) {
-                    found = 1; break;
+                    int sid = vocab_hash_lookup(tok, SPECIAL_PATTERNS[s], slen);
+                    if (sid >= 0) { found = 1; break; }
                 }
             }
             if (found) break;

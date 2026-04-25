@@ -82,9 +82,22 @@ def build_merges(vocab: Dict[str, int], merges: List[Tuple[str, str]]) -> List[T
 
 
 def get_special_ids(specials: Dict[str, int], args) -> Tuple[int, int, int]:
-    """Resolve bos / eos / pad ids"""
-    bos = args.bos if args.bos is not None else specials.get("<|im_start|>", -1)
-    eos = args.eos if args.eos is not None else specials.get("<|im_end|>", -1)
+    """Resolve bos / eos / pad ids with fallbacks for multiple model families"""
+    if args.bos is not None:
+        bos = args.bos
+    else:
+        # Try Qwen first, then Mixtral/Llama, then generic
+        bos = specials.get("<|im_start|>",
+              specials.get("<s>",
+              specials.get("[BOS]", -1)))
+
+    if args.eos is not None:
+        eos = args.eos
+    else:
+        eos = specials.get("<|im_end|>",
+              specials.get("</s>",
+              specials.get("[EOS]", -1)))
+
     pad = args.pad if args.pad is not None else bos
     return bos, eos, pad
 
