@@ -5,16 +5,13 @@ Quantizes all linear weights to 1.58-bit ternary {-1, 0, +1} packed uint8.
 Keeps norms, embedding, and MoE router gate as bf16/f32.
 
 Supports two packing modes:
-  --packing 2bit   : 4 values/byte (codys12 layout, legacy)
-  --packing base5  : 5 values/byte (1.6 bit/value, 20% smaller)
-
-See TECHNICAL_BASE5.md for details on the base-5 packing format.
+  --packing 2bit   : 4 values/byte, fast SIMD decode (default)
+  --packing base5  : 5 values/byte, 20% smaller but 10x slower decode
 
 Usage:
     python conversion/convert_mixtral_to_ternary.py \\
         --input-dir  ~/Masaüstü/FastLLM/Mixtral-8x7B \\
-        --output     ~/Masaüstü/FastLLM/Mixtral-8x7B/model_ternary.safetensors \\
-        --packing    base5
+        --output     ~/Masaüstü/FastLLM/Mixtral-8x7B/model_ternary.safetensors
 """
 
 import argparse
@@ -298,9 +295,9 @@ def main():
                         help="Directory containing Mixtral safetensors shards")
     parser.add_argument("--output", type=str, required=True,
                         help="Output packed ternary safetensors path")
-    parser.add_argument("--packing", type=str, default="base5",
+    parser.add_argument("--packing", type=str, default="2bit",
                         choices=["2bit", "base5"],
-                        help="Packing format: base5 (5/byte, default) or 2bit (4/byte, legacy)")
+                        help="Packing format: 2bit (4/byte, default) or base5 (5/byte, legacy)")
     args = parser.parse_args()
     convert(args)
 
