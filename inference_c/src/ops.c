@@ -319,7 +319,7 @@ static int s_input_q_cap = 0;
 
 /* GDN pre-allocated scratch (forward-declared; used by ops_thread_pool_shutdown) */
 static struct {
-    float *qkv, *z_buf, *a_buf, *b_buf, *tmp;
+    float *qkv, *z_buf, *a_buf, *b_buf, *tmp, *conv;
     int    cap_qkv, cap_hidden, cap_heads;
 } s_gdn = {0};
 static float *g_rope_inv_freq = NULL;
@@ -362,7 +362,7 @@ static void *pool_worker(void *arg) {
         my_gen = cur_gen;
 
         /* Execute task */
-        g_pool.fn(g_pool.fn_arg, tid, g_pool.num_threads);
+        g_pool.fn(g_pool.fn_arg, tid, g_pool.num_threads + 1);
 
         /* Signal completion */
         atomic_fetch_add_explicit(&g_pool.done_count, 1, memory_order_release);
@@ -403,7 +403,7 @@ void ops_thread_pool_shutdown(void) {
     free(g_rope_inv_freq); g_rope_inv_freq = NULL; g_rope_inv_freq_dim = 0;
     free(s_attn_scores); s_attn_scores = NULL; s_attn_cap = 0;
     free(s_gdn.qkv); free(s_gdn.z_buf); free(s_gdn.a_buf);
-    free(s_gdn.b_buf); free(s_gdn.tmp);
+    free(s_gdn.b_buf); free(s_gdn.tmp); free(s_gdn.conv);
     memset(&s_gdn, 0, sizeof(s_gdn));
 }
 
@@ -418,7 +418,9 @@ static void pool_dispatch(pool_fn fn, void *arg) {
     atomic_store_explicit(&g_pool.done_count, 0, memory_order_relaxed);
     /* Release: workers will see fn/fn_arg after they observe new generation */
     atomic_fetch_add_explicit(&g_pool.generation, 1, memory_order_release);
-    /* Spin until all workers signal completion */
+    /* Main thread does its share (work-stealing: grabs chunks; static: gets last partition) */
+    fn(arg, g_pool.num_threads, g_pool.num_threads + 1);
+    /* Spin until all worker threads signal completion */
     while (atomic_load_explicit(&g_pool.done_count, memory_order_acquire)
            < g_pool.num_threads)
         cpu_relax();
@@ -566,6 +568,7 @@ typedef struct {
     int            N;
     int            n_start;        /* output neuron range */
     int            n_end;
+    atomic_int     next_chunk;     /* work-stealing counter */
 } MatmulTask;
 
 /*
@@ -776,35 +779,34 @@ static inline void matmul_4neurons(const int8_t *input_q, const uint8_t *packed_
 }
 #endif
 
-/* Pool-compatible matmul worker: each thread processes a range of packed rows */
+#define TWOBIT_STEAL_CHUNK 64
+
+/* Pool-compatible matmul worker with work-stealing */
 static void matmul_pool_fn(void *arg, int thread_id, int num_threads) {
+    (void)thread_id; (void)num_threads;
     MatmulTask *t = (MatmulTask *)arg;
     int quarter = t->N / 4;
 
-    /* Divide packed rows among threads */
-    int pr_per_thread = (quarter + num_threads - 1) / num_threads;
-    int pr_start = thread_id * pr_per_thread;
-    int pr_end   = pr_start + pr_per_thread;
-    if (pr_end > quarter) pr_end = quarter;
+    int steal_start;
+    while ((steal_start = atomic_fetch_add_explicit(&t->next_chunk, TWOBIT_STEAL_CHUNK,
+                                                     memory_order_relaxed)) < quarter) {
+        int steal_end = steal_start + TWOBIT_STEAL_CHUNK;
+        if (steal_end > quarter) steal_end = quarter;
 
-    for (int pr = pr_start; pr < pr_end; pr++) {
-        if (pr + 1 < pr_end) {
-            const uint8_t *next = t->weight_packed + (size_t)(pr + 1) * t->K;
-            __builtin_prefetch(next, 0, 1);
-            __builtin_prefetch(next + 64, 0, 1);
-            __builtin_prefetch(next + 128, 0, 1);
-            __builtin_prefetch(next + 192, 0, 1);
-            __builtin_prefetch(next + 256, 0, 1);
-            __builtin_prefetch(next + 320, 0, 1);
+        for (int pr = steal_start; pr < steal_end; pr++) {
+            if (pr + 1 < steal_end) {
+                __builtin_prefetch(t->weight_packed + (size_t)(pr + 1) * t->K, 0, 1);
+                __builtin_prefetch(t->weight_packed + (size_t)(pr + 1) * t->K + 64, 0, 1);
+            }
+            const uint8_t *w_row = t->weight_packed + (size_t)pr * t->K;
+            float out4[4];
+            matmul_4neurons(t->input_q, w_row, t->K, t->dequant_scale, out4);
+
+            t->output[pr]               = out4[0];
+            t->output[pr + quarter]     = out4[1];
+            t->output[pr + quarter * 2] = out4[2];
+            t->output[pr + quarter * 3] = out4[3];
         }
-        const uint8_t *w_row = t->weight_packed + (size_t)pr * t->K;
-        float out4[4];
-        matmul_4neurons(t->input_q, w_row, t->K, t->dequant_scale, out4);
-
-        t->output[pr]               = out4[0];
-        t->output[pr + quarter]     = out4[1];
-        t->output[pr + quarter * 2] = out4[2];
-        t->output[pr + quarter * 3] = out4[3];
     }
 }
 
@@ -944,6 +946,7 @@ void ternary_matmul(
         task.N = N;
         task.n_start = 0;
         task.n_end = N;
+        atomic_store_explicit(&task.next_chunk, 0, memory_order_relaxed);
         pool_dispatch(matmul_pool_fn, &task);
     }
 
@@ -970,7 +973,10 @@ typedef struct {
     int            K;
     int            N;
     int            packed_K;
+    atomic_int     next_chunk;   /* work-stealing row counter */
 } Base5MatmulTask;
+
+#define BASE5_STEAL_CHUNK 64
 
 /*
  * Decode one base5 weight row to int8 ternary values via LUT.
@@ -1011,17 +1017,13 @@ static inline void base5_decode_row(const uint8_t *w_row, int8_t *decoded,
 
 static void base5_matmul_pool_fn(void *arg, int thread_id, int num_threads) {
     Base5MatmulTask *t = (Base5MatmulTask *)arg;
-    int rows_per_thread = (t->N + num_threads - 1) / num_threads;
-    int n_start = thread_id * rows_per_thread;
-    int n_end = n_start + rows_per_thread;
-    if (n_end > t->N) n_end = t->N;
-    if (n_start >= n_end) return;
+    (void)thread_id; (void)num_threads;
 
     /* Pre-permute input_q into 5 sub-sampled buffers (one-time per thread).
      * sub[d][j] = input_q[5*j + d].  Aligns with the arithmetic decode
      * which produces ternary planes v0-v4 for 16 packed bytes at a time. */
     int pK = t->packed_K;
-    int8_t sub0[3280], sub1[3280], sub2[3280], sub3[3280], sub4[3280];
+    int8_t sub0[4096], sub1[4096], sub2[4096], sub3[4096], sub4[4096];
     memset(sub0, 0, sizeof(sub0));
     memset(sub1, 0, sizeof(sub1));
     memset(sub2, 0, sizeof(sub2));
@@ -1052,58 +1054,37 @@ static void base5_matmul_pool_fn(void *arg, int thread_id, int num_threads) {
     const __m128i ones_128  = _mm_set1_epi8(1);
     const __m128i ones16_128= _mm_set1_epi16(1);
 
-    for (int n = n_start; n < n_end; n++) {
-        const uint8_t *w_row = t->weight_packed + (size_t)n * pK;
+    int steal_start;
+    while ((steal_start = atomic_fetch_add_explicit(&t->next_chunk, BASE5_STEAL_CHUNK,
+                                                     memory_order_relaxed)) < t->N) {
+    int steal_end = steal_start + BASE5_STEAL_CHUNK;
+    if (steal_end > t->N) steal_end = t->N;
 
-        if (n + 1 < n_end) {
-            __builtin_prefetch(t->weight_packed + (size_t)(n + 1) * pK, 0, 1);
-            __builtin_prefetch(t->weight_packed + (size_t)(n + 1) * pK + 64, 0, 1);
-        }
+    /* ---- 2-row unrolled path: share input loads between row pairs ---- */
+    int n = steal_start;
+    for (; n + 1 < steal_end; n += 2) {
+        const uint8_t *wA = t->weight_packed + (size_t)n * pK;
+        const uint8_t *wB = t->weight_packed + (size_t)(n + 1) * pK;
 
-        __m256i acc01 = _mm256_setzero_si256();
-        __m256i acc23 = _mm256_setzero_si256();
-        __m128i acc4  = _mm_setzero_si128();
+        __builtin_prefetch(wA + 128, 0, 1);
+        __builtin_prefetch(wB, 0, 1);
+        __builtin_prefetch(wB + 128, 0, 1);
+
+        __m256i acc01A = _mm256_setzero_si256();
+        __m256i acc23A = _mm256_setzero_si256();
+        __m128i acc4A  = _mm_setzero_si128();
+        __m256i acc01B = _mm256_setzero_si256();
+        __m256i acc23B = _mm256_setzero_si256();
+        __m128i acc4B  = _mm_setzero_si128();
 
         int j = 0;
         for (; j + 16 <= pK; j += 16) {
-            /* --- Arithmetic decode: 16 packed bytes -> 5 planes of 16 int16 --- */
-            __m256i p = _mm256_cvtepu8_epi16(
-                            _mm_loadu_si128((const __m128i *)(w_row + j)));
-
-            __m256i q, r, v0, v1x, v2, v3x, v4;
-
-            q = _mm256_srli_epi16(_mm256_mullo_epi16(p, c171), 9);
-            r = _mm256_sub_epi16(p, _mm256_mullo_epi16(q, c3));
-            v0 = _mm256_sub_epi16(r, c1_16);  p = q;
-
-            q = _mm256_srli_epi16(_mm256_mullo_epi16(p, c171), 9);
-            r = _mm256_sub_epi16(p, _mm256_mullo_epi16(q, c3));
-            v1x = _mm256_sub_epi16(r, c1_16);  p = q;
-
-            q = _mm256_srli_epi16(_mm256_mullo_epi16(p, c171), 9);
-            r = _mm256_sub_epi16(p, _mm256_mullo_epi16(q, c3));
-            v2 = _mm256_sub_epi16(r, c1_16);  p = q;
-
-            q = _mm256_srli_epi16(_mm256_mullo_epi16(p, c171), 9);
-            r = _mm256_sub_epi16(p, _mm256_mullo_epi16(q, c3));
-            v3x = _mm256_sub_epi16(r, c1_16);  p = q;
-
-            v4 = _mm256_sub_epi16(p, c1_16);
-
-            /* Narrow to int8 and combine pairs (packs_epi16 per-lane layout):
-             * w01 = [v0[0..7], v1[0..7], v0[8..15], v1[8..15]] */
-            __m256i w01 = _mm256_packs_epi16(v0, v1x);
-            __m256i w23 = _mm256_packs_epi16(v2, v3x);
-            __m128i w4i = _mm_packs_epi16(_mm256_castsi256_si128(v4),
-                                          _mm256_extracti128_si256(v4, 1));
-
-            /* Load pre-permuted input in matching layout */
+            /* Load pre-permuted input ONCE (shared by both rows) */
             __m128i s0 = _mm_loadu_si128((const __m128i *)(sub0 + j));
             __m128i s1 = _mm_loadu_si128((const __m128i *)(sub1 + j));
             __m128i s2 = _mm_loadu_si128((const __m128i *)(sub2 + j));
             __m128i s3 = _mm_loadu_si128((const __m128i *)(sub3 + j));
             __m128i s4 = _mm_loadu_si128((const __m128i *)(sub4 + j));
-
             __m256i inp01 = _mm256_inserti128_si256(
                 _mm256_castsi128_si256(_mm_unpacklo_epi64(s0, s1)),
                 _mm_unpackhi_epi64(s0, s1), 1);
@@ -1111,7 +1092,134 @@ static void base5_matmul_pool_fn(void *arg, int thread_id, int num_threads) {
                 _mm256_castsi128_si256(_mm_unpacklo_epi64(s2, s3)),
                 _mm_unpackhi_epi64(s2, s3), 1);
 
-            /* Dot product: sign trick + maddubs + madd + accumulate */
+            /* ---- ROW A: decode + dot ---- */
+            {
+                __m256i p = _mm256_cvtepu8_epi16(
+                                _mm_loadu_si128((const __m128i *)(wA + j)));
+                __m256i q, r;
+                q = _mm256_srli_epi16(_mm256_mullo_epi16(p, c171), 9);
+                r = _mm256_sub_epi16(p, _mm256_mullo_epi16(q, c3));
+                __m256i v0 = _mm256_sub_epi16(r, c1_16);  p = q;
+                q = _mm256_srli_epi16(_mm256_mullo_epi16(p, c171), 9);
+                r = _mm256_sub_epi16(p, _mm256_mullo_epi16(q, c3));
+                __m256i v1 = _mm256_sub_epi16(r, c1_16);  p = q;
+                q = _mm256_srli_epi16(_mm256_mullo_epi16(p, c171), 9);
+                r = _mm256_sub_epi16(p, _mm256_mullo_epi16(q, c3));
+                __m256i v2 = _mm256_sub_epi16(r, c1_16);  p = q;
+                q = _mm256_srli_epi16(_mm256_mullo_epi16(p, c171), 9);
+                r = _mm256_sub_epi16(p, _mm256_mullo_epi16(q, c3));
+                __m256i v3 = _mm256_sub_epi16(r, c1_16);
+                __m256i v4 = _mm256_sub_epi16(q, c1_16);
+                __m256i w01 = _mm256_packs_epi16(v0, v1);
+                __m256i w23 = _mm256_packs_epi16(v2, v3);
+                __m128i w4i = _mm_packs_epi16(_mm256_castsi256_si128(v4),
+                                              _mm256_extracti128_si256(v4, 1));
+                acc01A = _mm256_add_epi32(acc01A, _mm256_madd_epi16(
+                    _mm256_maddubs_epi16(ones, _mm256_sign_epi8(inp01, w01)), ones16));
+                acc23A = _mm256_add_epi32(acc23A, _mm256_madd_epi16(
+                    _mm256_maddubs_epi16(ones, _mm256_sign_epi8(inp23, w23)), ones16));
+                acc4A  = _mm_add_epi32(acc4A, _mm_madd_epi16(
+                    _mm_maddubs_epi16(ones_128, _mm_sign_epi8(s4, w4i)), ones16_128));
+            }
+
+            /* ---- ROW B: decode + dot (reuses inp01, inp23, s4) ---- */
+            {
+                __m256i p = _mm256_cvtepu8_epi16(
+                                _mm_loadu_si128((const __m128i *)(wB + j)));
+                __m256i q, r;
+                q = _mm256_srli_epi16(_mm256_mullo_epi16(p, c171), 9);
+                r = _mm256_sub_epi16(p, _mm256_mullo_epi16(q, c3));
+                __m256i v0 = _mm256_sub_epi16(r, c1_16);  p = q;
+                q = _mm256_srli_epi16(_mm256_mullo_epi16(p, c171), 9);
+                r = _mm256_sub_epi16(p, _mm256_mullo_epi16(q, c3));
+                __m256i v1 = _mm256_sub_epi16(r, c1_16);  p = q;
+                q = _mm256_srli_epi16(_mm256_mullo_epi16(p, c171), 9);
+                r = _mm256_sub_epi16(p, _mm256_mullo_epi16(q, c3));
+                __m256i v2 = _mm256_sub_epi16(r, c1_16);  p = q;
+                q = _mm256_srli_epi16(_mm256_mullo_epi16(p, c171), 9);
+                r = _mm256_sub_epi16(p, _mm256_mullo_epi16(q, c3));
+                __m256i v3 = _mm256_sub_epi16(r, c1_16);
+                __m256i v4 = _mm256_sub_epi16(q, c1_16);
+                __m256i w01 = _mm256_packs_epi16(v0, v1);
+                __m256i w23 = _mm256_packs_epi16(v2, v3);
+                __m128i w4i = _mm_packs_epi16(_mm256_castsi256_si128(v4),
+                                              _mm256_extracti128_si256(v4, 1));
+                acc01B = _mm256_add_epi32(acc01B, _mm256_madd_epi16(
+                    _mm256_maddubs_epi16(ones, _mm256_sign_epi8(inp01, w01)), ones16));
+                acc23B = _mm256_add_epi32(acc23B, _mm256_madd_epi16(
+                    _mm256_maddubs_epi16(ones, _mm256_sign_epi8(inp23, w23)), ones16));
+                acc4B  = _mm_add_epi32(acc4B, _mm_madd_epi16(
+                    _mm_maddubs_epi16(ones_128, _mm_sign_epi8(s4, w4i)), ones16_128));
+            }
+        }
+
+        /* Horizontal sums */
+        int32_t totalA = hsum_avx2(_mm256_add_epi32(acc01A, acc23A));
+        { __m128i h = _mm_hadd_epi32(acc4A, acc4A);
+          h = _mm_hadd_epi32(h, h);
+          totalA += _mm_cvtsi128_si32(h); }
+        int32_t totalB = hsum_avx2(_mm256_add_epi32(acc01B, acc23B));
+        { __m128i h = _mm_hadd_epi32(acc4B, acc4B);
+          h = _mm_hadd_epi32(h, h);
+          totalB += _mm_cvtsi128_si32(h); }
+
+        /* Scalar tail for remaining packed bytes */
+        for (int jt = j; jt < pK; jt++) {
+            const int8_t *vA = BASE5_LUT[wA[jt]];
+            const int8_t *vB = BASE5_LUT[wB[jt]];
+            int base = jt * 5;
+            int end = base + 5;
+            if (end > t->K) end = t->K;
+            for (int d = 0; d < end - base; d++) {
+                int8_t inp = t->input_q[base + d];
+                totalA += (int32_t)inp * (int32_t)vA[d];
+                totalB += (int32_t)inp * (int32_t)vB[d];
+            }
+        }
+
+        t->output[n]     = (float)totalA * t->dequant_scale;
+        t->output[n + 1] = (float)totalB * t->dequant_scale;
+    }
+
+    /* Handle odd remaining row */
+    for (; n < steal_end; n++) {
+        const uint8_t *w_row = t->weight_packed + (size_t)n * pK;
+        __m256i acc01 = _mm256_setzero_si256();
+        __m256i acc23 = _mm256_setzero_si256();
+        __m128i acc4  = _mm_setzero_si128();
+        int j = 0;
+        for (; j + 16 <= pK; j += 16) {
+            __m256i p = _mm256_cvtepu8_epi16(
+                            _mm_loadu_si128((const __m128i *)(w_row + j)));
+            __m256i q, r, v0, v1x, v2, v3x, v4;
+            q = _mm256_srli_epi16(_mm256_mullo_epi16(p, c171), 9);
+            r = _mm256_sub_epi16(p, _mm256_mullo_epi16(q, c3));
+            v0 = _mm256_sub_epi16(r, c1_16);  p = q;
+            q = _mm256_srli_epi16(_mm256_mullo_epi16(p, c171), 9);
+            r = _mm256_sub_epi16(p, _mm256_mullo_epi16(q, c3));
+            v1x = _mm256_sub_epi16(r, c1_16);  p = q;
+            q = _mm256_srli_epi16(_mm256_mullo_epi16(p, c171), 9);
+            r = _mm256_sub_epi16(p, _mm256_mullo_epi16(q, c3));
+            v2 = _mm256_sub_epi16(r, c1_16);  p = q;
+            q = _mm256_srli_epi16(_mm256_mullo_epi16(p, c171), 9);
+            r = _mm256_sub_epi16(p, _mm256_mullo_epi16(q, c3));
+            v3x = _mm256_sub_epi16(r, c1_16);
+            v4 = _mm256_sub_epi16(q, c1_16);
+            __m256i w01 = _mm256_packs_epi16(v0, v1x);
+            __m256i w23 = _mm256_packs_epi16(v2, v3x);
+            __m128i w4i = _mm_packs_epi16(_mm256_castsi256_si128(v4),
+                                          _mm256_extracti128_si256(v4, 1));
+            __m128i s0 = _mm_loadu_si128((const __m128i *)(sub0 + j));
+            __m128i s1 = _mm_loadu_si128((const __m128i *)(sub1 + j));
+            __m128i s2 = _mm_loadu_si128((const __m128i *)(sub2 + j));
+            __m128i s3 = _mm_loadu_si128((const __m128i *)(sub3 + j));
+            __m128i s4 = _mm_loadu_si128((const __m128i *)(sub4 + j));
+            __m256i inp01 = _mm256_inserti128_si256(
+                _mm256_castsi128_si256(_mm_unpacklo_epi64(s0, s1)),
+                _mm_unpackhi_epi64(s0, s1), 1);
+            __m256i inp23 = _mm256_inserti128_si256(
+                _mm256_castsi128_si256(_mm_unpacklo_epi64(s2, s3)),
+                _mm_unpackhi_epi64(s2, s3), 1);
             acc01 = _mm256_add_epi32(acc01, _mm256_madd_epi16(
                 _mm256_maddubs_epi16(ones, _mm256_sign_epi8(inp01, w01)), ones16));
             acc23 = _mm256_add_epi32(acc23, _mm256_madd_epi16(
@@ -1119,41 +1227,38 @@ static void base5_matmul_pool_fn(void *arg, int thread_id, int num_threads) {
             acc4  = _mm_add_epi32(acc4, _mm_madd_epi16(
                 _mm_maddubs_epi16(ones_128, _mm_sign_epi8(s4, w4i)), ones16_128));
         }
-
-        /* Horizontal sum of all accumulators */
-        __m256i acc_all = _mm256_add_epi32(acc01, acc23);
-        int32_t total = hsum_avx2(acc_all);
-        acc4 = _mm_hadd_epi32(acc4, acc4);
-        acc4 = _mm_hadd_epi32(acc4, acc4);
-        total += _mm_cvtsi128_si32(acc4);
-
-        /* Scalar tail for remaining packed bytes */
+        int32_t total = hsum_avx2(_mm256_add_epi32(acc01, acc23));
+        { __m128i h = _mm_hadd_epi32(acc4, acc4);
+          h = _mm_hadd_epi32(h, h);
+          total += _mm_cvtsi128_si32(h); }
         for (; j < pK; j++) {
             const int8_t *v = BASE5_LUT[w_row[j]];
-            int base = j * 5;
-            int end = base + 5;
+            int base = j * 5, end = base + 5;
             if (end > t->K) end = t->K;
             for (int d = 0; d < end - base; d++)
                 total += (int32_t)t->input_q[base + d] * (int32_t)v[d];
         }
-
         t->output[n] = (float)total * t->dequant_scale;
     }
+
+    } /* while steal */
 }
 
 #elif defined(USE_NEON)
 
 static void base5_matmul_pool_fn(void *arg, int thread_id, int num_threads) {
     Base5MatmulTask *t = (Base5MatmulTask *)arg;
-    int rows_per_thread = (t->N + num_threads - 1) / num_threads;
-    int n_start = thread_id * rows_per_thread;
-    int n_end = n_start + rows_per_thread;
-    if (n_end > t->N) n_end = t->N;
+    (void)thread_id; (void)num_threads;
 
-    int8_t decoded[16384];
+    int8_t decoded[20480];
     memset(decoded + t->K, 0, (size_t)(((t->K + 15) & ~15) - t->K));
 
-    for (int n = n_start; n < n_end; n++) {
+    int steal_start;
+    while ((steal_start = atomic_fetch_add_explicit(&t->next_chunk, BASE5_STEAL_CHUNK,
+                                                     memory_order_relaxed)) < t->N) {
+    int steal_end = steal_start + BASE5_STEAL_CHUNK;
+    if (steal_end > t->N) steal_end = t->N;
+    for (int n = steal_start; n < steal_end; n++) {
         const uint8_t *w_row = t->weight_packed + (size_t)n * t->packed_K;
         base5_decode_row(w_row, decoded, t->packed_K, t->K);
 
@@ -1177,6 +1282,7 @@ static void base5_matmul_pool_fn(void *arg, int thread_id, int num_threads) {
             total += (int32_t)t->input_q[k] * (int32_t)decoded[k];
         t->output[n] = (float)total * t->dequant_scale;
     }
+    } /* while steal */
 }
 
 #else
@@ -1184,12 +1290,14 @@ static void base5_matmul_pool_fn(void *arg, int thread_id, int num_threads) {
 
 static void base5_matmul_pool_fn(void *arg, int thread_id, int num_threads) {
     Base5MatmulTask *t = (Base5MatmulTask *)arg;
-    int rows_per_thread = (t->N + num_threads - 1) / num_threads;
-    int n_start = thread_id * rows_per_thread;
-    int n_end = n_start + rows_per_thread;
-    if (n_end > t->N) n_end = t->N;
+    (void)thread_id; (void)num_threads;
 
-    for (int n = n_start; n < n_end; n++) {
+    int steal_start;
+    while ((steal_start = atomic_fetch_add_explicit(&t->next_chunk, BASE5_STEAL_CHUNK,
+                                                     memory_order_relaxed)) < t->N) {
+    int steal_end = steal_start + BASE5_STEAL_CHUNK;
+    if (steal_end > t->N) steal_end = t->N;
+    for (int n = steal_start; n < steal_end; n++) {
         const uint8_t *w_row = t->weight_packed + (size_t)n * t->packed_K;
         int32_t acc = 0;
         int k = 0;
@@ -1212,6 +1320,7 @@ static void base5_matmul_pool_fn(void *arg, int thread_id, int num_threads) {
         }
         t->output[n] = (float)acc * t->dequant_scale;
     }
+    } /* while steal */
 }
 
 #endif
@@ -1343,6 +1452,7 @@ void ternary_matmul_base5(
         task.K = K;
         task.N = N;
         task.packed_K = packed_K;
+        atomic_store_explicit(&task.next_chunk, 0, memory_order_relaxed);
         pool_dispatch(base5_matmul_pool_fn, &task);
     }
 }
@@ -1360,20 +1470,25 @@ typedef struct {
     float          *output;
     int             K;
     int             N;
+    atomic_int      next_chunk;
 } BF16MatmulTask;
+
+#define BF16_STEAL_CHUNK 64
 
 #ifdef USE_AVX2
 static void bf16_matmul_pool_fn(void *arg, int thread_id, int num_threads) {
     BF16MatmulTask *t = (BF16MatmulTask *)arg;
-    int rows_per_thread = (t->N + num_threads - 1) / num_threads;
-    int n_start = thread_id * rows_per_thread;
-    int n_end = n_start + rows_per_thread;
-    if (n_end > t->N) n_end = t->N;
+    (void)thread_id; (void)num_threads;
 
-    for (int n = n_start; n < n_end; n++) {
+    int steal_start;
+    while ((steal_start = atomic_fetch_add_explicit(&t->next_chunk, BF16_STEAL_CHUNK,
+                                                     memory_order_relaxed)) < t->N) {
+    int steal_end = steal_start + BF16_STEAL_CHUNK;
+    if (steal_end > t->N) steal_end = t->N;
+    for (int n = steal_start; n < steal_end; n++) {
         const uint16_t *w_row = t->weight + (size_t)n * t->K;
 
-        if (n + 1 < n_end) {
+        if (n + 1 < steal_end) {
             __builtin_prefetch(t->weight + (size_t)(n + 1) * t->K, 0, 1);
         }
 
@@ -1402,16 +1517,19 @@ static void bf16_matmul_pool_fn(void *arg, int thread_id, int num_threads) {
         }
         t->output[n] = sum;
     }
+    } /* while steal */
 }
 #else
 static void bf16_matmul_pool_fn(void *arg, int thread_id, int num_threads) {
     BF16MatmulTask *t = (BF16MatmulTask *)arg;
-    int rows_per_thread = (t->N + num_threads - 1) / num_threads;
-    int n_start = thread_id * rows_per_thread;
-    int n_end = n_start + rows_per_thread;
-    if (n_end > t->N) n_end = t->N;
+    (void)thread_id; (void)num_threads;
 
-    for (int n = n_start; n < n_end; n++) {
+    int steal_start;
+    while ((steal_start = atomic_fetch_add_explicit(&t->next_chunk, BF16_STEAL_CHUNK,
+                                                     memory_order_relaxed)) < t->N) {
+    int steal_end = steal_start + BF16_STEAL_CHUNK;
+    if (steal_end > t->N) steal_end = t->N;
+    for (int n = steal_start; n < steal_end; n++) {
         const uint16_t *w_row = t->weight + (size_t)n * t->K;
         float sum = 0.0f;
         for (int k = 0; k < t->K; k++) {
@@ -1422,6 +1540,7 @@ static void bf16_matmul_pool_fn(void *arg, int thread_id, int num_threads) {
         }
         t->output[n] = sum;
     }
+    } /* while steal */
 }
 #endif
 
@@ -1440,6 +1559,7 @@ void matmul_bf16(
         task.output = output + m * N;
         task.K = K;
         task.N = N;
+        atomic_store_explicit(&task.next_chunk, 0, memory_order_relaxed);
         pool_dispatch(bf16_matmul_pool_fn, &task);
     }
 }
@@ -1557,25 +1677,56 @@ void silu_inplace(
     }
 }
 
-void silu_mul(
-    const float *gate,
-    const float *up,
-    float       *output,
-    int          size
-) {
+/* Fast SIMD exp(x) -- Cephes-derived minimax polynomial, ~1 ULP accuracy.
+ * Valid for x in [-87, 88]. Sufficient for SiLU/sigmoid activations. */
 #ifdef USE_AVX2
-    /* Use exact expf() for bit-exact results, AVX2 for surrounding arithmetic */
-    int i = 0;
+static inline __m256 fast_exp_avx2(__m256 x) {
+    const __m256 exp_hi  = _mm256_set1_ps(88.3762626647949f);
+    const __m256 exp_lo  = _mm256_set1_ps(-87.3365447504f);
+    const __m256 log2ef  = _mm256_set1_ps(1.44269504088896341f);
+    const __m256 exp_C1  = _mm256_set1_ps(0.693359375f);
+    const __m256 exp_C2  = _mm256_set1_ps(-2.12194440e-4f);
+    const __m256 p0      = _mm256_set1_ps(1.9875691500E-4f);
+    const __m256 p1      = _mm256_set1_ps(1.3981999507E-3f);
+    const __m256 p2      = _mm256_set1_ps(8.3334519073E-3f);
+    const __m256 p3      = _mm256_set1_ps(4.1665795894E-2f);
+    const __m256 p4      = _mm256_set1_ps(1.6666665459E-1f);
+    const __m256 p5      = _mm256_set1_ps(5.0000001201E-1f);
+    const __m256 one     = _mm256_set1_ps(1.0f);
+
+    x = _mm256_min_ps(x, exp_hi);
+    x = _mm256_max_ps(x, exp_lo);
+
+    __m256 fx = _mm256_round_ps(
+        _mm256_mul_ps(x, log2ef),
+        _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+
+    __m256 f = _mm256_sub_ps(x, _mm256_mul_ps(fx, exp_C1));
+    f = _mm256_sub_ps(f, _mm256_mul_ps(fx, exp_C2));
+
+    __m256 y = _mm256_fmadd_ps(p0, f, p1);
+    y = _mm256_fmadd_ps(y, f, p2);
+    y = _mm256_fmadd_ps(y, f, p3);
+    y = _mm256_fmadd_ps(y, f, p4);
+    y = _mm256_fmadd_ps(y, f, p5);
+    y = _mm256_fmadd_ps(y, _mm256_mul_ps(f, f), _mm256_add_ps(f, one));
+
+    __m256i n = _mm256_cvtps_epi32(fx);
+    n = _mm256_add_epi32(n, _mm256_set1_epi32(0x7f));
+    return _mm256_mul_ps(y, _mm256_castsi256_ps(_mm256_slli_epi32(n, 23)));
+}
+#endif
+
+static void silu_mul_range(const float *gate, const float *up,
+                           float *output, int size) {
+#ifdef USE_AVX2
     const __m256 vone = _mm256_set1_ps(1.0f);
+    const __m256 vneg = _mm256_set1_ps(-1.0f);
+    int i = 0;
     for (; i + 8 <= size; i += 8) {
-        float e[8];
-        e[0] = expf(-gate[i+0]); e[1] = expf(-gate[i+1]);
-        e[2] = expf(-gate[i+2]); e[3] = expf(-gate[i+3]);
-        e[4] = expf(-gate[i+4]); e[5] = expf(-gate[i+5]);
-        e[6] = expf(-gate[i+6]); e[7] = expf(-gate[i+7]);
         __m256 vg = _mm256_loadu_ps(gate + i);
         __m256 vu = _mm256_loadu_ps(up + i);
-        __m256 vexp = _mm256_loadu_ps(e);
+        __m256 vexp = fast_exp_avx2(_mm256_mul_ps(vg, vneg));
         __m256 vsig = _mm256_div_ps(vone, _mm256_add_ps(vone, vexp));
         _mm256_storeu_ps(output + i, _mm256_mul_ps(_mm256_mul_ps(vg, vsig), vu));
     }
@@ -1608,6 +1759,37 @@ void silu_mul(
         output[i] = (x / (1.0f + expf(-x))) * up[i];
     }
 #endif
+}
+
+typedef struct {
+    const float *gate;
+    const float *up;
+    float       *output;
+    int          size;
+} SiluMulTask;
+
+static void silu_mul_pool_fn(void *arg, int thread_id, int num_threads) {
+    SiluMulTask *t = (SiluMulTask *)arg;
+    int chunk = (t->size + num_threads - 1) / num_threads;
+    int start = thread_id * chunk;
+    int end = start + chunk;
+    if (end > t->size) end = t->size;
+    if (start >= end) return;
+    silu_mul_range(t->gate + start, t->up + start, t->output + start, end - start);
+}
+
+void silu_mul(
+    const float *gate,
+    const float *up,
+    float       *output,
+    int          size
+) {
+    if (!g_pool.active || size < 2048) {
+        silu_mul_range(gate, up, output, size);
+        return;
+    }
+    SiluMulTask task = { gate, up, output, size };
+    pool_dispatch(silu_mul_pool_fn, &task);
 }
 
 /* ============================================================================
@@ -2002,7 +2184,7 @@ void gqa_attention_causal(
     int kv_groups = num_heads / num_kv_heads;
     float scale = 1.0f / sqrtf((float)head_dim);
 
-    int nth = g_pool.active ? g_pool.num_threads : 1;
+    int nth = g_pool.active ? g_pool.num_threads + 1 : 1;  /* +1 for main thread */
     if (kv_seq_len > s_attn_cap || nth > s_attn_nth) {
         free(s_attn_scores);
         s_attn_cap = kv_seq_len;
@@ -2093,14 +2275,24 @@ void ops_opencl_shutdown(void) {
 static int g_packing_base5 = 0;
 void ops_set_packing_base5(int flag) { g_packing_base5 = flag; }
 
+static _Atomic int g_2bit_calls = 0;
+static _Atomic int g_b5_calls = 0;
+static void __attribute__((destructor)) print_matmul_stats(void) {
+    int b5 = atomic_load(&g_b5_calls);
+    int b2 = atomic_load(&g_2bit_calls);
+    if (b5 || b2) fprintf(stderr, "[MATMUL STATS] base5=%d  2bit=%d\n", b5, b2);
+}
+
 int ternary_matmul_cl(const float *input, const uint8_t *weight_packed, float scale,
                       float *output, int M, int K, int N) {
     /* Base-5 format: always CPU (no GPU kernel yet) */
     if (g_packing_base5) {
+        atomic_fetch_add(&g_b5_calls, 1);
         ternary_matmul_base5(input, weight_packed, scale, output, M, K, N);
         return 0;
     }
     /* GPU only for decode (M=1); batch/prefill uses CPU thread pool */
+    atomic_fetch_add(&g_2bit_calls, 1);
     if (!g_use_gpu || M != 1) {
         ternary_matmul(input, weight_packed, scale, output, M, K, N);
         return 0;
@@ -2168,13 +2360,14 @@ static int gdn_bufs_ensure(int seq_len, int qkv_dim, int hidden_size, int num_he
     int H = hidden_size > s_gdn.cap_hidden ? hidden_size : s_gdn.cap_hidden;
     int N = num_heads > s_gdn.cap_heads ? num_heads : s_gdn.cap_heads;
     free(s_gdn.qkv); free(s_gdn.z_buf);
-    free(s_gdn.a_buf); free(s_gdn.b_buf); free(s_gdn.tmp);
+    free(s_gdn.a_buf); free(s_gdn.b_buf); free(s_gdn.tmp); free(s_gdn.conv);
     s_gdn.qkv   = (float *)malloc((size_t)S * Q * sizeof(float));
     s_gdn.z_buf = (float *)malloc((size_t)S * H * sizeof(float));
     s_gdn.a_buf = (float *)malloc((size_t)S * N * sizeof(float));
     s_gdn.b_buf = (float *)malloc((size_t)S * N * sizeof(float));
     s_gdn.tmp   = (float *)malloc((size_t)H * sizeof(float));
-    if (!s_gdn.qkv || !s_gdn.z_buf || !s_gdn.a_buf || !s_gdn.b_buf || !s_gdn.tmp)
+    s_gdn.conv  = (float *)malloc((size_t)S * Q * sizeof(float));
+    if (!s_gdn.qkv || !s_gdn.z_buf || !s_gdn.a_buf || !s_gdn.b_buf || !s_gdn.tmp || !s_gdn.conv)
         return -1;
     s_gdn_cap_seq = S; s_gdn.cap_qkv = Q;
     s_gdn.cap_hidden = H; s_gdn.cap_heads = N;
@@ -2483,22 +2676,19 @@ int gated_delta_net_forward(const float *x, struct GatedDeltaNetLayer *gdn,
     /* conv1d (prefill only, decode seq_len=1 skips) */
     if (gdn->conv1d_weight && gdn->conv_kernel_size > 0 && seq_len > 1) {
         int K_conv = gdn->conv_kernel_size;
-        float *conv_out = (float *)malloc((size_t)seq_len * qkv_dim * sizeof(float));
-        if (conv_out) {
-            for (int ch = 0; ch < qkv_dim; ch++) {
-                const float *w = gdn->conv1d_weight + ch * K_conv;
-                for (int t = 0; t < seq_len; t++) {
-                    float sum = 0.0f;
-                    for (int k = 0; k < K_conv; k++) {
-                        int src_t = t - k;
-                        if (src_t >= 0) sum += qkv[src_t * qkv_dim + ch] * w[k];
-                    }
-                    conv_out[t * qkv_dim + ch] = sum;
+        float *conv_out = s_gdn.conv;
+        for (int ch = 0; ch < qkv_dim; ch++) {
+            const float *w = gdn->conv1d_weight + ch * K_conv;
+            for (int t = 0; t < seq_len; t++) {
+                float sum = 0.0f;
+                for (int k = 0; k < K_conv; k++) {
+                    int src_t = t - k;
+                    if (src_t >= 0) sum += qkv[src_t * qkv_dim + ch] * w[k];
                 }
+                conv_out[t * qkv_dim + ch] = sum;
             }
-            memcpy(qkv, conv_out, (size_t)seq_len * qkv_dim * sizeof(float));
-            free(conv_out);
         }
+        memcpy(qkv, conv_out, (size_t)seq_len * qkv_dim * sizeof(float));
     }
 
     /* in_proj_z: [hidden] -> [hidden] (output gate) */
