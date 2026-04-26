@@ -100,6 +100,20 @@ static int load_packed_linear(Safetensors *st, PackedLinear *pl,
         pl->dtype = 2;
         pl->out_features = (int)wt.shape[0];
         pl->in_features  = wt.ndim > 1 ? (int)wt.shape[1] : 1;
+    } else if (wt.dtype == ST_DTYPE_F16) {
+        /* F16: convert to f32 at load time (no F16 matmul kernel) */
+        pl->dtype = 2;
+        pl->out_features = (int)wt.shape[0];
+        pl->in_features  = wt.ndim > 1 ? (int)wt.shape[1] : 1;
+        int n = pl->out_features * pl->in_features;
+        float *f32_data = (float *)malloc((size_t)n * sizeof(float));
+        if (!f32_data) return -1;
+        copy_f16_to_float(safetensors_data_ptr(st, &wt), f32_data, n);
+        if (pl->weight && !pl->is_mmap) free(pl->weight);
+        pl->weight = (uint8_t *)f32_data;
+        pl->is_mmap = 0;
+        pl->packed_len = n * (int)sizeof(float);
+        return 0;
     } else if (wt.dtype == ST_DTYPE_U8 && wt.ndim == 1) {
         /* Base-5 format: 1D uint8 tensor, shape from caller (config) */
         pl->dtype = 0;
@@ -363,6 +377,59 @@ void model_free(Model *m) {
     }
 
     memset(m, 0, sizeof(*m));
+}
+
+/* ============================================================================
+ * Base5 -> 2-bit runtime repacking (eliminates mullo decode chain)
+ * ============================================================================
+ * 2-bit format: (N/4, K) uint8.  Each byte packs 4 neurons:
+ *   bits 0-1 = neuron pr,  bits 2-3 = neuron pr+N/4,
+ *   bits 4-5 = neuron pr+2*N/4,  bits 6-7 = neuron pr+3*N/4.
+ * Value encoding: 0->-1, 1->0, 2->+1.
+ */
+static int convert_pl_base5_to_2bit(PackedLinear *pl) {
+    if (!pl->weight || pl->dtype != 0) return 0;
+
+    int N = pl->out_features;
+    int K = pl->in_features;
+    if (N < 4 || K == 0) return 0;
+
+    int quarter = N / 4;
+    if (quarter * 4 != N) {
+        printf("  [skip] N=%d not div by 4\n", N);
+        return 0;
+    }
+
+    int pK5 = (K + 4) / 5;
+    size_t new_len = (size_t)quarter * K;
+    uint8_t *twobit = (uint8_t *)calloc(new_len, 1);
+    if (!twobit) return 0;
+
+    const uint8_t *base5 = pl->weight;
+
+    for (int n = 0; n < N; n++) {
+        const uint8_t *row = base5 + (size_t)n * pK5;
+        int quad = n / quarter;
+        int pr   = n % quarter;
+        int shift = quad * 2;
+        uint8_t *out_row = twobit + (size_t)pr * K;
+
+        int k = 0;
+        for (int j = 0; j < pK5 && k < K; j++) {
+            const int8_t *v = BASE5_LUT[row[j]];
+            int rem = K - k;
+            if (rem > 5) rem = 5;
+            for (int d = 0; d < rem; d++, k++) {
+                out_row[k] |= (uint8_t)((v[d] + 1) << shift);
+            }
+        }
+    }
+
+    if (!pl->is_mmap) free(pl->weight);
+    pl->weight = twobit;
+    pl->is_mmap = 0;
+    pl->packed_len = (int)new_len;
+    return 1;
 }
 
 /* ============================================================================
@@ -662,8 +729,134 @@ int model_load(Model *m, const char *path) {
         return -1;
     }
 
-    /* safetensors stays open: packed weights are zero-copy mmap pointers.
-     * Closed by model_free(). */
+    /* Convert base5 weights to 2-bit for faster matmul (shift+AND vs mullo chain) */
+    if (cfg->packing_base5 && !getenv("SKIP_2BIT")) {
+        printf("[INFO] Repacking base5 -> 2-bit (faster decode)...\n");
+        int cvt_count = 0;
+
+        for (int l = 0; l < cfg->num_layers; l++) {
+            Layer *layer = &m->layers[l];
+
+            cvt_count += convert_pl_base5_to_2bit(&layer->attn.q_proj);
+            cvt_count += convert_pl_base5_to_2bit(&layer->attn.k_proj);
+            cvt_count += convert_pl_base5_to_2bit(&layer->attn.v_proj);
+            cvt_count += convert_pl_base5_to_2bit(&layer->attn.o_proj);
+
+            if (layer->layer_type == 2) {
+                for (int e = 0; e < layer->moe.num_experts; e++) {
+                    FFNLayer *exp = &layer->moe.experts[e];
+                    cvt_count += convert_pl_base5_to_2bit(&exp->gate_proj);
+                    cvt_count += convert_pl_base5_to_2bit(&exp->up_proj);
+                    cvt_count += convert_pl_base5_to_2bit(&exp->down_proj);
+                }
+            } else {
+                cvt_count += convert_pl_base5_to_2bit(&layer->ffn.gate_proj);
+                cvt_count += convert_pl_base5_to_2bit(&layer->ffn.up_proj);
+                cvt_count += convert_pl_base5_to_2bit(&layer->ffn.down_proj);
+            }
+
+            if (layer->layer_type == 1) {
+                cvt_count += convert_pl_base5_to_2bit(&layer->gdn.in_proj_qkv);
+                cvt_count += convert_pl_base5_to_2bit(&layer->gdn.in_proj_a);
+                cvt_count += convert_pl_base5_to_2bit(&layer->gdn.in_proj_b);
+                cvt_count += convert_pl_base5_to_2bit(&layer->gdn.in_proj_z);
+                cvt_count += convert_pl_base5_to_2bit(&layer->gdn.out_proj);
+            }
+        }
+
+        cvt_count += convert_pl_base5_to_2bit(&m->lm_head);
+
+        cfg->packing_base5 = 0;
+        ops_set_packing_base5(0);
+        printf("[INFO] Repack done (%d converted), using 2-bit matmul\n", cvt_count);
+    }
+
+    /* Copy mmap'd ternary weights to heap so kernel won't evict them.
+     * File-backed mmap pages get evicted under memory pressure, causing
+     * page faults on every token (~100µs each). Anonymous heap memory
+     * stays resident. Only copies dtype==0 (ternary uint8) weights. */
+    {
+        int heap_count = 0;
+        size_t heap_bytes = 0;
+        for (int l = 0; l < cfg->num_layers; l++) {
+            Layer *layer = &m->layers[l];
+            PackedLinear *pls[] = {
+                &layer->attn.q_proj, &layer->attn.k_proj,
+                &layer->attn.v_proj, &layer->attn.o_proj, NULL
+            };
+            for (int p = 0; pls[p]; p++) {
+                if (pls[p]->is_mmap && pls[p]->weight && pls[p]->dtype == 0) {
+                    uint8_t *copy = (uint8_t *)malloc(pls[p]->packed_len);
+                    if (copy) {
+                        memcpy(copy, pls[p]->weight, pls[p]->packed_len);
+                        pls[p]->weight = copy;
+                        pls[p]->is_mmap = 0;
+                        heap_count++; heap_bytes += pls[p]->packed_len;
+                    }
+                }
+            }
+            if (layer->layer_type == 2) {
+                for (int e = 0; e < layer->moe.num_experts; e++) {
+                    FFNLayer *exp = &layer->moe.experts[e];
+                    PackedLinear *fps[] = { &exp->gate_proj, &exp->up_proj, &exp->down_proj, NULL };
+                    for (int p = 0; fps[p]; p++) {
+                        if (fps[p]->is_mmap && fps[p]->weight && fps[p]->dtype == 0) {
+                            uint8_t *copy = (uint8_t *)malloc(fps[p]->packed_len);
+                            if (copy) {
+                                memcpy(copy, fps[p]->weight, fps[p]->packed_len);
+                                fps[p]->weight = copy;
+                                fps[p]->is_mmap = 0;
+                                heap_count++; heap_bytes += fps[p]->packed_len;
+                            }
+                        }
+                    }
+                }
+            } else {
+                PackedLinear *fps[] = { &layer->ffn.gate_proj, &layer->ffn.up_proj,
+                                        &layer->ffn.down_proj, NULL };
+                for (int p = 0; fps[p]; p++) {
+                    if (fps[p]->is_mmap && fps[p]->weight && fps[p]->dtype == 0) {
+                        uint8_t *copy = (uint8_t *)malloc(fps[p]->packed_len);
+                        if (copy) {
+                            memcpy(copy, fps[p]->weight, fps[p]->packed_len);
+                            fps[p]->weight = copy;
+                            fps[p]->is_mmap = 0;
+                            heap_count++; heap_bytes += fps[p]->packed_len;
+                        }
+                    }
+                }
+            }
+            if (layer->layer_type == 1) {
+                PackedLinear *gps[] = { &layer->gdn.in_proj_qkv, &layer->gdn.in_proj_a,
+                                        &layer->gdn.in_proj_b, &layer->gdn.in_proj_z,
+                                        &layer->gdn.out_proj, NULL };
+                for (int p = 0; gps[p]; p++) {
+                    if (gps[p]->is_mmap && gps[p]->weight && gps[p]->dtype == 0) {
+                        uint8_t *copy = (uint8_t *)malloc(gps[p]->packed_len);
+                        if (copy) {
+                            memcpy(copy, gps[p]->weight, gps[p]->packed_len);
+                            gps[p]->weight = copy;
+                            gps[p]->is_mmap = 0;
+                            heap_count++; heap_bytes += gps[p]->packed_len;
+                        }
+                    }
+                }
+            }
+        }
+        if (m->lm_head.is_mmap && m->lm_head.weight && m->lm_head.dtype == 0) {
+            uint8_t *copy = (uint8_t *)malloc(m->lm_head.packed_len);
+            if (copy) {
+                memcpy(copy, m->lm_head.weight, m->lm_head.packed_len);
+                m->lm_head.weight = copy;
+                m->lm_head.is_mmap = 0;
+                heap_count++; heap_bytes += m->lm_head.packed_len;
+            }
+        }
+        if (heap_count)
+            printf("[INFO] Copied %d mmap'd weights to heap (%.1f MB)\n",
+                   heap_count, heap_bytes / (1024.0 * 1024.0));
+    }
+
     return 0;
 }
 
