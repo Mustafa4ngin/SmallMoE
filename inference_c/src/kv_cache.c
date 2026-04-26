@@ -301,7 +301,7 @@ static void tq_dequantize_vector(const uint8_t *indices, float norm, int dim,
                                   const float *rotation, const float *centroids,
                                   float *output) {
     /* Dequantize: indices -> centroid values */
-    float rotated_q[256];  /* max head_dim */
+    float rotated_q[dim];
     for (int i = 0; i < dim; i++) {
         rotated_q[i] = centroids[indices[i]];
     }

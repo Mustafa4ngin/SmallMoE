@@ -603,7 +603,12 @@ static Segment *split_special_tokens(Tokenizer *tok, const char *text, int text_
             pos++;
         }
         if (pos > seg_start) {
-            if (count >= cap) { cap *= 2; segs = (Segment *)realloc(segs, cap * sizeof(Segment)); }
+            if (count >= cap) {
+                cap *= 2;
+                Segment *new_segs = (Segment *)realloc(segs, cap * sizeof(Segment));
+                if (new_segs == NULL) { free(segs); *out_count = 0; return NULL; }
+                segs = new_segs;
+            }
             segs[count].start = seg_start;
             segs[count].len = pos - seg_start;
             segs[count].token_id = -1;  /* normal text */

@@ -412,7 +412,9 @@ static void full_attn_layer_forward(Layer *layer, const Config *cfg,
     int kv_len = seq_len;
     const float *K_full = K, *V_full = V;
     if (tq_cache != NULL) {
-        tq_cache_append(tq_cache, layer_idx, seq_len, K, V);
+        if (tq_cache_append(tq_cache, layer_idx, seq_len, K, V) < 0) {
+            fprintf(stderr, "[WARN] TQ cache overflow at layer %d, stale KV\n", layer_idx);
+        }
         tq_cache_get(tq_cache, layer_idx, &K_full, &V_full, &kv_len);
     } else if (cache != NULL) {
         kv_cache_append(cache, layer_idx, seq_len, K, V);
@@ -533,6 +535,13 @@ void model_forward(Model *m, int *input_ids, int seq_len,
         /* bf16 lm_head: use float matmul (mmap'd bf16 data) */
         matmul_bf16(last_hidden, (const uint16_t *)m->lm_head.weight,
                     logits_out, 1, h, V);
+    } else if (m->lm_head.dtype == 2) {
+        /* f32 lm_head (e.g. F16 converted to f32 at load time) */
+        const float *w_f32 = (const float *)m->lm_head.weight;
+        for (int n = 0; n < V; n++) {
+            float sum = vec_dot_f32(last_hidden, w_f32 + (size_t)n * h, h);
+            logits_out[n] = sum;
+        }
     } else {
         ternary_matmul_cl(last_hidden, m->lm_head.weight, m->lm_head.scale,
                           logits_out, 1, h, V);
