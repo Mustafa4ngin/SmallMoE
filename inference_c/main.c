@@ -71,7 +71,16 @@ static int stream_callback(int token_id, void *user_data) {
         char buf[256];
         int len = tokenizer_decode(st->tok, &token_id, 1, buf, sizeof(buf));
         if (len > 0) {
-            fwrite(buf, 1, len, stdout);
+            /* Filter control chars (\r, \b, etc.) that overwrite terminal output.
+             * Keep \n and \t as they are useful formatting. */
+            int j = 0;
+            for (int i = 0; i < len; i++) {
+                unsigned char c = (unsigned char)buf[i];
+                if (c == '\r' || c == '\b' || (c < 0x20 && c != '\n' && c != '\t'))
+                    continue;
+                buf[j++] = buf[i];
+            }
+            if (j > 0) fwrite(buf, 1, j, stdout);
             if ((st->count % 8) == 0) fflush(stdout);
         }
     }
