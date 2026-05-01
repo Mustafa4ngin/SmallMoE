@@ -61,13 +61,16 @@ typedef struct {
  */
 
 typedef struct {
-    uint8_t *weight;    /* packed: (out_features/4) x in_features bytes, OR bf16/f32 data */
-    float    scale;     /* per-tensor scale (ignored for bf16/f32) */
+    uint8_t *weight;      /* packed: (out_features/4) x in_features bytes, OR bf16/f32 data */
+    float    scale;       /* per-tensor scale (used when group_scale==NULL) */
+    float   *group_scale; /* per-group scale [out_features * num_groups], NULL = per-tensor */
+    int      group_size;  /* elements per group (e.g. 128), 0 = per-tensor */
+    int      num_groups;  /* in_features / group_size, 0 = per-tensor */
     int      out_features;
     int      in_features;
-    int      is_mmap;   /* 1 if weight points into mmap'd region (don't free) */
-    int      dtype;     /* 0 = packed ternary (uint8), 1 = bf16, 2 = f32 */
-    int      packed_len; /* total packed bytes: 2bit=(N/4)*K, base5=N*ceil(K/5) */
+    int      is_mmap;     /* 1 if weight points into mmap'd region (don't free) */
+    int      dtype;       /* 0 = packed ternary (uint8), 1 = bf16, 2 = f32 */
+    int      packed_len;  /* total packed bytes: 2bit=(N/4)*K, base5=N*ceil(K/5) */
 } PackedLinear;
 
 /* ============================================================================
@@ -205,6 +208,8 @@ typedef struct {
 
     /* Safetensors mmap (kept open for zero-copy weight access) */
     void  *_st_handle;     /* Safetensors* (opaque, freed by model_free) */
+    void  *weight_pool;    /* hugepage-backed pool for ternary weights */
+    size_t weight_pool_sz; /* total bytes in weight_pool */
 } Model;
 
 /* ============================================================================
@@ -221,6 +226,7 @@ int  model_load(Model *m, const char *path);
 void config_default(Config *cfg);   /* Qwen3.5-2B */
 void config_9b(Config *cfg);       /* Qwen3.5-9B */
 void config_27b(Config *cfg);      /* Qwen3.5-27B */
+void config_bonsai8b(Config *cfg); /* PrismML Ternary-Bonsai-8B */
 void config_mixtral(Config *cfg);  /* Mixtral-8x7B MoE */
 
 /* ============================================================================

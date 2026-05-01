@@ -128,6 +128,7 @@ int main(int argc, char **argv) {
     if (strcmp(preset, "9b") == 0) config_9b(&cfg);
     else if (strcmp(preset, "27b") == 0) config_27b(&cfg);
     else if (strcmp(preset, "mixtral") == 0) config_mixtral(&cfg);
+    else if (strcmp(preset, "bonsai") == 0) config_bonsai8b(&cfg);
     else config_default(&cfg);
     ops_thread_pool_init(num_threads);
 
@@ -206,10 +207,13 @@ int main(int argc, char **argv) {
     struct rusage ru_before;
     getrusage(RUSAGE_SELF, &ru_before);
 
-    /* Benchmark: prefill */
-    printf("\n[Benchmark: Prefill]\n");
+    /* Benchmark: warm prefill + decode (separate timing) */
     float *logits = (float *)malloc(cfg.vocab_size * sizeof(float));
+    int *output = (int *)malloc(num_tokens * sizeof(int));
+    int V = cfg.vocab_size;
 
+    /* Warm prefill */
+    printf("\n[Benchmark: Prefill]\n");
     clock_gettime(CLOCK_MONOTONIC, &t0);
     model_forward(&model, prompt, prompt_len, logits, cache_ptr, tq_cache_ptr);
     clock_gettime(CLOCK_MONOTONIC, &t1);
@@ -217,21 +221,26 @@ int main(int argc, char **argv) {
     printf("  Prompt:       %d tokens\n", prompt_len);
     printf("  Prefill time: %.3fs (%.1f tok/s)\n", prefill_time, prompt_len / prefill_time);
 
-    /* Benchmark: decode */
+    /* Decode: time each forward pass individually */
     printf("\n[Benchmark: Decode]\n");
-    if (use_tq_cache) tq_cache_reset(&tq_cache);
-    else kv_cache_reset(&cache);
+    int next_token = 0;
+    { float mx = logits[0]; for (int j = 1; j < V; j++) if (logits[j] > mx) { mx = logits[j]; next_token = j; } }
+    output[0] = next_token;
+    int gen_len = 1;
 
-    int *output = (int *)malloc(num_tokens * sizeof(int));
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    int gen_len = model_generate(&model, prompt, prompt_len, output, num_tokens,
-                                  cache_ptr, tq_cache_ptr);
+    for (int t = 1; t < num_tokens; t++) {
+        model_forward(&model, &next_token, 1, logits, cache_ptr, tq_cache_ptr);
+        next_token = 0;
+        { float mx = logits[0]; for (int j = 1; j < V; j++) if (logits[j] > mx) { mx = logits[j]; next_token = j; } }
+        output[t] = next_token;
+        gen_len++;
+        if (next_token == cfg.eos_token_id || next_token == cfg.eos_token_id2) break;
+    }
     clock_gettime(CLOCK_MONOTONIC, &t1);
-    double gen_total = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
-    /* gen_total includes its own prefill + decode. Estimate decode portion. */
-    double decode_time = gen_total - prefill_time;
-    if (decode_time < 0) decode_time = gen_total * ((double)gen_len / (prompt_len + gen_len));
+    double decode_time = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
     double decode_tps = gen_len > 0 && decode_time > 0 ? gen_len / decode_time : 0;
+    double gen_total = prefill_time + decode_time;
 
     printf("  Generated:    %d tokens\n", gen_len);
     printf("  Total time:   %.2fs\n", gen_total);

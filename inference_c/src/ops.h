@@ -57,6 +57,8 @@ void ternary_matmul(
     const float   *input,         /* (M, K) */
     const uint8_t *weight_packed, /* (N/4, K) */
     float          scale,
+    const float   *group_scale,   /* [N, num_groups] or NULL */
+    int            num_groups,    /* K/group_size, 0=per-tensor */
     float         *output,        /* (M, N) */
     int            M,
     int            K,
@@ -282,6 +284,8 @@ int  ternary_matmul_cl(
     const float   *input,
     const uint8_t *weight_packed,
     float          scale,
+    const float   *group_scale,   /* [N, num_groups] or NULL */
+    int            num_groups,    /* K/group_size, 0=per-tensor */
     float         *output,
     int            M,
     int            K,

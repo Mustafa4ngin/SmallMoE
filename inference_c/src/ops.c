@@ -564,8 +564,10 @@ typedef struct {
     const uint8_t *weight_packed;  /* (N/4, K) */
     float         *output;         /* output row (N) */
     float          dequant_scale;  /* weight_scale / input_scale */
+    const float   *group_scale;    /* per-group scale [N, num_groups], NULL = per-tensor */
     int            K;
     int            N;
+    int            num_groups;     /* K / group_size, 0 = per-tensor */
     int            n_start;        /* output neuron range */
     int            n_end;
     atomic_int     next_chunk;     /* work-stealing counter */
@@ -585,17 +587,9 @@ typedef struct {
  */
 #ifdef USE_AVX2
 /*
- * AVX2 version: process 32 packed bytes (= 32 K elements) per iteration.
- * For each of 4 neurons, extract ternary from packed bytes, multiply with
- * input, accumulate as int16 then int32.
- *
- * Key trick: ternary values are {-1, 0, +1} encoded as {0, 1, 2}.
- * We compute: acc += input * (ternary - 1)
- * Using _mm256_sign_epi8: sign(input, ternary-1) gives:
- *   ternary=0 (-1): -input
- *   ternary=1 ( 0): 0
- *   ternary=2 (+1): +input
- * Then horizontal sum with _mm256_maddubs_epi16 + _mm256_madd_epi16.
+ * AVX2 ternary matmul kernel: 32 packed bytes (= 32 K elements) per iteration.
+ * Supports per-group scale: when group_scale != NULL, accumulates partial sums
+ * per group and applies per-group dequant instead of single scale.
  */
 
 static inline int32_t hsum_avx2(__m256i v) {
@@ -607,8 +601,10 @@ static inline int32_t hsum_avx2(__m256i v) {
     return _mm_cvtsi128_si32(sum);
 }
 
-static inline void matmul_4neurons(const int8_t *input_q, const uint8_t *packed_row,
-                                    int K, float dequant_scale, float *out4) {
+/* Inner AVX2 loop: accumulate ternary dot product for k_start..k_end */
+static inline void avx2_accum(const int8_t *input_q, const uint8_t *packed_row,
+                               int k_start, int k_end,
+                               int32_t *s0, int32_t *s1, int32_t *s2, int32_t *s3) {
     __m256i acc0 = _mm256_setzero_si256();
     __m256i acc1 = _mm256_setzero_si256();
     __m256i acc2 = _mm256_setzero_si256();
@@ -617,65 +613,82 @@ static inline void matmul_4neurons(const int8_t *input_q, const uint8_t *packed_
     const __m256i ones = _mm256_set1_epi8(1);
     const __m256i ones16 = _mm256_set1_epi16(1);
 
-    int k = 0;
-    const int K32 = K & ~31;
-    for (; k < K32; k += 32) {
+    int k = k_start;
+    const int kend32 = k_start + ((k_end - k_start) & ~31);
+    for (; k < kend32; k += 32) {
         __m256i packed = _mm256_loadu_si256((const __m256i *)(packed_row + k));
         __m256i inp = _mm256_loadu_si256((const __m256i *)(input_q + k));
-
-        /* Extract 4 ternary planes: {-1, 0, +1} */
         __m256i t0 = _mm256_sub_epi8(_mm256_and_si256(packed, mask2), ones);
         __m256i t1 = _mm256_sub_epi8(_mm256_and_si256(_mm256_srli_epi16(packed, 2), mask2), ones);
         __m256i t2 = _mm256_sub_epi8(_mm256_and_si256(_mm256_srli_epi16(packed, 4), mask2), ones);
         __m256i t3 = _mm256_sub_epi8(_mm256_and_si256(_mm256_srli_epi16(packed, 6), mask2), ones);
-
-        /* sign(input, ternary) -> conditional negate, then maddubs sums pairs */
         acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(_mm256_maddubs_epi16(ones, _mm256_sign_epi8(inp, t0)), ones16));
         acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(_mm256_maddubs_epi16(ones, _mm256_sign_epi8(inp, t1)), ones16));
         acc2 = _mm256_add_epi32(acc2, _mm256_madd_epi16(_mm256_maddubs_epi16(ones, _mm256_sign_epi8(inp, t2)), ones16));
         acc3 = _mm256_add_epi32(acc3, _mm256_madd_epi16(_mm256_maddubs_epi16(ones, _mm256_sign_epi8(inp, t3)), ones16));
     }
-
-    int32_t s0 = hsum_avx2(acc0);
-    int32_t s1 = hsum_avx2(acc1);
-    int32_t s2 = hsum_avx2(acc2);
-    int32_t s3 = hsum_avx2(acc3);
-
-    /* Scalar remainder */
-    for (; k < K; k++) {
+    *s0 = hsum_avx2(acc0);
+    *s1 = hsum_avx2(acc1);
+    *s2 = hsum_avx2(acc2);
+    *s3 = hsum_avx2(acc3);
+    for (; k < k_end; k++) {
         uint8_t b = packed_row[k];
         int32_t x = input_q[k];
-        s0 += x * (int32_t)((int8_t)((b      ) & 3) - 1);
-        s1 += x * (int32_t)((int8_t)((b >> 2) & 3) - 1);
-        s2 += x * (int32_t)((int8_t)((b >> 4) & 3) - 1);
-        s3 += x * (int32_t)((int8_t)((b >> 6) & 3) - 1);
+        *s0 += x * (int32_t)((int8_t)((b      ) & 3) - 1);
+        *s1 += x * (int32_t)((int8_t)((b >> 2) & 3) - 1);
+        *s2 += x * (int32_t)((int8_t)((b >> 4) & 3) - 1);
+        *s3 += x * (int32_t)((int8_t)((b >> 6) & 3) - 1);
     }
+}
 
-    out4[0] = (float)s0 * dequant_scale;
-    out4[1] = (float)s1 * dequant_scale;
-    out4[2] = (float)s2 * dequant_scale;
-    out4[3] = (float)s3 * dequant_scale;
+static inline void matmul_4neurons(const int8_t *input_q, const uint8_t *packed_row,
+                                    int K, float dequant_scale,
+                                    const float *gs0, const float *gs1,
+                                    const float *gs2, const float *gs3,
+                                    int num_groups, float *out4) {
+    if (!gs0) {
+        /* Per-tensor scale: single pass over full K */
+        int32_t s0, s1, s2, s3;
+        avx2_accum(input_q, packed_row, 0, K, &s0, &s1, &s2, &s3);
+        out4[0] = (float)s0 * dequant_scale;
+        out4[1] = (float)s1 * dequant_scale;
+        out4[2] = (float)s2 * dequant_scale;
+        out4[3] = (float)s3 * dequant_scale;
+    } else {
+        /* Per-group scale: accumulate per group then scale */
+        int gs_size = K / num_groups;
+        float t0 = 0, t1 = 0, t2 = 0, t3 = 0;
+        for (int g = 0; g < num_groups; g++) {
+            int32_t s0, s1, s2, s3;
+            avx2_accum(input_q, packed_row, g * gs_size, (g + 1) * gs_size,
+                       &s0, &s1, &s2, &s3);
+            t0 += (float)s0 * gs0[g];
+            t1 += (float)s1 * gs1[g];
+            t2 += (float)s2 * gs2[g];
+            t3 += (float)s3 * gs3[g];
+        }
+        out4[0] = t0 * dequant_scale;
+        out4[1] = t1 * dequant_scale;
+        out4[2] = t2 * dequant_scale;
+        out4[3] = t3 * dequant_scale;
+    }
 }
 
 #elif defined(USE_NEON)
 /*
- * NEON version: process 16 packed bytes (= 16 K elements) per iteration.
- * For each of 4 neurons, extract ternary from packed bytes, multiply with
- * input, accumulate via vmull + vpadalq (int8->int16->int32).
+ * NEON version with per-group scale support.
  */
 
-static inline void matmul_4neurons(const int8_t *input_q, const uint8_t *packed_row,
-                                    int K, float dequant_scale, float *out4) {
-    int32x4_t acc0 = vdupq_n_s32(0);
-    int32x4_t acc1 = vdupq_n_s32(0);
-    int32x4_t acc2 = vdupq_n_s32(0);
-    int32x4_t acc3 = vdupq_n_s32(0);
+static inline void neon_accum(const int8_t *input_q, const uint8_t *packed_row,
+                               int k_start, int k_end,
+                               int32_t *s0, int32_t *s1, int32_t *s2, int32_t *s3) {
+    int32x4_t acc0 = vdupq_n_s32(0), acc1 = vdupq_n_s32(0);
+    int32x4_t acc2 = vdupq_n_s32(0), acc3 = vdupq_n_s32(0);
     const uint8x16_t mask2 = vdupq_n_u8(0x03);
     const int8x16_t ones = vdupq_n_s8(1);
-
-    int k = 0;
-    const int K32 = K & ~31;
-    for (; k < K32; k += 32) {
+    int k = k_start;
+    const int kend32 = k_start + ((k_end - k_start) & ~31);
+    for (; k < kend32; k += 32) {
         uint8x16_t pa = vld1q_u8(packed_row + k);
         uint8x16_t pb = vld1q_u8(packed_row + k + 16);
         int8x16_t ia = vld1q_s8(input_q + k);
@@ -712,85 +725,111 @@ static inline void matmul_4neurons(const int8_t *input_q, const uint8_t *packed_
         acc3 = vpadalq_s16(acc3, vmull_high_s8(ib, t3b));
 #endif
     }
-    for (; k + 16 <= K; k += 16) {
-        uint8x16_t packed = vld1q_u8(packed_row + k);
-        int8x16_t inp = vld1q_s8(input_q + k);
-        int8x16_t t0 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(packed, mask2)), ones);
-        int8x16_t t1 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(packed, 2), mask2)), ones);
-        int8x16_t t2 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(packed, 4), mask2)), ones);
-        int8x16_t t3 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(packed, 6)), ones);
-#if defined(__ARM_FEATURE_DOTPROD)
-        acc0 = vdotq_s32(acc0, inp, t0);
-        acc1 = vdotq_s32(acc1, inp, t1);
-        acc2 = vdotq_s32(acc2, inp, t2);
-        acc3 = vdotq_s32(acc3, inp, t3);
-#else
-        acc0 = vpadalq_s16(acc0, vmull_s8(vget_low_s8(inp), vget_low_s8(t0)));
-        acc0 = vpadalq_s16(acc0, vmull_high_s8(inp, t0));
-        acc1 = vpadalq_s16(acc1, vmull_s8(vget_low_s8(inp), vget_low_s8(t1)));
-        acc1 = vpadalq_s16(acc1, vmull_high_s8(inp, t1));
-        acc2 = vpadalq_s16(acc2, vmull_s8(vget_low_s8(inp), vget_low_s8(t2)));
-        acc2 = vpadalq_s16(acc2, vmull_high_s8(inp, t2));
-        acc3 = vpadalq_s16(acc3, vmull_s8(vget_low_s8(inp), vget_low_s8(t3)));
-        acc3 = vpadalq_s16(acc3, vmull_high_s8(inp, t3));
-#endif
-    }
-
-    int32_t s0 = vaddvq_s32(acc0);
-    int32_t s1 = vaddvq_s32(acc1);
-    int32_t s2 = vaddvq_s32(acc2);
-    int32_t s3 = vaddvq_s32(acc3);
-
-    /* Scalar remainder */
-    for (; k < K; k++) {
+    *s0 = vaddvq_s32(acc0); *s1 = vaddvq_s32(acc1);
+    *s2 = vaddvq_s32(acc2); *s3 = vaddvq_s32(acc3);
+    for (; k < k_end; k++) {
         uint8_t b = packed_row[k];
         int32_t x = input_q[k];
-        s0 += x * (int32_t)((int8_t)((b      ) & 3) - 1);
-        s1 += x * (int32_t)((int8_t)((b >> 2) & 3) - 1);
-        s2 += x * (int32_t)((int8_t)((b >> 4) & 3) - 1);
-        s3 += x * (int32_t)((int8_t)((b >> 6)    ) - 1);
+        *s0 += x * (int32_t)((int8_t)((b      ) & 3) - 1);
+        *s1 += x * (int32_t)((int8_t)((b >> 2) & 3) - 1);
+        *s2 += x * (int32_t)((int8_t)((b >> 4) & 3) - 1);
+        *s3 += x * (int32_t)((int8_t)((b >> 6)    ) - 1);
     }
+}
 
-    out4[0] = (float)s0 * dequant_scale;
-    out4[1] = (float)s1 * dequant_scale;
-    out4[2] = (float)s2 * dequant_scale;
-    out4[3] = (float)s3 * dequant_scale;
+static inline void matmul_4neurons(const int8_t *input_q, const uint8_t *packed_row,
+                                    int K, float dequant_scale,
+                                    const float *gs0, const float *gs1,
+                                    const float *gs2, const float *gs3,
+                                    int num_groups, float *out4) {
+    if (!gs0) {
+        int32_t s0, s1, s2, s3;
+        neon_accum(input_q, packed_row, 0, K, &s0, &s1, &s2, &s3);
+        out4[0] = (float)s0 * dequant_scale;
+        out4[1] = (float)s1 * dequant_scale;
+        out4[2] = (float)s2 * dequant_scale;
+        out4[3] = (float)s3 * dequant_scale;
+    } else {
+        int gs_size = K / num_groups;
+        float t0 = 0, t1 = 0, t2 = 0, t3 = 0;
+        for (int g = 0; g < num_groups; g++) {
+            int32_t s0, s1, s2, s3;
+            neon_accum(input_q, packed_row, g * gs_size, (g + 1) * gs_size,
+                       &s0, &s1, &s2, &s3);
+            t0 += (float)s0 * gs0[g]; t1 += (float)s1 * gs1[g];
+            t2 += (float)s2 * gs2[g]; t3 += (float)s3 * gs3[g];
+        }
+        out4[0] = t0 * dequant_scale; out4[1] = t1 * dequant_scale;
+        out4[2] = t2 * dequant_scale; out4[3] = t3 * dequant_scale;
+    }
 }
 
 #else
-/* Scalar fallback */
-static inline void matmul_4neurons(const int8_t *input_q, const uint8_t *packed_row,
-                                    int K, float dequant_scale, float *out4) {
-    int32_t acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0;
-
-    for (int k = 0; k < K; k++) {
+/* Scalar fallback with per-group scale support */
+static inline void scalar_accum(const int8_t *input_q, const uint8_t *packed_row,
+                                 int k_start, int k_end,
+                                 int32_t *s0, int32_t *s1, int32_t *s2, int32_t *s3) {
+    *s0 = 0; *s1 = 0; *s2 = 0; *s3 = 0;
+    for (int k = k_start; k < k_end; k++) {
         uint8_t b = packed_row[k];
         int32_t x = (int32_t)input_q[k];
-        acc0 += x * (int32_t)((int8_t)((b      ) & 3) - 1);
-        acc1 += x * (int32_t)((int8_t)((b >> 2) & 3) - 1);
-        acc2 += x * (int32_t)((int8_t)((b >> 4) & 3) - 1);
-        acc3 += x * (int32_t)((int8_t)((b >> 6)    ) - 1);
+        *s0 += x * (int32_t)((int8_t)((b      ) & 3) - 1);
+        *s1 += x * (int32_t)((int8_t)((b >> 2) & 3) - 1);
+        *s2 += x * (int32_t)((int8_t)((b >> 4) & 3) - 1);
+        *s3 += x * (int32_t)((int8_t)((b >> 6)    ) - 1);
     }
+}
 
-    out4[0] = (float)acc0 * dequant_scale;
-    out4[1] = (float)acc1 * dequant_scale;
-    out4[2] = (float)acc2 * dequant_scale;
-    out4[3] = (float)acc3 * dequant_scale;
+static inline void matmul_4neurons(const int8_t *input_q, const uint8_t *packed_row,
+                                    int K, float dequant_scale,
+                                    const float *gs0, const float *gs1,
+                                    const float *gs2, const float *gs3,
+                                    int num_groups, float *out4) {
+    if (!gs0) {
+        int32_t s0, s1, s2, s3;
+        scalar_accum(input_q, packed_row, 0, K, &s0, &s1, &s2, &s3);
+        out4[0] = (float)s0 * dequant_scale;
+        out4[1] = (float)s1 * dequant_scale;
+        out4[2] = (float)s2 * dequant_scale;
+        out4[3] = (float)s3 * dequant_scale;
+    } else {
+        int gs_size = K / num_groups;
+        float t0 = 0, t1 = 0, t2 = 0, t3 = 0;
+        for (int g = 0; g < num_groups; g++) {
+            int32_t s0, s1, s2, s3;
+            scalar_accum(input_q, packed_row, g * gs_size, (g + 1) * gs_size,
+                         &s0, &s1, &s2, &s3);
+            t0 += (float)s0 * gs0[g]; t1 += (float)s1 * gs1[g];
+            t2 += (float)s2 * gs2[g]; t3 += (float)s3 * gs3[g];
+        }
+        out4[0] = t0 * dequant_scale; out4[1] = t1 * dequant_scale;
+        out4[2] = t2 * dequant_scale; out4[3] = t3 * dequant_scale;
+    }
 }
 #endif
 
-#define TWOBIT_STEAL_CHUNK 64
+/* Adaptive chunk: ensure at least 4× thread count chunks for load balance */
+static inline int steal_chunk_size(int quarter) {
+    int nthreads = g_pool.active ? g_pool.num_threads + 1 : 1;
+    int target_chunks = nthreads * 4;
+    int chunk = quarter / target_chunks;
+    if (chunk < 8) chunk = 8;
+    if (chunk > 64) chunk = 64;
+    return chunk;
+}
 
 /* Pool-compatible matmul worker with work-stealing */
 static void matmul_pool_fn(void *arg, int thread_id, int num_threads) {
     (void)thread_id; (void)num_threads;
     MatmulTask *t = (MatmulTask *)arg;
     int quarter = t->N / 4;
+    int ng = t->num_groups;
+    int chunk = steal_chunk_size(quarter);
 
     int steal_start;
-    while ((steal_start = atomic_fetch_add_explicit(&t->next_chunk, TWOBIT_STEAL_CHUNK,
+    while ((steal_start = atomic_fetch_add_explicit(&t->next_chunk, chunk,
                                                      memory_order_relaxed)) < quarter) {
-        int steal_end = steal_start + TWOBIT_STEAL_CHUNK;
+        int steal_end = steal_start + chunk;
         if (steal_end > quarter) steal_end = quarter;
 
         for (int pr = steal_start; pr < steal_end; pr++) {
@@ -799,8 +838,16 @@ static void matmul_pool_fn(void *arg, int thread_id, int num_threads) {
                 __builtin_prefetch(t->weight_packed + (size_t)(pr + 1) * t->K + 64, 0, 1);
             }
             const uint8_t *w_row = t->weight_packed + (size_t)pr * t->K;
+            const float *gs0 = NULL, *gs1 = NULL, *gs2 = NULL, *gs3 = NULL;
+            if (t->group_scale) {
+                gs0 = t->group_scale + (size_t)pr * ng;
+                gs1 = t->group_scale + (size_t)(pr + quarter) * ng;
+                gs2 = t->group_scale + (size_t)(pr + quarter * 2) * ng;
+                gs3 = t->group_scale + (size_t)(pr + quarter * 3) * ng;
+            }
             float out4[4];
-            matmul_4neurons(t->input_q, w_row, t->K, t->dequant_scale, out4);
+            matmul_4neurons(t->input_q, w_row, t->K, t->dequant_scale,
+                            gs0, gs1, gs2, gs3, ng, out4);
 
             t->output[pr]               = out4[0];
             t->output[pr + quarter]     = out4[1];
@@ -814,6 +861,8 @@ void ternary_matmul(
     const float   *input,         /* (M, K) */
     const uint8_t *weight_packed, /* (N/4, K) */
     float          scale,
+    const float   *group_scale,   /* [N, num_groups] or NULL */
+    int            num_groups,    /* K/group_size, 0=per-tensor */
     float         *output,        /* (M, N) */
     int            M,
     int            K,
@@ -942,6 +991,8 @@ void ternary_matmul(
         task.weight_packed = weight_packed;
         task.output = out_row;
         task.dequant_scale = dequant_scale;
+        task.group_scale = group_scale;
+        task.num_groups = num_groups;
         task.K = K;
         task.N = N;
         task.n_start = 0;
@@ -2284,6 +2335,7 @@ static void __attribute__((destructor)) print_matmul_stats(void) {
 }
 
 int ternary_matmul_cl(const float *input, const uint8_t *weight_packed, float scale,
+                      const float *group_scale, int num_groups,
                       float *output, int M, int K, int N) {
     /* Base-5 format: always CPU (no GPU kernel yet) */
     if (g_packing_base5) {
@@ -2294,7 +2346,8 @@ int ternary_matmul_cl(const float *input, const uint8_t *weight_packed, float sc
     /* GPU only for decode (M=1); batch/prefill uses CPU thread pool */
     atomic_fetch_add(&g_2bit_calls, 1);
     if (!g_use_gpu || M != 1) {
-        ternary_matmul(input, weight_packed, scale, output, M, K, N);
+        ternary_matmul(input, weight_packed, scale, group_scale, num_groups,
+                       output, M, K, N);
         return 0;
     }
     cl_int err = 0;
@@ -2342,7 +2395,7 @@ int ternary_matmul_cl(const float *input, const uint8_t *weight_packed, float sc
     return 0;
 
 cpu_fallback:
-    ternary_matmul(input, weight_packed, scale, output, 1, K, N);
+    ternary_matmul(input, weight_packed, scale, group_scale, num_groups, output, 1, K, N);
     return 0;
 }
 
@@ -2620,7 +2673,8 @@ static void gdn_matmul(const float *input, const PackedLinear *pl,
     if (pl->dtype == 0) {
         /* Packed ternary uint8 — dispatch via ternary_matmul_cl
          * which selects base-5 or 2-bit decode based on g_packing_base5 */
-        ternary_matmul_cl(input, pl->weight, pl->scale, output, M, K, N);
+        ternary_matmul_cl(input, pl->weight, pl->scale,
+                         pl->group_scale, pl->num_groups, output, M, K, N);
     } else {
         /* bf16 or f32 fallback: naive matmul (slow but correct) */
         const uint16_t *w_bf16 = (const uint16_t *)pl->weight;

@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <sys/mman.h>
 #include "model.h"
 #include "ops.h"
 #include "pack.h"
@@ -77,8 +78,34 @@ static int load_packed_linear(Safetensors *st, PackedLinear *pl,
     if (safetensors_get_tensor(st, weight_name, &wt) != 0) {
         return -1;  /* critical missing weight */
     }
+    pl->group_scale = NULL;
+    pl->group_size = 0;
+    pl->num_groups = 0;
     if (safetensors_get_tensor(st, scale_name, &sc) != 0) {
-        pl->scale = 1.0f;  /* default */
+        pl->scale = 1.0f;
+    } else if (sc.ndim == 2 && sc.shape[1] > 1) {
+        /* Per-group scale [N, num_groups] */
+        int N = (int)sc.shape[0];
+        int ng = (int)sc.shape[1];
+        size_t bytes = (size_t)N * ng * sizeof(float);
+        pl->group_scale = (float *)malloc(bytes);
+        if (pl->group_scale) {
+            memcpy(pl->group_scale, safetensors_data_ptr(st, &sc), bytes);
+        }
+        pl->num_groups = ng;
+        pl->group_size = expected_in / ng;
+        pl->scale = 1.0f;
+    } else if (sc.shape[0] > 1) {
+        /* Per-row scale [N] — treat as 1 group covering full row */
+        int N = (int)sc.shape[0];
+        pl->group_scale = (float *)malloc((size_t)N * sizeof(float));
+        if (pl->group_scale) {
+            memcpy(pl->group_scale, safetensors_data_ptr(st, &sc),
+                   (size_t)N * sizeof(float));
+        }
+        pl->num_groups = 1;
+        pl->group_size = expected_in;
+        pl->scale = 1.0f;
     } else {
         float *scale_ptr = (float *)safetensors_data_ptr(st, &sc);
         pl->scale = *scale_ptr;
@@ -306,9 +333,19 @@ int model_init(Model *m, const Config *cfg) {
     return 0;
 }
 
+/* g_weight_pool set by model_load so free_packed_linear skips pool-backed weights */
+static uint8_t *g_weight_pool = NULL;
+static size_t   g_weight_pool_sz = 0;
+
 static void free_packed_linear(PackedLinear *pl) {
-    if (pl->weight && !pl->is_mmap) free(pl->weight);
+    if (pl->weight && !pl->is_mmap) {
+        uint8_t *w = pl->weight;
+        if (!(g_weight_pool && w >= g_weight_pool && w < g_weight_pool + g_weight_pool_sz))
+            free(w);
+    }
     pl->weight = NULL;
+    free(pl->group_scale);
+    pl->group_scale = NULL;
 }
 
 void model_free(Model *m) {
@@ -370,6 +407,13 @@ void model_free(Model *m) {
     free(m->lm_head_rms_norm.weight);
     free_packed_linear(&m->lm_head);
 
+    /* Free hugepage weight pool */
+    if (m->weight_pool) {
+        munmap(m->weight_pool, m->weight_pool_sz);
+        g_weight_pool = NULL;
+        g_weight_pool_sz = 0;
+    }
+
     /* Close safetensors mmap */
     if (m->_st_handle) {
         safetensors_close((Safetensors *)m->_st_handle);
@@ -387,46 +431,43 @@ void model_free(Model *m) {
  *   bits 4-5 = neuron pr+2*N/4,  bits 6-7 = neuron pr+3*N/4.
  * Value encoding: 0->-1, 1->0, 2->+1.
  */
-static int convert_pl_base5_to_2bit(PackedLinear *pl) {
+/* Calculate 2-bit size for a packed linear (used by pool pre-allocation) */
+static size_t twobit_size(const PackedLinear *pl) {
     if (!pl->weight || pl->dtype != 0) return 0;
+    int N = pl->out_features, K = pl->in_features;
+    if (N < 4 || K == 0 || (N % 4) != 0) return 0;
+    return (size_t)(N / 4) * K;
+}
 
-    int N = pl->out_features;
-    int K = pl->in_features;
-    if (N < 4 || K == 0) return 0;
+/* Convert base5→2bit into pre-allocated destination buffer (pool or calloc) */
+static int convert_pl_base5_to_2bit_into(PackedLinear *pl, uint8_t *dst) {
+    if (!pl->weight || pl->dtype != 0) return 0;
+    int N = pl->out_features, K = pl->in_features;
+    if (N < 4 || K == 0 || (N % 4) != 0) return 0;
 
     int quarter = N / 4;
-    if (quarter * 4 != N) {
-        printf("  [skip] N=%d not div by 4\n", N);
-        return 0;
-    }
-
     int pK5 = (K + 4) / 5;
     size_t new_len = (size_t)quarter * K;
-    uint8_t *twobit = (uint8_t *)calloc(new_len, 1);
-    if (!twobit) return 0;
+    memset(dst, 0, new_len);
 
     const uint8_t *base5 = pl->weight;
-
     for (int n = 0; n < N; n++) {
         const uint8_t *row = base5 + (size_t)n * pK5;
         int quad = n / quarter;
         int pr   = n % quarter;
         int shift = quad * 2;
-        uint8_t *out_row = twobit + (size_t)pr * K;
-
+        uint8_t *out_row = dst + (size_t)pr * K;
         int k = 0;
         for (int j = 0; j < pK5 && k < K; j++) {
             const int8_t *v = BASE5_LUT[row[j]];
             int rem = K - k;
             if (rem > 5) rem = 5;
-            for (int d = 0; d < rem; d++, k++) {
+            for (int d = 0; d < rem; d++, k++)
                 out_row[k] |= (uint8_t)((v[d] + 1) << shift);
-            }
         }
     }
 
-    if (!pl->is_mmap) free(pl->weight);
-    pl->weight = twobit;
+    pl->weight = dst;
     pl->is_mmap = 0;
     pl->packed_len = (int)new_len;
     return 1;
@@ -729,132 +770,106 @@ int model_load(Model *m, const char *path) {
         return -1;
     }
 
-    /* Convert base5 weights to 2-bit for faster matmul (shift+AND vs mullo chain) */
-    if (cfg->packing_base5 && !getenv("SKIP_2BIT")) {
-        printf("[INFO] Repacking base5 -> 2-bit (faster decode)...\n");
-        int cvt_count = 0;
-
-        for (int l = 0; l < cfg->num_layers; l++) {
-            Layer *layer = &m->layers[l];
-
-            cvt_count += convert_pl_base5_to_2bit(&layer->attn.q_proj);
-            cvt_count += convert_pl_base5_to_2bit(&layer->attn.k_proj);
-            cvt_count += convert_pl_base5_to_2bit(&layer->attn.v_proj);
-            cvt_count += convert_pl_base5_to_2bit(&layer->attn.o_proj);
-
-            if (layer->layer_type == 2) {
-                for (int e = 0; e < layer->moe.num_experts; e++) {
-                    FFNLayer *exp = &layer->moe.experts[e];
-                    cvt_count += convert_pl_base5_to_2bit(&exp->gate_proj);
-                    cvt_count += convert_pl_base5_to_2bit(&exp->up_proj);
-                    cvt_count += convert_pl_base5_to_2bit(&exp->down_proj);
-                }
-            } else {
-                cvt_count += convert_pl_base5_to_2bit(&layer->ffn.gate_proj);
-                cvt_count += convert_pl_base5_to_2bit(&layer->ffn.up_proj);
-                cvt_count += convert_pl_base5_to_2bit(&layer->ffn.down_proj);
-            }
-
-            if (layer->layer_type == 1) {
-                cvt_count += convert_pl_base5_to_2bit(&layer->gdn.in_proj_qkv);
-                cvt_count += convert_pl_base5_to_2bit(&layer->gdn.in_proj_a);
-                cvt_count += convert_pl_base5_to_2bit(&layer->gdn.in_proj_b);
-                cvt_count += convert_pl_base5_to_2bit(&layer->gdn.in_proj_z);
-                cvt_count += convert_pl_base5_to_2bit(&layer->gdn.out_proj);
-            }
-        }
-
-        cvt_count += convert_pl_base5_to_2bit(&m->lm_head);
-
-        cfg->packing_base5 = 0;
-        ops_set_packing_base5(0);
-        printf("[INFO] Repack done (%d converted), using 2-bit matmul\n", cvt_count);
-    }
-
-    /* Copy mmap'd ternary weights to heap so kernel won't evict them.
-     * File-backed mmap pages get evicted under memory pressure, causing
-     * page faults on every token (~100µs each). Anonymous heap memory
-     * stays resident. Only copies dtype==0 (ternary uint8) weights. */
+    /* ── Hugepage weight pool ──
+     * Consolidate all ternary weights into a single hugepage-backed mmap.
+     * For base5 models: repack base5→2bit directly into the pool (zero copies).
+     * For 2bit models: copy from mmap into pool.
+     * Hugepages (2 MB) reduce TLB misses by 512× vs 4 KB pages. */
     {
-        int heap_count = 0;
-        size_t heap_bytes = 0;
+        int is_base5 = cfg->packing_base5 && !getenv("SKIP_2BIT");
+
+        /* Macro to accumulate size: use 2bit size for base5, packed_len for 2bit */
+#define SZ_PL(pl) do { \
+    if ((pl)->weight && (pl)->dtype == 0) \
+        pool_total += is_base5 ? twobit_size(pl) : (size_t)(pl)->packed_len; \
+} while(0)
+
+        size_t pool_total = 0;
         for (int l = 0; l < cfg->num_layers; l++) {
             Layer *layer = &m->layers[l];
-            PackedLinear *pls[] = {
-                &layer->attn.q_proj, &layer->attn.k_proj,
-                &layer->attn.v_proj, &layer->attn.o_proj, NULL
-            };
-            for (int p = 0; pls[p]; p++) {
-                if (pls[p]->is_mmap && pls[p]->weight && pls[p]->dtype == 0) {
-                    uint8_t *copy = (uint8_t *)malloc(pls[p]->packed_len);
-                    if (copy) {
-                        memcpy(copy, pls[p]->weight, pls[p]->packed_len);
-                        pls[p]->weight = copy;
-                        pls[p]->is_mmap = 0;
-                        heap_count++; heap_bytes += pls[p]->packed_len;
-                    }
-                }
-            }
+            SZ_PL(&layer->attn.q_proj); SZ_PL(&layer->attn.k_proj);
+            SZ_PL(&layer->attn.v_proj); SZ_PL(&layer->attn.o_proj);
             if (layer->layer_type == 2) {
                 for (int e = 0; e < layer->moe.num_experts; e++) {
                     FFNLayer *exp = &layer->moe.experts[e];
-                    PackedLinear *fps[] = { &exp->gate_proj, &exp->up_proj, &exp->down_proj, NULL };
-                    for (int p = 0; fps[p]; p++) {
-                        if (fps[p]->is_mmap && fps[p]->weight && fps[p]->dtype == 0) {
-                            uint8_t *copy = (uint8_t *)malloc(fps[p]->packed_len);
-                            if (copy) {
-                                memcpy(copy, fps[p]->weight, fps[p]->packed_len);
-                                fps[p]->weight = copy;
-                                fps[p]->is_mmap = 0;
-                                heap_count++; heap_bytes += fps[p]->packed_len;
-                            }
-                        }
-                    }
+                    SZ_PL(&exp->gate_proj); SZ_PL(&exp->up_proj); SZ_PL(&exp->down_proj);
                 }
             } else {
-                PackedLinear *fps[] = { &layer->ffn.gate_proj, &layer->ffn.up_proj,
-                                        &layer->ffn.down_proj, NULL };
-                for (int p = 0; fps[p]; p++) {
-                    if (fps[p]->is_mmap && fps[p]->weight && fps[p]->dtype == 0) {
-                        uint8_t *copy = (uint8_t *)malloc(fps[p]->packed_len);
-                        if (copy) {
-                            memcpy(copy, fps[p]->weight, fps[p]->packed_len);
-                            fps[p]->weight = copy;
-                            fps[p]->is_mmap = 0;
-                            heap_count++; heap_bytes += fps[p]->packed_len;
-                        }
-                    }
-                }
+                SZ_PL(&layer->ffn.gate_proj); SZ_PL(&layer->ffn.up_proj);
+                SZ_PL(&layer->ffn.down_proj);
             }
             if (layer->layer_type == 1) {
-                PackedLinear *gps[] = { &layer->gdn.in_proj_qkv, &layer->gdn.in_proj_a,
-                                        &layer->gdn.in_proj_b, &layer->gdn.in_proj_z,
-                                        &layer->gdn.out_proj, NULL };
-                for (int p = 0; gps[p]; p++) {
-                    if (gps[p]->is_mmap && gps[p]->weight && gps[p]->dtype == 0) {
-                        uint8_t *copy = (uint8_t *)malloc(gps[p]->packed_len);
-                        if (copy) {
-                            memcpy(copy, gps[p]->weight, gps[p]->packed_len);
-                            gps[p]->weight = copy;
-                            gps[p]->is_mmap = 0;
-                            heap_count++; heap_bytes += gps[p]->packed_len;
+                SZ_PL(&layer->gdn.in_proj_qkv); SZ_PL(&layer->gdn.in_proj_a);
+                SZ_PL(&layer->gdn.in_proj_b);   SZ_PL(&layer->gdn.in_proj_z);
+                SZ_PL(&layer->gdn.out_proj);
+            }
+        }
+        SZ_PL(&m->lm_head);
+#undef SZ_PL
+
+        if (pool_total > 0) {
+            uint8_t *pool = (uint8_t *)mmap(NULL, pool_total, PROT_READ | PROT_WRITE,
+                                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (pool == MAP_FAILED) {
+                fprintf(stderr, "[WARN] hugepage pool mmap failed (%.1f MB), using heap\n",
+                        pool_total / (1024.0 * 1024.0));
+                pool = NULL;
+            }
+            if (pool) {
+                madvise(pool, pool_total, MADV_HUGEPAGE);
+                m->weight_pool = pool;
+                m->weight_pool_sz = pool_total;
+                g_weight_pool = pool;
+                g_weight_pool_sz = pool_total;
+                uint8_t *pp = pool;
+                int cnt = 0;
+
+                /* Macro: repack base5→2bit into pool, or memcpy 2bit into pool */
+#define POOL_PL(pl) do { \
+    if ((pl)->weight && (pl)->dtype == 0) { \
+        if (is_base5) { \
+            size_t sz = twobit_size(pl); \
+            if (sz > 0) { convert_pl_base5_to_2bit_into(pl, pp); pp += sz; cnt++; } \
+        } else { \
+            memcpy(pp, (pl)->weight, (pl)->packed_len); \
+            if (!(pl)->is_mmap) free((pl)->weight); \
+            (pl)->weight = pp; (pl)->is_mmap = 0; \
+            pp += (pl)->packed_len; cnt++; \
+        } \
+    } \
+} while(0)
+
+                for (int l = 0; l < cfg->num_layers; l++) {
+                    Layer *layer = &m->layers[l];
+                    POOL_PL(&layer->attn.q_proj); POOL_PL(&layer->attn.k_proj);
+                    POOL_PL(&layer->attn.v_proj); POOL_PL(&layer->attn.o_proj);
+                    if (layer->layer_type == 2) {
+                        for (int e = 0; e < layer->moe.num_experts; e++) {
+                            FFNLayer *exp = &layer->moe.experts[e];
+                            POOL_PL(&exp->gate_proj); POOL_PL(&exp->up_proj); POOL_PL(&exp->down_proj);
                         }
+                    } else {
+                        POOL_PL(&layer->ffn.gate_proj); POOL_PL(&layer->ffn.up_proj);
+                        POOL_PL(&layer->ffn.down_proj);
+                    }
+                    if (layer->layer_type == 1) {
+                        POOL_PL(&layer->gdn.in_proj_qkv); POOL_PL(&layer->gdn.in_proj_a);
+                        POOL_PL(&layer->gdn.in_proj_b);   POOL_PL(&layer->gdn.in_proj_z);
+                        POOL_PL(&layer->gdn.out_proj);
                     }
                 }
+                POOL_PL(&m->lm_head);
+#undef POOL_PL
+
+                if (is_base5) {
+                    cfg->packing_base5 = 0;
+                    ops_set_packing_base5(0);
+                }
+                printf("[INFO] Weight pool: %d tensors, %.1f MB (hugepage-backed%s)\n",
+                       cnt, pool_total / (1024.0 * 1024.0),
+                       is_base5 ? ", base5->2bit" : "");
             }
         }
-        if (m->lm_head.is_mmap && m->lm_head.weight && m->lm_head.dtype == 0) {
-            uint8_t *copy = (uint8_t *)malloc(m->lm_head.packed_len);
-            if (copy) {
-                memcpy(copy, m->lm_head.weight, m->lm_head.packed_len);
-                m->lm_head.weight = copy;
-                m->lm_head.is_mmap = 0;
-                heap_count++; heap_bytes += m->lm_head.packed_len;
-            }
-        }
-        if (heap_count)
-            printf("[INFO] Copied %d mmap'd weights to heap (%.1f MB)\n",
-                   heap_count, heap_bytes / (1024.0 * 1024.0));
     }
 
     return 0;
@@ -915,6 +930,36 @@ void config_27b(Config *cfg) {
     cfg->intermediate_size = 17408;
     cfg->gdn_num_heads = 48;
     cfg->gdn_num_key_heads = 16;
+}
+
+/* PrismML Ternary-Bonsai-8B preset (Qwen3 architecture, native ternary) */
+void config_bonsai8b(Config *cfg) {
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->num_layers = 36;
+    cfg->hidden_size = 4096;
+    cfg->num_attention_heads = 32;
+    cfg->num_key_value_heads = 8;
+    cfg->head_dim = 128;
+    cfg->intermediate_size = 12288;
+    cfg->vocab_size = 151669;
+    cfg->rope_theta = 1000000.0f;
+    cfg->rms_norm_eps = 1e-6f;
+    cfg->max_position_embeddings = 65536;
+    cfg->bos_token_id = -1;
+    cfg->eos_token_id = 151645;          /* <|im_end|> */
+    cfg->eos_token_id2 = 151643;         /* <|endoftext|> */
+    cfg->model_type = 0;                 /* standard transformer */
+    cfg->partial_rotary_factor = 1.0f;   /* full RoPE */
+    cfg->attn_output_gate = 0;           /* no output gate */
+    cfg->full_attention_interval = 0;    /* all layers are full attention */
+    cfg->gdn_num_heads = 0;              /* no GDN */
+    cfg->gdn_num_key_heads = 0;
+    cfg->gdn_key_head_dim = 0;
+    cfg->gdn_conv_kernel_size = 0;
+    cfg->is_moe = 0;
+    cfg->think_open_id  = -1;
+    cfg->think_close_id = -1;
+    cfg->packing_base5  = 0;
 }
 
 /* Mixtral-8x7B MoE preset */

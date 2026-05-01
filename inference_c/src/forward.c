@@ -73,6 +73,10 @@ static int bufs_ensure(const Config *cfg, int max_seq) {
 }
 
 /* ============================================================================
+ * Per-row scale: apply after ternary_matmul when model has per-row scales
+ * ============================================================================ */
+
+/* ============================================================================
  * Null-safe RMSNorm: if weight is NULL, just copy input to output
  * ============================================================================ */
 
@@ -126,6 +130,7 @@ static void ffn_forward(FFNLayer *ffn, const Config *cfg,
                       buf_c + s * h, h, eps);
     }
     ternary_matmul_cl(buf_c, ffn->gate_proj.weight, ffn->gate_proj.scale,
+                      ffn->gate_proj.group_scale, ffn->gate_proj.num_groups,
                       buf_b, seq_len, gate_in, gate_out);
 
     /* Up projection: buf_a -> up_proj_norm -> matmul -> buf_c */
@@ -134,6 +139,7 @@ static void ffn_forward(FFNLayer *ffn, const Config *cfg,
                       buf_c + s * h, h, eps);
     }
     ternary_matmul_cl(buf_c, ffn->up_proj.weight, ffn->up_proj.scale,
+                      ffn->up_proj.group_scale, ffn->up_proj.num_groups,
                       buf_c, seq_len, gate_in, gate_out);
 
     /* Fused SiLU(gate) * up */
@@ -148,6 +154,7 @@ static void ffn_forward(FFNLayer *ffn, const Config *cfg,
                       buf_b + s * gate_out, gate_out, eps);
     }
     ternary_matmul_cl(buf_b, ffn->down_proj.weight, ffn->down_proj.scale,
+                      ffn->down_proj.group_scale, ffn->down_proj.num_groups,
                       buf_a, seq_len, down_in, down_out);
 
     /* Residual: output = input + ffn_output */
@@ -249,12 +256,14 @@ static void moe_ffn_forward(MoELayer *moe, const Config *cfg,
             safe_rms_norm(tok_in, exp->gate_proj_norm.weight,
                           m_buf_c, h, eps);
             ternary_matmul_cl(m_buf_c, exp->gate_proj.weight, exp->gate_proj.scale,
+                              exp->gate_proj.group_scale, exp->gate_proj.num_groups,
                               m_buf_a, 1, gate_in, gate_out);
 
             /* up_proj: tok_in -> norm -> matmul -> m_buf_b */
             safe_rms_norm(tok_in, exp->up_proj_norm.weight,
                           m_buf_c, h, eps);
             ternary_matmul_cl(m_buf_c, exp->up_proj.weight, exp->up_proj.scale,
+                              exp->up_proj.group_scale, exp->up_proj.num_groups,
                               m_buf_b, 1, gate_in, gate_out);
 
             /* SiLU(gate) * up */
@@ -264,6 +273,7 @@ static void moe_ffn_forward(MoELayer *moe, const Config *cfg,
             safe_rms_norm(m_buf_a, exp->down_proj_norm.weight,
                           m_buf_a, gate_out, eps);
             ternary_matmul_cl(m_buf_a, exp->down_proj.weight, exp->down_proj.scale,
+                              exp->down_proj.group_scale, exp->down_proj.num_groups,
                               m_buf_c, 1, down_in, down_out);
 
             /* Weighted accumulate: tok_out += w * expert_output (SIMD) */
@@ -337,6 +347,7 @@ static void full_attn_layer_forward(Layer *layer, const Config *cfg,
                       buf_b + s * h, h, eps);
     }
     ternary_matmul_cl(buf_b, layer->attn.q_proj.weight, layer->attn.q_proj.scale,
+                      layer->attn.q_proj.group_scale, layer->attn.q_proj.num_groups,
                       Q, seq_len, h, q_proj_out);
 
     /* If attn_output_gate: split Q into actual Q (first half) and gate (second half) */
@@ -355,6 +366,7 @@ static void full_attn_layer_forward(Layer *layer, const Config *cfg,
                       buf_b + s * h, h, eps);
     }
     ternary_matmul_cl(buf_b, layer->attn.k_proj.weight, layer->attn.k_proj.scale,
+                      layer->attn.k_proj.group_scale, layer->attn.k_proj.num_groups,
                       K, seq_len, h, kv_heads_hd);
 
     /* V projection */
@@ -363,6 +375,7 @@ static void full_attn_layer_forward(Layer *layer, const Config *cfg,
                       buf_b + s * h, h, eps);
     }
     ternary_matmul_cl(buf_b, layer->attn.v_proj.weight, layer->attn.v_proj.scale,
+                      layer->attn.v_proj.group_scale, layer->attn.v_proj.num_groups,
                       V, seq_len, h, kv_heads_hd);
 
     /* Q/K per-head norm */
@@ -448,6 +461,7 @@ static void full_attn_layer_forward(Layer *layer, const Config *cfg,
                       buf_b + s * h, h, eps);
     }
     ternary_matmul_cl(buf_b, layer->attn.o_proj.weight, layer->attn.o_proj.scale,
+                      layer->attn.o_proj.group_scale, layer->attn.o_proj.num_groups,
                       attn_out, seq_len, h, h);
 
     /* Residual: output = input + attn */
@@ -544,6 +558,7 @@ void model_forward(Model *m, int *input_ids, int seq_len,
         }
     } else {
         ternary_matmul_cl(last_hidden, m->lm_head.weight, m->lm_head.scale,
+                          m->lm_head.group_scale, m->lm_head.num_groups,
                           logits_out, 1, h, V);
     }
 
