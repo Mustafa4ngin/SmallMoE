@@ -72,6 +72,7 @@ class LoRABitLinear(nn.Module):
         if self.base.rms_norm is not None:
             lora_input = self.base.rms_norm(lora_input)
         lora_input = self.lora_dropout(lora_input)
+        lora_input = activation_quant(lora_input, bits=self.base.input_bits)
         lora_out = (lora_input @ self.lora_A) @ self.lora_B * self.scaling
 
         return base_out + lora_out

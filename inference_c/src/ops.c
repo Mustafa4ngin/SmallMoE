@@ -481,7 +481,7 @@ void rms_norm(
 #else
     float sum_sq = 0.0f;
     for (int i = 0; i < size; i++) sum_sq += input[i] * input[i];
-    float inv_rms = 1.0f / sqrtf(sum_sq / (float)size + eps);
+    float inv_rms = 1.0f / sqrtf(sum_sq + eps);
     for (int i = 0; i < size; i++) output[i] = input[i] * inv_rms * weight[i];
 #endif
 }
@@ -536,7 +536,7 @@ void rms_norm_inplace(
 #else
     float sum_sq = 0.0f;
     for (int i = 0; i < size; i++) sum_sq += data[i] * data[i];
-    float inv_rms = 1.0f / sqrtf(sum_sq / (float)size + eps);
+    float inv_rms = 1.0f / sqrtf(sum_sq + eps);
     for (int i = 0; i < size; i++) data[i] = data[i] * inv_rms * weight[i];
 #endif
 }
@@ -2152,7 +2152,7 @@ static void attn_pool_fn(void *arg, int thread_id, int num_threads) {
             const float *q_ih = t->Q + i * t->num_heads * t->head_dim + h * t->head_dim;
             int q_global = t->base_pos + i;
 
-            for (int j = 0; j <= q_global && j < t->kv_seq_len; j++) {
+            for (int j = 0; j < q_global && j < t->kv_seq_len; j++) {
                 const float *k_j = t->K + j * t->num_kv_heads * t->head_dim + kv_h * t->head_dim;
 #ifdef USE_NEON
                 float32x4_t vd = vdupq_n_f32(0.0f);
@@ -2181,7 +2181,7 @@ static void attn_pool_fn(void *arg, int thread_id, int num_threads) {
                     vst1q_f32(out_ih + d, vdupq_n_f32(0.0f));
                 for (; d < t->head_dim; d++) out_ih[d] = 0.0f;
             }
-            for (int j = 0; j <= q_global && j < t->kv_seq_len; j++) {
+            for (int j = 0; j < q_global && j < t->kv_seq_len; j++) {
                 const float *v_j = t->V + j * t->num_kv_heads * t->head_dim + kv_h * t->head_dim;
                 float32x4_t vs = vdupq_n_f32(scores[j]);
                 int d = 0;
@@ -2193,7 +2193,7 @@ static void attn_pool_fn(void *arg, int thread_id, int num_threads) {
             }
 #else
             for (int d = 0; d < t->head_dim; d++) out_ih[d] = 0.0f;
-            for (int j = 0; j <= q_global && j < t->kv_seq_len; j++) {
+            for (int j = 0; j < q_global && j < t->kv_seq_len; j++) {
                 const float *v_j = t->V + j * t->num_kv_heads * t->head_dim + kv_h * t->head_dim;
                 float a = scores[j];
                 for (int d = 0; d < t->head_dim; d++) out_ih[d] += a * v_j[d];
