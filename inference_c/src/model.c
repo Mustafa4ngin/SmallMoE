@@ -455,7 +455,7 @@ static int convert_pl_base5_to_2bit_into(PackedLinear *pl, uint8_t *dst) {
         const uint8_t *row = base5 + (size_t)n * pK5;
         int quad = n / quarter;
         int pr   = n % quarter;
-        int shift = (3 - quad) * 2;
+        int shift = quad * 2;
         uint8_t *out_row = dst + (size_t)pr * K;
         int k = 0;
         for (int j = 0; j < pK5 && k < K; j++) {
